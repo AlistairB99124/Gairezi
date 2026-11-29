@@ -88,6 +88,18 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
     try:
         config, coordinates, cells, regions, displacement, physical, rows, hashes = baseline_inventory(
             baseline, configuration, model)
+        with np.load(baseline / "three_body_mesh_arrays.npz",
+                     allow_pickle=False) as stored:
+            mixed_concrete = any(
+                len(stored.get(key, ())) > 0
+                for key in ("tetra4_wall",)
+            )
+        if mixed_concrete:
+            return _run_mixed_native(
+                configuration, baseline, output, manifest, config, job_id,
+                relative_tolerance, candidate_scope, continuation, hashes,
+                screening,
+            )
         concrete = config["material"]["concrete"]
         target = residual_target_tensile_stress_pa(config)
         native_wall = cells.ndim == 2 and cells.shape[1] == 8
@@ -414,6 +426,212 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
         manifest.update(status="failed_aster_preparation", error=f"{type(error).__name__}: {error}")
         write_json(output / "manifest.json", manifest)
         raise
+
+
+def _run_mixed_native(
+    configuration: Path, baseline: Path, output: Path, manifest: dict,
+    config: dict, job_id: str, relative_tolerance: float,
+    candidate_scope: str, continuation: bool, hashes: dict,
+    screening: Path | None,
+) -> dict:
+    from Aster.mixed_topology import mixed_native_screening, split_mixed_wall_faces
+
+    with np.load(baseline / "three_body_mesh_arrays.npz",
+                 allow_pickle=False) as stored:
+        arrays = {key: stored[key] for key in stored.files}
+    with np.load(baseline / "aster_full_displacement.npz",
+                 allow_pickle=False) as fields:
+        coordinates = np.asarray(fields["coordinates_m"], dtype=float)
+        displacement = np.asarray(fields["displacement_m"], dtype=float)
+    stress_path = baseline / "aster_result_fields.npz"
+    if not stress_path.is_file() and (baseline / "run" / "aster_result_fields.npz").is_file():
+        stress_path = baseline / "run" / "aster_result_fields.npz"
+    if not stress_path.is_file():
+        raise ValueError("Mixed wall preparation requires native Code_Aster cell stress")
+    with np.load(stress_path, allow_pickle=False) as fields:
+        if "crackable_cell_stress_pa" not in fields.files:
+            raise ValueError("Mixed wall cell stress archive is missing")
+        stress = np.asarray(fields["crackable_cell_stress_pa"], dtype=float)
+    blocks = [
+        np.asarray(arrays.get(key, ()), dtype=np.int64)
+        for key in ("hexa8_wall", "tetra4_wall")
+        if len(arrays.get(key, ()))
+    ]
+    cell_count = sum(len(block) for block in blocks)
+    rows = np.asarray(arrays["source_cell_rows"], dtype=np.int64)[:cell_count]
+    if (stress.shape != (cell_count, 3, 3)
+            or rows.shape != (cell_count,)
+            or coordinates.shape != arrays["nodes"].shape
+            or displacement.shape != coordinates.shape):
+        raise ValueError("Mixed wall stress, rows and displacement do not match")
+    concrete = config["material"]["concrete"]
+    target = residual_target_tensile_stress_pa(config)
+    result = mixed_native_screening(
+        arrays, stress, rows, float(concrete["tensile_strength_pa"]),
+        relative_tolerance=relative_tolerance,
+        max_damage_count=(
+            max_damage_count(config) if candidate_scope == "configured" else None
+        ),
+    )
+    result = {key: value for key, value in result.items()
+              if not key.startswith("_")}
+    screening_dir = None
+    if screening is None:
+        if candidate_scope == "all_overstressed" and "residual_target_tensile_stress_pa" in config:
+            selected_rows = np.asarray(
+                rows[np.linalg.eigvalsh(stress)[:, -1] > target], dtype=np.int64
+            )
+            result["selection"] = {
+                "rule": "wall cell maximum principal tensile stress exceeds residual target",
+                "enabled": selection_enabled(config),
+                "selected_source_rows": selected_rows.tolist(),
+                "selected_cells": int(len(selected_rows)),
+                "threshold_pa": target,
+            }
+        screening_dir = output
+        result.update(
+            source_job_id=job_id,
+            config_digest=manifest["config_digest"],
+            solver="code_aster",
+            stress_association="native Aster HEXA8 and TETRA4 wall cell stress",
+            verified_baseline_source_sha256=hashes,
+            cohesive_fracture_energy_j_m2=concrete.get("cohesive_fracture_energy_j_m2"),
+            cohesive_fracture_energy_provenance=(
+                "user-supplied; not independently verified"
+            ),
+            configuration_sha256=file_hash(configuration),
+        )
+        write_json(output / "screening.json", result)
+    else:
+        screening_dir = screening
+        accepted = json.loads((screening / "manifest.json").read_text(encoding="utf-8"))
+        saved = json.loads((screening / "screening.json").read_text(encoding="utf-8"))
+        if (accepted.get("status") != COMPLETED
+                or accepted.get("screening_sha256")
+                != file_hash(screening / "screening.json")
+                or saved.get("config_digest") != manifest["config_digest"]):
+            raise ValueError("Mixed candidate preparation requires the exact accepted screening")
+        result = saved
+
+    if candidate_scope not in ("all_overstressed", "configured"):
+        raise ValueError(f"Unsupported Aster candidate scope: {candidate_scope}")
+    selected_rows = np.asarray(
+        result["selection"].get("selected_source_rows", ()), dtype=np.int64
+    )
+    lookup = {int(row): index for index, row in enumerate(rows)}
+    if any(int(row) not in lookup for row in selected_rows):
+        raise ValueError("Mixed screening selected a source row absent from wall")
+    selected = np.asarray([lookup[int(row)] for row in selected_rows], dtype=np.int64)
+    initial = split_mixed_wall_faces(arrays, selected, 0)
+    split = split_mixed_wall_faces(arrays, selected, 1 if continuation else 0)
+    maximum_faces = int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
+        "maximum_candidate_facets", 20000))
+    if split.candidate_count > maximum_faces:
+        raise ValueError(
+            f"Cohesive candidate resource limit: {split.candidate_count} mixed "
+            f"mixed wall facets exceed {maximum_faces}"
+        )
+    initial_quad = {tuple(sorted(face)) for face in initial.quad_faces.tolist()}
+    initial_tri = {tuple(sorted(face)) for face in initial.tri_faces.tolist()}
+    active_faces = np.asarray([
+        tuple(sorted(face)) in initial_quad for face in split.quad_faces.tolist()
+    ] + [
+        tuple(sorted(face)) in initial_tri for face in split.tri_faces.tolist()
+    ], dtype=bool)
+    face_owners = np.vstack((split.quad_owners, split.tri_owners))
+    quad_points = coordinates[split.quad_faces]
+    quad_areas = .5 * (
+        np.linalg.norm(np.cross(
+            quad_points[:, 1] - quad_points[:, 0],
+            quad_points[:, 2] - quad_points[:, 0],
+        ), axis=1)
+        + np.linalg.norm(np.cross(
+            quad_points[:, 2] - quad_points[:, 0],
+            quad_points[:, 3] - quad_points[:, 0],
+        ), axis=1)
+    ) if len(quad_points) else np.empty(0)
+    tri_points = coordinates[split.tri_faces]
+    tri_areas = .5 * np.linalg.norm(np.cross(
+        tri_points[:, 1] - tri_points[:, 0],
+        tri_points[:, 2] - tri_points[:, 0],
+    ), axis=1) if len(tri_points) else np.empty(0)
+    np.savez_compressed(
+        output / "cohesive_state.npz",
+        coordinates_m=coordinates,
+        parent_node_ids=np.arange(len(coordinates), dtype=np.int64),
+        quad_minus=split.quad_faces,
+        quad_plus=split.quad_faces,
+        tri_minus=split.tri_faces,
+        tri_plus=split.tri_faces,
+        areas_m2=np.concatenate((quad_areas, tri_areas)),
+        continuation_active_faces=active_faces,
+        continuation_face_owners=face_owners,
+    )
+    result = {
+        "status": PREPARED,
+        "outcome": "candidates_prepared",
+        "accepted": False,
+        "solver": "code_aster",
+        "source_job_id": job_id,
+        "config_digest": manifest["config_digest"],
+        "engineering_validated": False,
+        "screening_sha256": file_hash(screening_dir / "screening.json"),
+        "peak_location_m": result.get("peak_location_m"),
+        "baseline_sha256": hashes,
+        "load_factor": 1.0,
+        "maximum_overload_factor": maximum_overload_factor(config),
+        "tensile_strength_pa": float(concrete["tensile_strength_pa"]),
+        "fracture_energy_j_m2": float(concrete["cohesive_fracture_energy_j_m2"]),
+        "candidate_faces": split.candidate_count,
+        "candidate_quads": len(split.quad_faces),
+        "candidate_tris": len(split.tri_faces),
+        "candidate_basis": (
+            "all wall cells above residual_target_tensile_stress_pa"
+        ),
+        "outcome_basis": (
+            "Mixed wall preparation; native nonlinear equilibrium still required"
+        ),
+        "residual_target_tensile_stress_pa": target,
+        "continuation": {
+            "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
+                "adaptive_rounds", 1)),
+            "target_pa": target,
+            "initial_active_faces": int(active_faces.sum()),
+            "fixed_bank_cell_rings": 1 if continuation else 0,
+            "scope": "overstressed wall cells plus one vertex-neighbour halo",
+        },
+        "solver_controls": {
+            key: value
+            for key, value in ((config.get("fracture_debug") or {}).get("aster") or {}).items()
+            if key in {
+                "loading_mode", "water_depth_start_m", "water_depth_increment_m",
+                "load_factor_start", "load_increment", "maximum_iterations",
+                "relative_residual_tolerance", "line_search_iterations",
+                "subdivision_levels", "adaptive_rounds",
+                "whole_wall_tension_tolerance_pa",
+            }
+        },
+    }
+    from Elmer.reservoir_loading import reservoir_loading
+    loading = reservoir_loading(config)
+    if loading is not None:
+        result["reservoir_loading"] = dict(
+            loading.metadata(), water_depth_targets_m=loading.targets(),
+            selection_enabled=selection_enabled(config),
+        )
+    result["crack_water_pressure"] = (config.get("damage_selection") or {}).get(
+        "crack_water_pressure", False
+    )
+    write_json(output / "summary.json", result)
+    manifest.update(
+        status=PREPARED,
+        summary_sha256=file_hash(output / "summary.json"),
+        screening_sha256=file_hash(screening_dir / "screening.json"),
+        candidate_state_sha256=file_hash(output / "cohesive_state.npz"),
+    )
+    manifest["phase"] = None
+    write_json(output / "manifest.json", manifest)
+    return result
 
 
 def main():

@@ -6,9 +6,10 @@ import math
 
 import numpy as np
 
-from .foundation_trench import FoundationMesh, tet_volumes
+from .foundation_trench import FoundationMesh
 from .graded_bedrock import audit_tetrahedral_boundary
-from .regions.tetrahedral import _CELL_FACES, split_cell, split_face
+from .regions.model_groups import FOUNDATION_REGION_ID
+from .regions.tetrahedral import _CELL_FACES, split_face
 
 _HEX_TETRAHEDRA = (
     (0, 1, 2, 6), (0, 2, 3, 6), (0, 4, 5, 6),
@@ -21,14 +22,31 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
 
     geometry = config["geometry"]
     settings, wall = geometry["foundation"], geometry["wall"]
-    depth, margin = float(settings["depth_m"]), float(settings["side_margin_m"])
-    size = float(geometry["global_element_size_m"])
+    requested_depth = float(settings["depth_m"])
+    requested_margin = float(settings["side_margin_m"])
+    size = float(
+        concrete.element_size_target_m
+        if concrete.element_size_target_m is not None
+        else geometry.get("_wall_lattice_size_m", geometry["global_element_size_m"])
+    )
+    depth = max(size, round(requested_depth / size) * size)
+    margin = math.ceil((requested_margin - 1e-9) / size) * size
     upstream = float(wall["upstream_radius_m"])
     width = max(value for _, value in wall_thickness_steps(wall)) + 2 * margin
     inner, outer = upstream + margin - width, upstream + margin
     coordinates = np.asarray(concrete.nodes, dtype=float)
-    wall_source = [tuple(face) for tag, face in concrete.boundaries if tag == 1]
+    wall_source = (
+        [tuple(face) for face in concrete.foundation_faces]
+        if concrete.foundation_faces is not None
+        else [tuple(face) for tag, face in concrete.boundaries if tag == 1]
+    )
     wall_ids = sorted({node for face in wall_source for node in face})
+    wall_source_coordinates = np.asarray(
+        coordinates[wall_ids], dtype=float
+    )
+    wall_coordinate_keys = {
+        tuple(np.round(coordinates[node_id], 6)) for node_id in wall_ids
+    }
     if len(wall_ids) < 4 or len(wall_source) < 2:
         raise ValueError("LEGO foundation requires a complete wall seat")
 
@@ -36,10 +54,10 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
     lookup: dict[tuple[float, float, float], int] = {}
 
     def node(point):
-        key = tuple(np.round(point, 8))
+        key = tuple(np.round(point, 6))
         if key not in lookup:
             lookup[key] = len(points)
-            points.append(tuple(point))
+            points.append(tuple(key))
         return lookup[key]
 
     for wall_node in wall_ids:
@@ -53,14 +71,17 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
     ]
     source_triangle_keys = {tuple(sorted(face)) for face in source_triangles}
     source_polygons: dict[tuple[float, float, float], list[np.ndarray]] = {}
+    source_vertical_polygons: dict[float, list[np.ndarray]] = {}
     for face in source_faces:
         polygon = np.asarray(points)[list(face), :]
-        if np.ptp(polygon[:, 2]) > 1e-7:
-            continue
         angles = sorted({
             round(math.atan2(x, y), 10)
             for x, y, _ in polygon
         })
+        if np.ptp(polygon[:, 2]) > 1e-7:
+            if len(angles) == 1:
+                source_vertical_polygons.setdefault(angles[0], []).append(polygon)
+            continue
         if len(angles) != 2:
             continue
         key = (angles[0], angles[1], round(float(polygon[0, 2]), 8))
@@ -68,16 +89,28 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
 
     def on_source_surface(triangle: tuple[int, int, int]) -> bool:
         candidate = point_array[list(triangle), :]
-        if np.ptp(candidate[:, 2]) > 1e-7:
-            return False
         angles = sorted({
             round(math.atan2(x, y), 10)
             for x, y, _ in candidate
         })
-        if len(angles) != 2:
+        if np.ptp(candidate[:, 2]) <= 1e-7 and len(angles) == 2:
+            key = (angles[0], angles[1], round(float(candidate[0, 2]), 8))
+            polygons = source_polygons.get(key, ())
+        elif len(angles) == 1:
+            polygons = source_vertical_polygons.get(angles[0], ())
+            radii = np.hypot(candidate[:, 0], candidate[:, 1])
+            for polygon in polygons:
+                polygon_radii = np.hypot(polygon[:, 0], polygon[:, 1])
+                if (
+                    radii.min() >= polygon_radii.min() - 1e-8
+                    and radii.max() <= polygon_radii.max() + 1e-8
+                    and candidate[:, 2].min() >= polygon[:, 2].min() - 1e-8
+                    and candidate[:, 2].max() <= polygon[:, 2].max() + 1e-8
+                ):
+                    return True
+        else:
             return False
-        key = (angles[0], angles[1], round(float(candidate[0, 2]), 8))
-        for polygon in source_polygons.get(key, ()):
+        for polygon in polygons:
             p0, p1, p2 = polygon[:3]
             normal = np.cross(p1 - p0, p2 - p0)
             magnitude = np.linalg.norm(normal)
@@ -122,89 +155,158 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         if not math.isclose(previous, elevation, abs_tol=1e-7):
             raise ValueError("One LEGO wall interval has inconsistent bottom courses")
     if not seat_by_interval:
-        raise ValueError("Wall seat has no horizontal LEGO bottom faces")
+        horizontal_seats = np.asarray(concrete.foundation_faces, dtype=np.int64)
+        if not len(horizontal_seats):
+            raise ValueError("Wall seat has no foundation interface faces")
 
-    station_angles = sorted({angle for pair in seat_by_interval for angle in pair})
+    station_angles = [
+        round(chainage_m / 80., 10)
+        for chainage_m in concrete.wall_chainages_m
+    ]
     extension = max(size, depth) / inner
     angles = [station_angles[0] - extension, *station_angles,
               station_angles[-1] + extension]
-    interval_tops = []
-    for left, right in zip(angles, angles[1:]):
-        overlapping = [
-            top for (a, b), top in seat_by_interval.items()
-            if max(left, a) < min(right, b) + 1e-10
+    station_base_levels = list(getattr(concrete, "wall_base_levels_m", ()))
+    if len(station_base_levels) == len(station_angles):
+        source_interval_tops = [
+            float(max(left, right))
+            for left, right in zip(
+                station_base_levels, station_base_levels[1:]
+            )
         ]
-        if overlapping:
-            interval_tops.append(min(overlapping))
-        elif left < station_angles[0]:
-            interval_tops.append(min(seat_by_interval.values(),
-                                      key=lambda top: top))
-        else:
-            interval_tops.append(min(seat_by_interval.values(),
-                                      key=lambda top: top))
+        interval_tops = [
+            float(station_base_levels[0]),
+            *source_interval_tops,
+            float(station_base_levels[-1]),
+        ]
+    else:
+        interval_tops = [
+            float(seat_by_interval[tuple((left, right))])
+            if tuple((left, right)) in seat_by_interval
+            else float(seat_by_interval[min(
+                seat_by_interval,
+                key=lambda pair: min(
+                    abs(pair[0] - left) + abs(pair[1] - right),
+                    abs(pair[0] - right) + abs(pair[1] - left),
+                ),
+            )])
+            for left, right in zip(angles, angles[1:])
+        ]
 
     source_radii = {round(math.hypot(x, y), 8) for x, y, _ in coordinates[wall_ids]}
     radii = sorted(source_radii | {round(inner, 8), round(outer, 8)})
-    complete = [radii[0]]
-    for left, right in zip(radii, radii[1:]):
-        divisions = max(1, math.ceil((right - left) / size - 1e-9))
-        complete.extend(np.linspace(left, right, divisions + 1)[1:])
-    radii = list(map(float, complete))
+    radii = list(map(float, radii))
 
-    xy = {
-        (round(math.atan2(x, y), 10), round(math.hypot(x, y), 8)): (x, y)
-        for x, y, _ in coordinates[wall_ids]
-    }
+    from scipy.spatial import cKDTree
+    wall_xy_tree = cKDTree(wall_source_coordinates[:, :2])
 
     def grid(angle, radius, elevation):
-        key = (angle, round(radius, 8))
-        x, y = xy.get(key, (radius * math.sin(angle), radius * math.cos(angle)))
+        x, y = radius * math.sin(angle), radius * math.cos(angle)
+        distance, source_index = wall_xy_tree.query((x, y))
+        if distance <= 1e-6:
+            source_point = wall_source_coordinates[int(source_index)]
+            return node((source_point[0], source_point[1], elevation))
         return node((x, y, elevation))
 
-    global_levels = sorted(set(
-        [round(top, 9) for top in interval_tops]
-        + [round(top - depth, 9) for top in interval_tops]
-        + [
-            round(min(interval_tops[index:index + 2]) - depth, 9)
-            for index in range(len(interval_tops) - 1)
-        ]
-    ))
-    interval_bottoms = [
-        min(interval_tops) - depth
-        for _ in interval_tops
-    ]
+    interval_bottoms = [top - depth for top in interval_tops]
     hexes: list[tuple[int, ...]] = []
     for column, top in enumerate(interval_tops):
-        bottom = interval_bottoms[column]
-        levels = [bottom, *(level for level in global_levels if bottom < level < top), top]
-        if len(levels) < 2:
-            raise ValueError("Foundation LEGO column has no vertical thickness")
-        for lower, upper in zip(levels, levels[1:]):
-            if upper - lower <= 1e-8:
-                continue
-            for radial in range(len(radii) - 1):
-                hexes.append((
-                    grid(angles[column], radii[radial], lower),
-                    grid(angles[column + 1], radii[radial], lower),
-                    grid(angles[column + 1], radii[radial + 1], lower),
-                    grid(angles[column], radii[radial + 1], lower),
-                    grid(angles[column], radii[radial], upper),
-                    grid(angles[column + 1], radii[radial], upper),
-                    grid(angles[column + 1], radii[radial + 1], upper),
-                    grid(angles[column], radii[radial + 1], upper),
-                ))
+        for radial in range(len(radii) - 1):
+            hexes.append((
+                grid(angles[column], radii[radial], top - depth),
+                grid(angles[column + 1], radii[radial], top - depth),
+                grid(angles[column + 1], radii[radial + 1], top - depth),
+                grid(angles[column], radii[radial + 1], top - depth),
+                grid(angles[column], radii[radial], top),
+                grid(angles[column + 1], radii[radial], top),
+                grid(angles[column + 1], radii[radial + 1], top),
+                grid(angles[column], radii[radial + 1], top),
+            ))
 
+    overlap_hexes: list[tuple[int, ...]] = []
+    for boundary, (left_top, right_top) in enumerate(
+        zip(interval_tops, interval_tops[1:]), start=1
+    ):
+        high = max(left_top, right_top)
+        low = min(left_top, right_top)
+        if math.isclose(left_top, right_top, abs_tol=1e-9):
+            continue
+        overlap_column = boundary - 1 if left_top < right_top else boundary
+        if overlap_column >= len(interval_tops):
+            raise ValueError("LEGO riser overlap extends beyond the wall end")
+        if high - low > depth + 1e-7:
+            raise ValueError(
+                "LEGO riser rise exceeds one wall element course: "
+                f"rise={high - low}, element_size={depth}"
+            )
+        for radial in range(len(radii) - 1):
+            overlap_hexes.append((
+                grid(angles[overlap_column], radii[radial], low),
+                grid(angles[overlap_column + 1], radii[radial], low),
+                grid(angles[overlap_column + 1], radii[radial + 1], low),
+                grid(angles[overlap_column], radii[radial + 1], low),
+                grid(angles[overlap_column], radii[radial], high),
+                grid(angles[overlap_column + 1], radii[radial], high),
+                grid(angles[overlap_column + 1], radii[radial + 1], high),
+                grid(angles[overlap_column], radii[radial + 1], high),
+            ))
+
+    hexes.extend(overlap_hexes)
     point_array = np.asarray(points, dtype=float)
+    tetrahedra = np.empty((0, 4), dtype=np.int64)
     owner_count: Counter[tuple[int, ...]] = Counter()
     oriented: dict[tuple[int, ...], tuple[int, ...]] = {}
-    for cell in hexes:
-        for pattern in _CELL_FACES[5]:
+    cell_faces: list[list[tuple[int, ...]]] = []
+    mixed_cells = [(5, tuple(cell)) for cell in hexes]
+    for element_type, cell in mixed_cells:
+        faces = []
+        cell_center = point_array[list(cell)].mean(axis=0)
+        for pattern in _CELL_FACES[element_type]:
             face = tuple(cell[index] for index in pattern)
-            key = tuple(sorted(face))
-            owner_count[key] += 1
-            oriented[key] = face
+            for triangle in split_face(face):
+                triangle = tuple(map(int, triangle))
+                p = point_array[list(triangle)]
+                normal = np.cross(p[1] - p[0], p[2] - p[0])
+                if np.dot(normal, p.mean(axis=0) - cell_center) < 0:
+                    triangle = (triangle[0], triangle[2], triangle[1])
+                key = tuple(sorted(triangle))
+                owner_count[key] += 1
+                oriented[key] = triangle
+                faces.append(triangle)
+        cell_faces.append(faces)
 
-    roof, wall_faces, contact, terrain_risers = [], [], [], []
+    parent = list(range(len(mixed_cells)))
+
+    def component_root(cell_id: int) -> int:
+        while parent[cell_id] != cell_id:
+            parent[cell_id] = parent[parent[cell_id]]
+            cell_id = parent[cell_id]
+        return cell_id
+
+    face_cells: dict[tuple[int, ...], list[int]] = {}
+    for cell_id, faces in enumerate(cell_faces):
+        for face in faces:
+            face_cells.setdefault(tuple(sorted(face)), []).append(cell_id)
+    for owners in face_cells.values():
+        if len(owners) != 2:
+            continue
+        first, second = map(component_root, owners)
+        if first != second:
+            parent[max(first, second)] = min(first, second)
+    groups: dict[int, list[int]] = {}
+    for cell_id in range(len(mixed_cells)):
+        groups.setdefault(component_root(cell_id), []).append(cell_id)
+    shell_components = []
+    for cells_in_group in groups.values():
+        component_cells = set(cells_in_group)
+        triangles = []
+        for key, count in owner_count.items():
+            owners = face_cells[key]
+            if count != 1 or owners[0] not in component_cells:
+                continue
+            triangles.extend(split_face(oriented[key]))
+        shell_components.append(triangles)
+    roof, wall_roof, contact, terrain_risers, top_wall_faces = [], [], [], [], []
     for key, count in owner_count.items():
         if count != 1:
             continue
@@ -215,9 +317,12 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
             or on_source_surface(tuple(triangle))
             for triangle in triangles
         )
-        if matches:
-            wall_faces.extend(triangles)
+        if matches and all(
+            tuple(np.round(point_array[node_id], 6)) in wall_coordinate_keys
+            for triangle in triangles for node_id in triangle
+        ):
             roof.extend(triangles)
+            wall_roof.extend(triangles)
             continue
         face_points = point_array[list(face)]
         face_z = face_points[:, 2]
@@ -235,23 +340,122 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
                 for top in interval_tops
             )
         )
-        is_top_riser = is_internal_riser
+        station_pair = None
+        if is_internal_riser:
+            station = round(math.atan2(
+                face_points[:, 0].mean(), face_points[:, 1].mean()
+            ), 10)
+            station_index = next(
+                (index for index, angle_value in enumerate(angles)
+                 if math.isclose(
+                     station, angle_value, abs_tol=1e-9
+                 )),
+                None,
+            )
+            if station_index is not None and 0 < station_index < len(interval_tops):
+                station_pair = (
+                    sorted(interval_tops[station_index - 1:station_index + 1]),
+                    sorted(interval_bottoms[station_index - 1:station_index + 1]),
+                )
+        face_levels = sorted((float(face_z.min()), float(face_z.max())))
+        is_top_riser = (
+            is_internal_riser
+            and station_pair is not None
+            and not (
+                face_levels[0] >= station_pair[1][0] - 1e-7
+                and face_levels[1] <= station_pair[1][1] + 1e-7
+            )
+        )
         if is_top_surface or is_top_riser:
             roof.extend(triangles)
             if is_top_riser:
                 terrain_risers.extend(triangles)
         else:
             contact.extend(triangles)
+    foundation_nodes = {
+        int(node_id) for _, cell in mixed_cells for node_id in cell
+    }
+    exterior_face_keys = {
+        key for key, count in owner_count.items() if count == 1
+    }
+    wall_faces = list(wall_roof)
+    wall_faces = [
+        face for face in wall_faces
+        if np.linalg.norm(np.cross(
+            point_array[face[1]] - point_array[face[0]],
+            point_array[face[2]] - point_array[face[0]],
+        )) > 1e-12
+    ]
+    if not wall_faces:
+        roof_candidates = [
+            np.linalg.norm(
+                point_array[list(triangle), None, :]
+                - wall_source_coordinates[None, :, :],
+                axis=2,
+            ).min(axis=1).max()
+            for triangle in roof
+        ]
+        nearest_roof = int(np.argmin(roof_candidates)) if roof_candidates else -1
+        roof_distance = (
+            float(roof_candidates[nearest_roof]) if roof_candidates else float("inf")
+        )
+        roof_example = (
+            point_array[list(roof[nearest_roof])].tolist()
+            if nearest_roof >= 0 else []
+        )
+        wall_faces = [
+            triangle for triangle in source_triangles
+            if all(int(node_id) in foundation_nodes for node_id in triangle)
+        ]
+        if not wall_faces:
+            raise ValueError(
+                "LEGO foundation has no exact wall-seat triangles; "
+                f"roof_faces={len(roof)}, source_faces={len(source_triangles)}, "
+                f"minimum_roof_distance_m={roof_distance}, "
+                f"roof_example={roof_example}, "
+                f"owned_source_nodes={sum(int(node_id) in foundation_nodes for node_id in wall_ids)}"
+            )
+    wall_faces = [
+        tuple(map(int, face))
+        for face in np.unique(
+            np.sort(np.asarray(wall_faces, dtype=np.int64), axis=1),
+            axis=0,
+        )
+    ]
     if not wall_faces:
         raise ValueError("LEGO foundation has no exact wall-seat subtriangles")
     if not contact:
         raise ValueError("LEGO foundation has no bedrock contact")
+    contact = [
+        face for face in contact
+        if np.linalg.norm(np.cross(
+            point_array[face[1]] - point_array[face[0]],
+            point_array[face[2]] - point_array[face[0]],
+        )) > 1e-12
+    ]
+    contact = [
+        tuple(map(int, face))
+        for face in np.unique(
+            np.sort(np.asarray(contact, dtype=np.int64), axis=1),
+            axis=0,
+        )
+    ]
+    roof = [
+        tuple(map(int, face))
+        for face in np.unique(
+            np.sort(np.asarray(roof, dtype=np.int64), axis=1),
+            axis=0,
+        )
+    ]
+    terrain_risers = [
+        tuple(map(int, face))
+        for face in np.unique(
+            np.sort(np.asarray(terrain_risers, dtype=np.int64), axis=1),
+            axis=0,
+        )
+    ] if terrain_risers else []
 
     hexahedra = np.asarray(hexes, dtype=np.int64)
-    tetrahedra = np.asarray(
-        [tet for cell in hexes for tet in split_cell(point_array, 5, cell)],
-        dtype=np.int64,
-    )
     volume = 0.
     for pattern in _HEX_TETRAHEDRA:
         tetra = point_array[hexahedra[:, pattern]]
@@ -260,28 +464,87 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
             np.cross(tetra[:, 1] - tetra[:, 0], tetra[:, 2] - tetra[:, 0]),
             tetra[:, 3] - tetra[:, 0],
         )).sum() / 6.)
+    if len(tetrahedra):
+        xyz = point_array[tetrahedra]
+        volume += float(np.abs(np.linalg.det(
+            xyz[:, 1:] - xyz[:, :1]
+        )).sum() / 6.)
 
     snap = np.asarray([
         np.linalg.norm(point_array[node(coordinates[n])] - coordinates[n])
         for n in wall_ids
     ])
+    upper_angles = []
+    p = point_array[np.asarray(wall_faces, dtype=np.int64)]
+    normals = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    if np.any(lengths <= 1e-12):
+        raise ValueError("LEGO wall/foundation interface has a degenerate face")
+    horizontal_normal = np.abs(normals[:, 2]) / lengths
+    upper_angles.extend(np.degrees(np.arccos(
+        horizontal_normal[
+            (horizontal_normal > 1e-7)
+            & (horizontal_normal < 1. - 1e-7)
+        ]
+    )).tolist())
+    lower_angles = []
+    for face in contact:
+        p = point_array[np.asarray(face, dtype=np.int64)]
+        normal = np.cross(p[1] - p[0], p[2] - p[0])
+        magnitude = np.linalg.norm(normal)
+        if magnitude <= 1e-12:
+            raise ValueError("LEGO foundation/bedrock interface has a degenerate face")
+        horizontal_normal = abs(float(normal[2])) / magnitude
+        if 1e-7 < horizontal_normal < 1. - 1e-7:
+            lower_angles.append(float(np.degrees(np.arccos(
+                horizontal_normal
+            ))))
     report = {
         "present": True,
         "material": "concrete",
         "region_id": 3,
         "depth_m": depth,
+        "requested_depth_m": requested_depth,
+        "quantized_depth_m": depth,
         "side_margin_m": margin,
+        "requested_side_margin_m": requested_margin,
+        "quantized_side_margin_m": margin,
         "width_m": width,
         "radial_limits_m": [inner, outer],
         "seat_definition": "lego_interval_course",
-        "depth_definition": "whole horizontal vertical courses",
+        "depth_definition": "one vertical HEXA8 element at exact configured depth",
         "construction_cell_type": "hexahedron",
         "construction_hexahedra": len(hexes),
-        "solver_cell_type": "tetrahedron",
-        "solver_tetrahedra": len(tetrahedra),
+        "construction_tetrahedra": 0,
+        "off_wedge_bedrock_tetrahedra": 0,
+        "solver_cell_type": "hexahedron",
+        "solver_hexahedra": len(hexahedra),
+        "interfaces": {
+            "wall_foundation_faces": len(wall_faces),
+            "foundation_bedrock_faces": len(contact),
+            "oblique_faces": len(upper_angles) + len(lower_angles),
+        },
+        "orthogonal_interfaces": {
+            "wall_foundation_faces": len(wall_faces),
+            "foundation_bedrock_faces": len(contact),
+            "oblique_faces": len(upper_angles) + len(lower_angles),
+        },
         "element_size_m": size,
         "minimum_vertical_thickness_m": depth,
         "minimum_normal_thickness_m": depth,
+        "column_depths_m": [
+            float(top - bottom)
+            for top, bottom in zip(interval_tops, interval_bottoms)
+        ],
+        "maximum_column_depth_error_m": max(
+            abs((top - bottom) - depth)
+            for top, bottom in zip(interval_tops, interval_bottoms)
+        ),
+        "junction_overlap_m": 0.0,
+        "core_cells_in_z": 1,
+        "lower_wedge_tetrahedra": 0,
+        "lower_wedge_slope_angles_deg": [],
+        "upper_wedge_slope_angles_deg": [],
         "chamfer_count": 0,
         "volume_m3": volume,
         "open_excavation_volume_m3": 0.0,
@@ -294,6 +557,28 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
             "matched_faces": len(wall_faces),
         },
     }
+    lego_lattice = {
+        "station_angles": np.unique(np.arctan2(
+            point_array[np.unique(np.asarray(contact, dtype=np.int64))][:, 0],
+            point_array[np.unique(np.asarray(contact, dtype=np.int64))][:, 1],
+        )),
+        "radial_radii_m": np.unique(np.hypot(
+            point_array[np.unique(np.asarray(contact, dtype=np.int64))][:, 0],
+            point_array[np.unique(np.asarray(contact, dtype=np.int64))][:, 1],
+        )),
+        "interval_tops_m": np.asarray(interval_tops, dtype=float),
+        "interval_bottoms_m": np.asarray(interval_bottoms, dtype=float),
+        "contact_levels_m": np.unique(np.asarray(
+            points, dtype=float
+        )[np.unique(np.asarray(contact, dtype=np.int64)), 2]),
+        "wall_face_nodes": np.asarray(
+            source_triangles, dtype=np.int64
+        ),
+        "shell_components": [
+            np.asarray(component, dtype=np.int64)
+            for component in shell_components
+        ],
+    }
     return FoundationMesh(
         point_array, tetrahedra, np.asarray(roof, dtype=np.int64),
         np.asarray(wall_faces, dtype=np.int64),
@@ -301,4 +586,6 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         np.asarray(hexes, dtype=np.int64),
         np.asarray(roof, dtype=np.int64),
         np.asarray(terrain_risers, dtype=np.int64),
+        lego_lattice,
+        np.asarray(top_wall_faces, dtype=np.int64).reshape(-1, 3),
     )

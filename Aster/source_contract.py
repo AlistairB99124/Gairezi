@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 
 import numpy as np
+from scipy.spatial import cKDTree
+
+SOURCE_SNAP_TOLERANCE_M = 1e-6
 
 
 def sha256(path: Path) -> str:
@@ -246,43 +249,59 @@ def source_springs(source_mesh: Path, coords: np.ndarray, faces: np.ndarray, tag
         master_faces = faces[tags == target(blocks[int(mortar[1])])]
         slave_area = nodal_areas(coords, slave_faces)
         master_ids = np.unique(master_faces)
-        coordinate_to_master = {}
-        for node in master_ids:
-            key = tuple(np.round(coords[node], 8))
-            if key in coordinate_to_master:
+        master_tree = cKDTree(coords[master_ids])
+        master_for_node: dict[int, int] = {}
+        for node in np.unique(np.concatenate((slave_faces, master_faces)).ravel()):
+            candidates = master_tree.query_ball_point(
+                coords[node], SOURCE_SNAP_TOLERANCE_M
+            )
+            if len(candidates) > 1:
                 raise ValueError(f"Ambiguous master coordinates on {name}")
-            coordinate_to_master[key] = int(node)
+            if candidates:
+                master_for_node[int(node)] = int(master_ids[candidates[0]])
         coefficients = np.array([real_value(block, f"Mortar BC Coefficient Displacement {i}") for i in (1, 2, 3)])
         if (coefficients <= 0).any():
             raise ValueError(f"Nonpositive interface stiffness on {name}")
-        if any(tuple(np.round(coords[node], 8)) not in coordinate_to_master
+        if any(int(node) not in master_for_node
                for node in np.unique(slave_faces)):
             raise ValueError(f"Nonmatching two-sided spring surface {name}")
         master_topology = {tuple(sorted(face)) for face in master_faces.tolist()}
-        mapped = np.asarray([[coordinate_to_master[tuple(np.round(coords[node], 8))]
+        mapped = np.asarray([[master_for_node[int(node)]
                               for node in face] for face in slave_faces], dtype=np.int64)
         mapped_topology = {tuple(sorted(face)) for face in mapped.tolist()}
-        mapped_nodes = {
-            tuple(np.round(coords[node], 8)) for face in mapped for node in face
-        }
-        master_nodes = {
-            tuple(np.round(coords[node], 8)) for face in master_faces for node in face
-        }
-        if mapped_nodes != master_nodes:
-            raise ValueError(f"Source interface node sets do not match on {name}")
+        if (
+            mapped_topology != master_topology
+            or len(mapped) != len(master_faces)
+            or set(mapped.ravel()) != set(master_ids.tolist())
+        ):
+            raise ValueError(f"Source interface triangulations do not match on {name}")
         joint_slave.extend(slave_faces)
         joint_master.extend(mapped)
         joint_coefficients.extend([coefficients] * len(slave_faces))
         for node, area in slave_area.items():
-            other = coordinate_to_master.get(tuple(np.round(coords[node], 8)))
-            if other is None or node == other or np.linalg.norm(coords[node] - coords[other]) > 1e-7:
+            other = master_for_node.get(int(node))
+            if (
+                other is None
+                or np.linalg.norm(coords[node] - coords[other])
+                > SOURCE_SNAP_TOLERANCE_M
+            ):
                 raise ValueError(f"Nonmatching two-sided spring surface {name}, node {node}")
+            if node == other:
+                continue
             pairs.append((node, other))
             stiffness.append(coefficients * area)
             names.append(f"SPR_IF_{len(names):05d}")
             areas.append(area)
             interface_names.append(name)
-    if not pairs and support_mode != "elastic_layer":
+    fully_bonded_concrete = (
+        diag.get("wall_foundation_connection") == "bonded"
+        and diag.get("foundation_bedrock_connection") == "bonded"
+    )
+    if (
+        not pairs
+        and support_mode != "elastic_layer"
+        and not fully_bonded_concrete
+    ):
         raise ValueError("Saved case contains no supported spring interfaces")
 
     support_by_node: dict[int, np.ndarray] = {}

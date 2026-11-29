@@ -14,6 +14,100 @@ except ModuleNotFoundError as error:
     exporter = None
 
 
+class WholeModelTopologyTests(unittest.TestCase):
+    def test_native_crack_export_accepts_unrecovered_foundation_stress(self):
+        from Aster.export_paraview import export_mesh
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+                [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
+                [0., 0., -1.], [1., 0., -1.], [1., 1., -1.], [0., 1., -1.],
+            ]),
+            "hexa8_wall": np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]]),
+            "hexa8_foundation": np.asarray([[8, 9, 10, 11, 0, 1, 2, 3]]),
+            "tetra4_foundation": np.empty((0, 4), dtype=np.int64),
+            "tetra4_bedrock": np.asarray([[8, 9, 10, 11]]),
+            "hexa8_bedrock": np.empty((0, 8), dtype=np.int64),
+            "quad8_joints": np.empty((0, 8), dtype=np.int64),
+            "tri3_wall_foundation_contact": np.empty((0, 3), dtype=np.int64),
+            "tri3_foundation_bedrock_contact": np.empty((0, 3), dtype=np.int64),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            result = export_mesh(
+                arrays, np.zeros_like(arrays["nodes"]), Path(directory),
+                np.empty(0), np.empty(0),
+                concrete_cell_stress={"max_principal_stress_pa": np.array([1., np.nan])},
+            )
+            self.assertTrue(Path(result["vtu"]).is_file())
+
+    def test_buried_bedrock_centroid_is_detected(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _bedrock_cells_in_foundation_trench,
+            _foundation_contains_bedrock_centroids,
+        )
+        points = np.asarray([
+            [-1., -1., -1.], [1., -1., -1.],
+            [1., 1., -1.], [-1., 1., -1.],
+            [-1., -1., 1.], [1., -1., 1.],
+            [1., 1., 1.], [-1., 1., 1.],
+            [-1., -1., 2.], [1., -1., 2.],
+            [1., 1., 2.], [-1., 1., 2.],
+            [.13, .07, .11], [.14, .07, .11],
+            [.13, .08, .11], [.13, .07, .12],
+        ])
+        foundation = np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]])
+        buried = np.asarray([[12, 13, 14, 15]])
+        outside = np.asarray([[8, 9, 10, 11]])
+        self.assertTrue(_foundation_contains_bedrock_centroids(
+            points, foundation, buried
+        )[0])
+        self.assertFalse(_foundation_contains_bedrock_centroids(
+            points, foundation, outside
+        )[0])
+        cap = np.asarray([[8, 9, 10, 11]])
+        self.assertFalse(_bedrock_cells_in_foundation_trench(
+            points, foundation, cap
+        )[0])
+
+    def test_whole_model_has_distinct_wall_foundation_and_bedrock_blocks(self):
+        from Aster.export_paraview import export_whole_model_topology
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., 0.], [1., 0., 0.], [1., 1., 0.],
+                [0., 1., 0.], [0., 0., 1.], [1., 0., 1.],
+                [1., 1., 1.], [0., 1., 1.], [0., 0., -1.],
+                [1., 0., -1.], [1., 1., -1.], [0., 1., -1.],
+            ]),
+            "hexa8_wall": np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]]),
+            "hexa8_foundation": np.asarray([
+                [8, 9, 10, 11, 0, 1, 2, 3],
+            ]),
+            "tetra4_foundation": np.empty((0, 4), dtype=np.int64),
+            "tetra4_bedrock": np.asarray([
+                [8, 9, 10, 11],
+            ]),
+            "hexa8_bedrock": np.empty((0, 8), dtype=np.int64),
+            "tri3_wall_foundation_contact": np.asarray([[0, 1, 2]]),
+            "tri3_foundation_bedrock_contact": np.asarray([[8, 9, 10]]),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            result = export_whole_model_topology(arrays, Path(directory))
+            collection = ET.parse(result["vtm"]).getroot()
+            names = {
+                item.attrib["name"]
+                for item in collection.findall(".//DataSet")
+            }
+            self.assertEqual(names, {
+                "Wall", "Foundation", "Bedrock",
+                "Wall Foundation Contact",
+                "Foundation Bedrock Contact",
+            })
+            self.assertEqual(
+                result["bodies"],
+                {"wall": 1, "foundation": 1, "bedrock": 1},
+            )
+
+
 @unittest.skipIf(exporter is None, "Requires Code_Aster's bundled MEDLoader")
 class StressExportTests(unittest.TestCase):
     def test_uniaxial_hydrostatic_and_shear_invariants(self):
@@ -53,7 +147,10 @@ class StressExportTests(unittest.TestCase):
         sigm.setTime(1., 1, 1)
         with tempfile.TemporaryDirectory(suffix=".aster") as directory:
             target = Path(directory) / "result_stress.vtu"
-            self.assertEqual(exporter.export_stress_vtu(sigm, target), target)
+            self.assertEqual(
+                exporter.export_stress_vtu(sigm, target, np.asarray([3])),
+                target,
+            )
             # MEDCoupling appends raw binary after the XML metadata.
             header = target.read_bytes().split(b"<AppendedData", 1)[0]
             root = ET.fromstring(header + b"</VTKFile>")
@@ -64,6 +161,11 @@ class StressExportTests(unittest.TestCase):
             self.assertEqual({array.attrib["Name"] for array in arrays},
                              set(exporter.stress_scalars(np.zeros((4, 6)))))
             self.assertTrue(all(array.attrib.get("NumberOfComponents", "1") == "1" for array in arrays))
+            cell_arrays = piece.findall("./CellData/DataArray")
+            self.assertEqual(
+                {array.attrib["Name"] for array in cell_arrays},
+                {"GeometryIds"},
+            )
 
     def test_extract_excludes_reference_cells_and_preserves_coincident_sides(self):
         ml = exporter.ml

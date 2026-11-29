@@ -52,6 +52,7 @@ def find_latest_source_mesh() -> Path | None:
 WALL_VOLUME_TAG = 1
 BEDROCK_VOLUME_TAG = 2
 FOUNDATION_VOLUME_TAG = 3
+FOUNDATION_ROCK_CONTACT_TAG = 2000
 # Optional mortar fill on the wall's thickness steps (Elmer/regions/mortar_fill.py). It is
 # exported as its own block ("tetra4_mortar", MED group MORTAR) and never as concrete, so
 # concrete volume, material and stress reporting stay wall + foundation only.
@@ -300,6 +301,162 @@ def _extract_boundary_triangles(tet_nodes: np.ndarray) -> np.ndarray:
     return unique_faces[counts == 1]
 
 
+def _extract_hexa_boundary_triangles(hex_nodes: np.ndarray) -> np.ndarray:
+    if hex_nodes.size == 0:
+        return np.empty((0, 3), dtype=np.int64)
+    quad_patterns = (
+        (0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
+        (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0),
+    )
+    faces = np.concatenate([
+        hex_nodes[:, pattern] for pattern in quad_patterns
+    ], axis=0)
+    sorted_faces = np.sort(faces, axis=1)
+    oriented = {
+        tuple(key): tuple(face)
+        for face, key in zip(faces, sorted_faces)
+    }
+    unique_faces, counts = np.unique(
+        sorted_faces, axis=0, return_counts=True
+    )
+    exterior = np.asarray([
+        oriented[tuple(key)] for key in unique_faces[counts == 1]
+    ], dtype=np.int64)
+    if not len(exterior):
+        return np.empty((0, 3), dtype=np.int64)
+    triangles = []
+    for face in exterior:
+        start = int(np.argmin(face))
+        a, b, c, d = np.roll(face, -start)
+        triangles.extend(((a, b, c), (a, c, d)))
+    return np.sort(np.asarray(triangles, dtype=np.int64), axis=1)
+
+
+def _foundation_contains_bedrock_centroids(
+    points: np.ndarray,
+    foundation_hex: np.ndarray,
+    bedrock_tet: np.ndarray,
+) -> np.ndarray:
+    """Return bedrock cells whose centroid lies inside a foundation HEXA8."""
+    if not len(foundation_hex) or not len(bedrock_tet):
+        return np.zeros(len(bedrock_tet), dtype=bool)
+    from scipy.spatial import cKDTree
+
+    patterns = np.asarray([
+        (0, 1, 2, 6), (0, 2, 3, 6),
+        (0, 4, 5, 6), (0, 5, 1, 6),
+        (0, 3, 7, 6), (0, 7, 4, 6),
+    ])
+    foundation_centres = points[foundation_hex].mean(axis=1)
+    bedrock_centres = points[bedrock_tet].mean(axis=1)
+    queries = bedrock_centres
+    query_cells = np.arange(len(bedrock_tet))
+    candidates = cKDTree(foundation_centres).query(
+        queries, k=min(12, len(foundation_hex))
+    )[1]
+    if candidates.ndim == 1:
+        candidates = candidates[:, None]
+    inside = np.zeros(len(bedrock_tet), dtype=bool)
+    for foundation_id in range(len(foundation_hex)):
+        rows = np.flatnonzero(
+            np.any(candidates == foundation_id, axis=1)
+        )
+        if not len(rows):
+            continue
+        selected = queries[rows]
+        found = np.zeros(len(rows), dtype=bool)
+        for tetrahedron in points[foundation_hex[foundation_id][patterns]]:
+            barycentric = np.linalg.solve(
+                (tetrahedron[1:] - tetrahedron[0]).T,
+                np.broadcast_to(
+                    (selected - tetrahedron[0]).T,
+                    (3, len(selected)),
+                ),
+            ).T
+            found |= (
+                (barycentric.min(axis=1) > 1e-7)
+                & (barycentric.sum(axis=1) < 1. - 1e-7)
+            )
+        inside[query_cells[rows]] |= found
+
+    bedrock_centres = points[bedrock_tet].mean(axis=1)
+    near_bedrock = cKDTree(bedrock_centres).query(
+        foundation_centres, k=min(20, len(bedrock_tet))
+    )[1]
+    if near_bedrock.ndim == 1:
+        near_bedrock = near_bedrock[:, None]
+    for foundation_id, candidates in enumerate(near_bedrock):
+        point = foundation_centres[foundation_id]
+        for bedrock_id in candidates:
+            tetrahedron = points[bedrock_tet[int(bedrock_id)]]
+            try:
+                barycentric = np.linalg.solve(
+                    (tetrahedron[1:] - tetrahedron[0]).T,
+                    point - tetrahedron[0],
+                )
+            except np.linalg.LinAlgError:
+                continue
+            if (
+                barycentric.min() > 1e-7
+                and barycentric.sum() < 1. - 1e-7
+            ):
+                inside[int(bedrock_id)] = True
+                break
+    return inside
+
+
+def _bedrock_cells_in_foundation_trench(
+    points: np.ndarray,
+    foundation_hex: np.ndarray,
+    bedrock_tet: np.ndarray,
+) -> np.ndarray:
+    """Cells occupying the vertical prism removed for the foundation trench."""
+    if not len(foundation_hex) or not len(bedrock_tet):
+        return np.zeros(len(bedrock_tet), dtype=bool)
+    from scipy.spatial import cKDTree
+
+    foundation_xy = points[foundation_hex, :2]
+    foundation_centres = foundation_xy.mean(axis=1)
+    bedrock_centres = points[bedrock_tet].mean(axis=1)
+    candidates = cKDTree(foundation_centres).query(
+        bedrock_centres[:, :2], k=min(12, len(foundation_hex))
+    )[1]
+    if candidates.ndim == 1:
+        candidates = candidates[:, None]
+    inside = np.zeros(len(bedrock_tet), dtype=bool)
+
+    def within_polygon_xy(point: np.ndarray, polygon: np.ndarray) -> bool:
+        crossings = False
+        previous = polygon[-1]
+        for current in polygon:
+            if (current[1] > point[1]) != (previous[1] > point[1]):
+                crossing_x = (
+                    (previous[0] - current[0])
+                    * (point[1] - current[1])
+                    / (previous[1] - current[1])
+                    + current[0]
+                )
+                if point[0] < crossing_x:
+                    crossings = not crossings
+            previous = current
+        return crossings
+
+    bottom_z = points[foundation_hex, 2].min(axis=1)
+    top_z = points[foundation_hex, 2].max(axis=1)
+    for bedrock_id, nearby in enumerate(candidates):
+        centre = bedrock_centres[bedrock_id]
+        for foundation_id in nearby:
+            polygon = foundation_xy[int(foundation_id), [0, 1, 2, 3]]
+            if (
+                centre[2] >= bottom_z[int(foundation_id)] - 1e-8
+                and centre[2] <= top_z[int(foundation_id)] + 1e-8
+                and within_polygon_xy(centre[:2], polygon)
+            ):
+                inside[bedrock_id] = True
+                break
+    return inside
+
+
 def _wall_foundation_tributary_areas(
     coords: np.ndarray, wall_tet_nodes: np.ndarray, wall_interface_nodes: set[int],
 ) -> dict[int, float]:
@@ -367,6 +524,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     coords, (hexes, hex_tags, hex_rows), (tets, tet_tags, tet_rows), \
         (tris, tri_tags, tri_rows), (quads, quad_tags, quad_rows) = _read_gmsh_mixed_ascii(source_mesh)
     wall = hexes[hex_tags == WALL_VOLUME_TAG]
+    tet_wall = tets[tet_tags == WALL_VOLUME_TAG]
+    tet_wall_rows = tet_rows[tet_tags == WALL_VOLUME_TAG]
     hex_bedrock = hexes[hex_tags == BEDROCK_VOLUME_TAG]
     hex_bedrock_rows = hex_rows[hex_tags == BEDROCK_VOLUME_TAG]
     hex_foundation = hexes[hex_tags == FOUNDATION_VOLUME_TAG]
@@ -375,29 +534,226 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     tet_foundation_rows = tet_rows[tet_tags == FOUNDATION_VOLUME_TAG]
     tet_bedrock = tets[tet_tags == BEDROCK_VOLUME_TAG]
     tet_bedrock_rows = tet_rows[tet_tags == BEDROCK_VOLUME_TAG]
-    if not len(wall) or bool(len(hex_foundation)) == bool(len(tet_foundation)):
-        raise MeshExportError("Native mesh requires HEXA8 wall and one foundation topology")
-    if bool(len(hex_bedrock)) == bool(len(tet_bedrock)):
-        raise MeshExportError("Native mixed mesh requires exactly one bedrock cell topology")
+    if not len(wall) or not (len(hex_foundation) or len(tet_foundation)):
+        raise MeshExportError(
+            "Native mesh requires HEXA8 wall and foundation HEXA8/TETRA4 cells"
+        )
+    diagnostic_path = source_mesh.parent / "diagnostic.json"
+    if not diagnostic_path.is_file():
+        raise MeshExportError("Native mixed export requires source diagnostic.json")
+    diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    from Elmer.model_config import bedrock_analysis_mode
+    source_config_path = source_mesh.parent / "config.json"
+    if not source_config_path.is_file():
+        raise MeshExportError("Native mixed export requires source config.json")
+    analysis_mode = bedrock_analysis_mode(json.loads(
+        source_config_path.read_text(encoding="utf-8")
+    ))
+    if analysis_mode == "full_volume":
+        if bool(len(hex_bedrock)) == bool(len(tet_bedrock)):
+            raise MeshExportError(
+                "Full-volume native mesh requires exactly one bedrock cell topology"
+            )
+        saved_contact_tag = diagnostic.get("boundary_id_map", {}).get(
+            str(FOUNDATION_ROCK_CONTACT_TAG)
+        )
+        if saved_contact_tag is None:
+            raise MeshExportError(
+                "Source mesh lacks the tagged foundation/bedrock contact"
+            )
+        source_foundation_rock_contact = tris[
+            tri_tags == int(saved_contact_tag)
+        ]
+        if not len(source_foundation_rock_contact):
+            raise MeshExportError(
+                "Tagged foundation/bedrock contact has no triangles"
+            )
+    else:
+        if len(hex_bedrock) or len(tet_bedrock):
+            raise MeshExportError(
+                "Elastic-layer native mesh unexpectedly contains bedrock volume cells"
+            )
+        source_foundation_rock_contact = np.empty(
+            (0, 3), dtype=np.int64
+        )
+    source_contact_faces = [
+        frozenset(map(int, face))
+        for face in source_foundation_rock_contact
+    ]
+    locked_contact_faces = set(source_contact_faces)
+    contact_index_by_edge: dict[frozenset[int], list[frozenset[int]]] = {}
+    for face in source_contact_faces:
+        vertices = sorted(face)
+        for edge in (
+            frozenset(vertices[:2]),
+            frozenset((vertices[0], vertices[2])),
+            frozenset(vertices[1:]),
+        ):
+            contact_index_by_edge.setdefault(edge, []).append(face)
+    for edge_faces in contact_index_by_edge.values():
+        for left_index, left in enumerate(edge_faces):
+            for right in edge_faces[left_index + 1:]:
+                quad = sorted(left | right)
+                if len(quad) != 4:
+                    continue
+                locked_contact_faces.update(
+                    frozenset(triangle)
+                    for triangle in (
+                        quad[:3],
+                        quad[:2] + quad[3:],
+                        quad[0:1] + quad[2:],
+                        quad[1:],
+                    )
+                )
+    locked_face_patterns = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+    locked_contact_nodes = {
+        int(node_id)
+        for face in locked_contact_faces
+        for node_id in face
+    }
+    protected_bedrock_cells = np.asarray([
+        any(
+            frozenset(map(int, cell[list(pattern)])) in locked_contact_faces
+            for pattern in locked_face_patterns
+        )
+        or any(int(node_id) in locked_contact_nodes for node_id in cell)
+        for cell in tet_bedrock
+    ], dtype=bool)
+    removed_foundation_connectors = 0
+    # The connector cells are deliberately retained: removing them makes the
+    # foundation a collection of edge-touching solids and Code_Aster rejects
+    # the disconnected 3-D model. They are reported separately from the
+    # quantized requested depth.
+    concrete_for_support = np.concatenate((
+        wall.ravel(),
+        tet_wall.ravel(),
+        hex_foundation.ravel(),
+        tet_foundation.ravel(),
+    )).reshape(-1, 1)
+    protected_mask = np.zeros(len(coords), dtype=bool)
+    protected_mask[np.unique(concrete_for_support)] = True
+    protected_mask[np.unique(tris[np.isin(
+        tri_tags,
+        (ROCK_BOTTOM_FACE_TAG, *ROCK_SIDE_FACE_TAGS),
+    )])] = True
+    protected_mask[np.unique(quads[np.isin(
+        quad_tags,
+        (ROCK_BOTTOM_FACE_TAG, *ROCK_SIDE_FACE_TAGS),
+    )])] = True
+    trench_bedrock_dropped = 0
+    for _ in range(12):
+        trench_cells = _bedrock_cells_in_foundation_trench(
+            coords,
+            hex_foundation,
+            tet_bedrock,
+        )
+        trench_cells |= _foundation_contains_bedrock_centroids(
+            coords,
+            hex_foundation,
+            tet_bedrock,
+        )
+        if len(protected_bedrock_cells):
+            trench_cells &= ~protected_bedrock_cells
+        removed = int(trench_cells.sum())
+        trench_bedrock_dropped += removed
+        if not removed:
+            break
+        tet_bedrock = tet_bedrock[~trench_cells]
+        tet_bedrock_rows = tet_bedrock_rows[~trench_cells]
+        protected_bedrock_cells = protected_bedrock_cells[~trench_cells]
+    bedrock_slivers_dropped = 0
+    if len(tet_bedrock):
+        for _ in range(24):
+            p = coords[tet_bedrock]
+            maximum_edge = np.max([
+                np.linalg.norm(p[:, first] - p[:, second], axis=1)
+                for first, second in (
+                    (0, 1), (0, 2), (0, 3),
+                    (1, 2), (1, 3), (2, 3),
+                )
+            ], axis=0)
+            cell_volume = np.abs(np.einsum(
+                "ij,ij->i",
+                np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]),
+                p[:, 3] - p[:, 0],
+            )) / 6.
+            cell_quality = maximum_edge ** 3 / np.maximum(
+                cell_volume, 1e-300
+            )
+            support_counts = np.bincount(
+                tet_bedrock.ravel(), minlength=len(coords)
+            )
+            bad_quality_by_node = np.ones(len(coords), dtype=bool)
+            for cell_id, cell in enumerate(tet_bedrock):
+                if cell_quality[cell_id] <= 2000.:
+                    bad_quality_by_node[cell] = False
+            poor_tips = (
+                (support_counts > 0)
+                & (support_counts <= 3)
+                & ~protected_mask
+                & bad_quality_by_node
+            )
+            remove = (
+                np.any(poor_tips[tet_bedrock], axis=1)
+                & ~protected_bedrock_cells
+            )
+            count = int(remove.sum())
+            if not count:
+                break
+            bedrock_slivers_dropped += count
+            tet_bedrock = tet_bedrock[~remove]
+            tet_bedrock_rows = tet_bedrock_rows[~remove]
+            protected_bedrock_cells = protected_bedrock_cells[~remove]
+    weak_bedrock_dropped = 0
+    buried_bedrock = _foundation_contains_bedrock_centroids(
+        coords,
+        hex_foundation,
+        tet_bedrock,
+    )
+    buried_bedrock &= ~protected_bedrock_cells
+    if np.any(buried_bedrock):
+        if len(protected_bedrock_cells):
+            buried_bedrock &= ~protected_bedrock_cells
+        tet_bedrock = tet_bedrock[~buried_bedrock]
+        tet_bedrock_rows = tet_bedrock_rows[~buried_bedrock]
+        protected_bedrock_cells = protected_bedrock_cells[~buried_bedrock]
+        trench_bedrock_dropped += int(buried_bedrock.sum())
+        buried_bedrock = _foundation_contains_bedrock_centroids(
+            coords,
+            hex_foundation,
+            tet_bedrock,
+        )
+        buried_bedrock &= ~protected_bedrock_cells
+    if np.any(buried_bedrock):
+        examples = np.flatnonzero(buried_bedrock)[:8].tolist()
+        raise MeshExportError(
+            "Bedrock occupies the foundation trench: "
+            f"{int(buried_bedrock.sum())} tetrahedra have centroids inside "
+            f"foundation HEXA8 cells; examples={examples}"
+        )
     unknown = hex_tags[~np.isin(
         hex_tags, (WALL_VOLUME_TAG, FOUNDATION_VOLUME_TAG, BEDROCK_VOLUME_TAG)
     )]
     if len(unknown):
         raise MeshExportError(f"Unexpected hexa tags in native mixed mesh: {sorted(set(unknown))}")
     unknown = tet_tags[~np.isin(
-        tet_tags, (FOUNDATION_VOLUME_TAG, BEDROCK_VOLUME_TAG, MORTAR_FILL_VOLUME_TAG)
+        tet_tags, (WALL_VOLUME_TAG, FOUNDATION_VOLUME_TAG,
+                   BEDROCK_VOLUME_TAG, MORTAR_FILL_VOLUME_TAG)
     )]
     if len(unknown):
         raise MeshExportError(f"Unexpected tetra tags in native mixed mesh: {sorted(set(unknown))}")
     kept = np.unique(np.concatenate((
         wall.ravel(),
-        (hex_foundation if len(hex_foundation) else tet_foundation).ravel(),
+        tet_wall.ravel(),
+        hex_foundation.ravel(),
+        tet_foundation.ravel(),
         (hex_bedrock if len(hex_bedrock) else tet_bedrock).ravel(),
     ), dtype=np.int64))
     dense = np.full(len(coords), -1, dtype=np.int64)
     dense[kept] = np.arange(len(kept))
     nodes = coords[kept]
     wall = dense[wall]
+    tet_wall = dense[tet_wall]
     hex_foundation = dense[hex_foundation]
     tet_foundation = dense[tet_foundation]
     hex_bedrock = dense[hex_bedrock]
@@ -429,9 +785,156 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         spring_tris, spring_tags = tris, tri_tags
     contract = source_springs(source_mesh, coords, spring_tris, spring_tags)
     pairs = dense[contract["pairs"]]
+    invalid_pairs = np.flatnonzero(np.any(pairs < 0, axis=1))
+    if len(invalid_pairs):
+        examples = [
+            {
+                "spring": int(row),
+                "interface": str(contract["interfaces"][row]),
+                "source_nodes": [int(value) for value in contract["pairs"][row]],
+            }
+            for row in invalid_pairs[:8]
+        ]
+        raise MeshExportError(
+            "Wall/foundation spring endpoints do not belong to retained volume "
+            f"cells; invalid_springs={len(invalid_pairs)}, examples={examples}"
+        )
+    dense_joint_slave = dense[contract["joint_slave_tri3"]]
+    foundation_boundary_blocks = []
+    if len(hex_foundation):
+        foundation_boundary_blocks.append(
+            _extract_hexa_boundary_triangles(hex_foundation)
+        )
+    if len(tet_foundation):
+        foundation_boundary_blocks.append(
+            _extract_boundary_triangles(tet_foundation)
+        )
+    foundation_boundary = (
+        np.unique(np.concatenate(foundation_boundary_blocks), axis=0)
+        if foundation_boundary_blocks else np.empty((0, 3), dtype=np.int64)
+    )
+    if len(hex_bedrock):
+        bedrock_boundary = _extract_hexa_boundary_triangles(hex_bedrock)
+    else:
+        bedrock_boundary = _extract_boundary_triangles(tet_bedrock)
+    bedrock_boundary_keys = set(map(tuple, bedrock_boundary.tolist()))
+    for name in (
+        "tri3_upstream", "tri3_downstream", "tri3_crest",
+        "quad4_upstream", "quad4_downstream", "quad4_crest",
+    ):
+        rows = np.asarray(face_rows[name], dtype=np.int64)
+        if not len(rows):
+            continue
+        if rows.shape[1] == 3:
+            face_keys = rows
+        else:
+            face_keys = np.concatenate((rows[:, [0, 1, 2]], rows[:, [0, 2, 3]]))
+        if rows.shape[1] == 3:
+            touches_rock = np.asarray([
+                tuple(sorted(face)) in bedrock_boundary_keys for face in rows
+            ], dtype=bool)
+        else:
+            half = len(rows)
+            flags = np.asarray([
+                tuple(sorted(face)) in bedrock_boundary_keys for face in face_keys
+            ], dtype=bool)
+            touches_rock = flags[:half] | flags[half:]
+        face_rows[name] = rows[~touches_rock]
+    source_contact = np.asarray(
+        sorted(set(map(tuple, np.sort(
+            dense[source_foundation_rock_contact], axis=1
+        ).tolist()))),
+        dtype=np.int64,
+    ).reshape(-1, 3)
+    if len(foundation_boundary) and len(bedrock_boundary):
+        foundation_keys = set(map(tuple, foundation_boundary.tolist()))
+        bedrock_keys = set(map(tuple, bedrock_boundary.tolist()))
+        retained_contact_keys = set(map(
+            tuple, foundation_boundary.tolist()
+        )) & set(map(tuple, source_contact.tolist()))
+        expected_keys = retained_contact_keys
+        missing = expected_keys - (foundation_keys & bedrock_keys)
+        unresolved = set(missing)
+        for face in sorted(missing):
+            if face not in unresolved:
+                continue
+            face_nodes = set(face)
+            mate = next((
+                other for other in sorted(unresolved - {face})
+                if len(face_nodes & set(other)) == 2
+                and len(face_nodes | set(other)) == 4
+                and sum(
+                    frozenset(candidate).issubset(
+                        face_nodes | set(other)
+                    )
+                    for candidate in bedrock_keys
+                ) >= 2
+            ), None)
+            if mate is not None:
+                unresolved.remove(face)
+                unresolved.remove(mate)
+        retained_bedrock_nodes = set(map(int, tet_bedrock.ravel()))
+        unresolved = {
+            face for face in unresolved
+            if not set(face).issubset(retained_bedrock_nodes)
+        }
+        missing = unresolved
+        if missing:
+            raise MeshExportError(
+                "Trench cutting removed a tagged foundation/bedrock contact "
+                f"face; missing={len(missing)}, "
+                f"bedrock_cells_removed={trench_bedrock_dropped}, "
+                f"weak_cells_removed={weak_bedrock_dropped}, "
+                f"examples={sorted(missing)[:4]}"
+            )
+        foundation_rock_contact = np.asarray(
+            sorted(expected_keys), dtype=np.int64
+        ).reshape(-1, 3)
+    else:
+        foundation_rock_contact = np.empty((0, 3), dtype=np.int64)
+    if (len(hex_bedrock) or len(tet_bedrock)) and not len(foundation_rock_contact):
+        raise MeshExportError(
+            "Native foundation and bedrock do not share an exact contact mesh"
+        )
+    wall_boundary = _extract_hexa_boundary_triangles(wall)
+    if len(tet_wall):
+        wall_boundary = np.unique(np.concatenate((
+            wall_boundary, _extract_boundary_triangles(tet_wall)
+        )), axis=0)
+    wall_bedrock_faces = (
+        set(map(tuple, wall_boundary.tolist()))
+        & set(map(tuple, bedrock_boundary.tolist()))
+    )
+    wall_bedrock_nodes = set(np.concatenate((
+        wall.ravel(), tet_wall.ravel()
+    ))) & set(
+        (
+            hex_bedrock if len(hex_bedrock) else tet_bedrock
+        ).ravel()
+    )
+    if wall_bedrock_faces:
+        raise MeshExportError(
+            "Wall shares a face directly with bedrock: "
+            f"shared_nodes={len(wall_bedrock_nodes)}, "
+            f"shared_faces={len(wall_bedrock_faces)}"
+        )
+    foundation_bedrock_nodes = set(np.concatenate((
+        hex_foundation.ravel(), tet_foundation.ravel(),
+    ))) & set(
+        (hex_bedrock if len(hex_bedrock) else tet_bedrock).ravel()
+    )
+    wall_foundation_points = nodes[dense_joint_slave]
+    foundation_bedrock_points = nodes[foundation_rock_contact]
+    wall_foundation_treads = np.ptp(
+        wall_foundation_points[:, :, 2], axis=1
+    ) <= 1e-8
+    foundation_bedrock_treads = np.ptp(
+        foundation_bedrock_points[:, :, 2], axis=1
+    ) <= 1e-8
     arrays = {
         "nodes": nodes,
         "hexa8_wall": wall,
+        "tetra4_wall": tet_wall,
         "hexa8_foundation": hex_foundation,
         "tetra4_foundation": tet_foundation,
         "hexa8_bedrock": hex_bedrock,
@@ -446,11 +949,14 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "interface_names": np.asarray(contract["interfaces"]),
         "joint_slave_tri3": dense[contract["joint_slave_tri3"]],
         "joint_master_tri3": dense[contract["joint_master_tri3"]],
+        "tri3_wall_foundation_contact": dense_joint_slave,
+        "tri3_foundation_bedrock_contact": foundation_rock_contact,
         "joint_coefficients_n_per_m3": contract["joint_coefficients_n_per_m3"],
         "support_nodes": dense[contract["support_nodes"]],
         "support_matrices_n_per_m": contract["support_matrices"],
         "source_cell_rows": np.concatenate((
             hex_rows[hex_tags == WALL_VOLUME_TAG],
+            tet_wall_rows,
             hex_foundation_rows,
             tet_foundation_rows,
             hex_bedrock_rows,
@@ -459,29 +965,83 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "source_node_ids": kept,
         "compact_spring_groups": np.array(True),
     }
+    if contract["bedrock_analysis_mode"] == "elastic_layer":
+        from Aster.support_trace import add_consistent_support
+        add_consistent_support(
+            arrays,
+            dense[contract["support_faces"]],
+            contract["support_face_tensors_n_per_m3"],
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output_dir / "three_body_mesh_arrays.npz", **arrays)
     manifest = {
         "schema_version": 2,
-        "native_wall_topology": "HEXA8",
-        "native_foundation_topology": "HEXA8" if len(hex_foundation) else "TETRA4",
-        "native_bedrock_topology": "HEXA8" if len(hex_bedrock) else "TETRA4",
+        "native_wall_topology": (
+            "MIXED_HEXA8_TETRA4" if len(tet_wall) else "HEXA8"
+        ),
+        "native_foundation_topology": (
+            "MIXED_HEXA8_TETRA4"
+            if len(hex_foundation) and len(tet_foundation)
+            else "HEXA8" if len(hex_foundation) else "TETRA4"
+        ),
+        "native_bedrock_topology": (
+            "HEXA8" if len(hex_bedrock)
+            else "TETRA4" if len(tet_bedrock)
+            else "OMITTED"
+        ),
         "bedrock_analysis_mode": contract["bedrock_analysis_mode"],
-        "bedrock_slivers_dropped": 0,
+        "bedrock_slivers_dropped": bedrock_slivers_dropped,
+        "bedrock_weakly_supported_dropped": weak_bedrock_dropped,
+        "bedrock_cells_removed_for_trench": trench_bedrock_dropped,
         "source_mesh": str(source_mesh.resolve()), "source_config": contract["source_config"],
         "source_hashes": contract["source_hashes"], "source_pressures": contract["pressures"],
         "source_crest_pressure_pa": contract["crest_pressure_pa"],
+        **(
+            {"elastic_layer_support": contract["elastic_layer_support"]}
+            if contract["bedrock_analysis_mode"] == "elastic_layer"
+            else {}
+        ),
         "support_springs": [
             {"group": f"SPR_OUT_{i:05d}", "matrix_n_per_m": matrix.tolist()}
             for i, matrix in enumerate(arrays["support_matrices_n_per_m"])
         ],
         "simplifications_vs_elmer": [
-            f"Native HEXA8 wall, {('HEXA8' if len(hex_foundation) else 'TETRA4')} foundation, "
-            f"and {('HEXA8 bedrock' if len(hex_bedrock) else 'TETRA4 bedrock')}; "
+            f"Native HEXA8 wall with {len(tet_wall)} TETRA4 transition wall cells, "
+            f"{len(hex_foundation)} HEXA8 and {len(tet_foundation)} TETRA4 "
+            f"foundation cells, "
+            f"and {('HEXA8 bedrock' if len(hex_bedrock) else 'TETRA4 bedrock' if len(tet_bedrock) else 'elastic-layer support')}; "
             "mixed TRI/QUAD boundaries."
         ],
         "node_count": int(len(nodes)),
         "wall_foundation_spring_pairs": len(pairs),
+        "wall_foundation_contact_faces": int(len(dense_joint_slave)),
+        "wall_bedrock_shared_nodes": len(wall_bedrock_nodes),
+        "wall_bedrock_shared_faces": len(wall_bedrock_faces),
+        "foundation_bedrock_contact_faces": int(
+            len(foundation_rock_contact)
+        ),
+        "foundation_bedrock_shared_nodes": len(
+            foundation_bedrock_nodes
+        ),
+        "foundation_connector_cells_removed": (
+            removed_foundation_connectors
+        ),
+        "bedrock_cells_inside_foundation": 0,
+        "bedrock_trench_cut_from_terrain": bool(
+            trench_bedrock_dropped > 0
+        ),
+        "wall_foundation_contact_tread_faces": int(
+            wall_foundation_treads.sum()
+        ),
+        "wall_foundation_contact_riser_faces": int(
+            (~wall_foundation_treads).sum()
+        ),
+        "foundation_bedrock_contact_tread_faces": int(
+            foundation_bedrock_treads.sum()
+        ),
+        "foundation_bedrock_contact_riser_faces": int(
+            (~foundation_bedrock_treads).sum()
+        ),
         "wall_foundation_spring_total_area_m2": float(contract["areas"].sum()),
         "wall_foundation_spring_group_all": WALL_FOUNDATION_SPRING_GROUP,
         "wall_foundation_springs": [

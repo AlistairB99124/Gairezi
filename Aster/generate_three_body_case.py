@@ -141,11 +141,13 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     arrays_path = mesh_manifest_path.parent / "three_body_mesh_arrays.npz"
     compact_groups = False
     native_wall = False
+    has_wall_tetra = False
     rock_surface_groups = {"ROCK_BOTTOM", "ROCK_SIDES"}
     if arrays_path.is_file():
         with np.load(arrays_path, allow_pickle=False) as stored:
             compact_groups = bool(stored.get("compact_spring_groups", False))
             native_wall = "hexa8_wall" in stored
+            has_wall_tetra = len(stored.get("tetra4_wall", ())) > 0
             rock_surface_groups = {
                 key for key in ("ROCK_BOTTOM", "ROCK_SIDES")
                 if len(stored.get("tri3_" + key.lower(), ()))
@@ -172,8 +174,12 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
         f"_F(GROUP_MA='{wall_foundation_spring_group_all}', PHENOMENE='MECANIQUE', MODELISATION='DIS_T'),"
         if wall_foundation_discret_entries else ""
     )
-    concrete_groups = "('WALL', 'FOUNDATION')" if native_wall else "('CONCRETE',)"
-    volume_groups = ("('WALL', 'FOUNDATION', 'BEDROCK')" if has_bedrock_volume and native_wall
+    concrete_groups = ("('WALL', 'WALL_TETRA', 'FOUNDATION')" if native_wall and has_wall_tetra
+                       else "('WALL', 'FOUNDATION')" if native_wall else "('CONCRETE',)")
+    volume_groups = ("('WALL', 'WALL_TETRA', 'FOUNDATION', 'BEDROCK')"
+                     if has_bedrock_volume and native_wall and has_wall_tetra
+                     else "('WALL', 'FOUNDATION', 'BEDROCK')"
+                     if has_bedrock_volume and native_wall
                      else "('CONCRETE', 'BEDROCK')" if has_bedrock_volume else concrete_groups)
     rock_groups = "".join(f" '{name}'," for name in sorted(rock_surface_groups))
     model_groups = (
@@ -183,9 +189,13 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     )
     if native_wall:
         model_groups = (
-            "'WALL', 'FOUNDATION', 'UPSTREAM', 'DOWNSTREAM', 'CREST',"
+            ("'WALL', 'WALL_TETRA', 'FOUNDATION', 'UPSTREAM', 'DOWNSTREAM', 'CREST'," if has_wall_tetra
+             else "'WALL', 'FOUNDATION', 'UPSTREAM', 'DOWNSTREAM', 'CREST',")
             if not has_bedrock_volume else
-            "'WALL', 'FOUNDATION', 'BEDROCK', 'UPSTREAM', 'DOWNSTREAM', 'CREST'," + rock_groups)
+            ("'WALL', 'WALL_TETRA', 'FOUNDATION', 'BEDROCK', 'UPSTREAM', 'DOWNSTREAM', 'CREST',"
+             if has_wall_tetra else
+             "'WALL', 'FOUNDATION', 'BEDROCK', 'UPSTREAM', 'DOWNSTREAM', 'CREST',")
+            + rock_groups)
     outer_model = "" if no_bedrock else "_F(GROUP_MA='OUTER_SPRINGS', PHENOMENE='MECANIQUE', MODELISATION='DIS_T'),"
     mesh_read = "MAIL = LIRE_MAILLAGE(FORMAT='MED', UNITE=20, NOM_MED='THREE_BODY', VERI_MAIL=_F(VERIF='NON'))"
     discrete_assignment = f"""CARA_ROCK = AFFE_CARA_ELEM(
@@ -220,8 +230,12 @@ CONDENSED_GRAVITY = AFFE_CHAR_MECA(
         condensed_excitation = "_F(CHARGE=CONDENSED_GRAVITY),"
         inputs["condensed_foundation"] = mesh_manifest["condensed_foundation"]
     rock_assignment = "" if not has_bedrock_volume else "_F(GROUP_MA='BEDROCK', MATER=BEDROCK_MAT),"
-    concrete_assignment = ("_F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),"
-                           if native_wall else "_F(GROUP_MA='CONCRETE', MATER=CONCRETE_MAT),")
+    concrete_assignment = (
+        "_F(GROUP_MA=('WALL', 'WALL_TETRA', 'FOUNDATION'), MATER=CONCRETE_MAT),"
+        if native_wall and has_wall_tetra
+        else "_F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),"
+        if native_wall else "_F(GROUP_MA='CONCRETE', MATER=CONCRETE_MAT),"
+    )
     mortar_material = ""
     if mortar is not None:
         inputs["material"]["mortar"] = mortar
@@ -230,7 +244,11 @@ CONDENSED_GRAVITY = AFFE_CHAR_MECA(
             "role": "Soft fill on the wall steps, joined to the wall by the saved bond springs; "
                     "it has its own material and weight and is not part of any concrete result.",
         }
-        volume_groups = "('WALL', 'FOUNDATION', 'MORTAR')" if native_wall else "('CONCRETE', 'MORTAR')"
+        volume_groups = (
+            "('WALL', 'WALL_TETRA', 'FOUNDATION', 'MORTAR')" if native_wall and has_wall_tetra
+            else "('WALL', 'FOUNDATION', 'MORTAR')" if native_wall
+            else "('CONCRETE', 'MORTAR')"
+        )
         model_groups = model_groups.replace("'CONCRETE',", "'CONCRETE', 'MORTAR',", 1)
         rock_assignment += "_F(GROUP_MA='MORTAR', MATER=MORTAR_MAT),"
         mortar_material = f'''MORTAR_MAT = DEFI_MATERIAU(
@@ -448,7 +466,12 @@ def generate(root: Path = ROOT, case_path: Path = DEFAULT_CASE_PATH, inputs_path
     comm, inputs = render_comm(root, mesh_manifest_path)
     if linear_solver not in ("MULT_FRONT", "MUMPS"):
         raise ValueError("Unsupported native Aster linear solver")
-    comm = comm.replace("SOLVEUR=_F(METHODE='MULT_FRONT'),", f"SOLVEUR=_F(METHODE='{linear_solver}'),")
+    comm = comm.replace(
+        "SOLVEUR=_F(METHODE='MULT_FRONT'),",
+        (
+            f"SOLVEUR=_F(METHODE='{linear_solver}'),"
+        ),
+    )
     inputs["linear_solver"] = linear_solver
     case_path.parent.mkdir(parents=True, exist_ok=True)
     case_path.write_text(comm, encoding="utf-8", newline="\n")

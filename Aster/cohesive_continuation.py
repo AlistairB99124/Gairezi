@@ -6,28 +6,48 @@ from numpy.typing import ArrayLike
 from Aster.automatic_cohesive import wall_cell_stress
 
 
-def native_wall_tensors(field, cells):
-    """Reduce Code_Aster WALL Gauss stresses to one native tensor per HEXA8."""
+def native_wall_tensors(field, cells, group="WALL"):
+    """Reduce Code_Aster Gauss stresses to one tensor per native volume cell."""
     components = ('SIXX', 'SIYY', 'SIZZ', 'SIXY', 'SIXZ', 'SIYZ')
-    values, description = field.toSimpleFieldOnCells().getValuesWithDescription(
-        list(components), ['WALL'])
-    raw = np.asarray(values, dtype=float).reshape(-1, 6)
-    ids = np.asarray(description[0], dtype=np.int64)
     positions = {int(cell): index for index, cell in enumerate(cells)}
-    result = np.zeros((len(positions), 3, 3), dtype=float)
-    counts = np.zeros(len(positions), dtype=np.int64)
-    for row, cell in enumerate(ids.tolist()):
-        if cell not in positions:
-            continue
-        position = positions[cell]
-        x = raw[row]
-        result[position] += np.array(((x[0], x[3], x[4]),
-                                       (x[3], x[1], x[5]),
-                                       (x[4], x[5], x[2])))
-        counts[position] += 1
+    rows = np.zeros((len(positions), len(components)), dtype=float)
+    counts = np.zeros((len(positions), len(components)), dtype=np.int64)
+    simple = field.toSimpleFieldOnCells()
+    for column, component in enumerate(components):
+        values, description = simple.getValuesWithDescription([component], [group])
+        values = np.asarray(values, dtype=float)
+        ids = np.asarray(description[0], dtype=np.int64)
+        if values.ndim != 1 or ids.ndim != 1 or len(values) != len(ids):
+            raise RuntimeError(
+                f"Native {group} {component} values do not match Gauss-cell description")
+        for value, cell in zip(values.tolist(), ids.tolist()):
+            if cell not in positions:
+                continue
+            position = positions[cell]
+            rows[position, column] += value
+            counts[position, column] += 1
     if np.any(counts == 0):
-        raise RuntimeError('Native wall stress is missing Gauss values for one or more HEXA8 cells')
-    return result / counts[:, None, None]
+        raise RuntimeError(
+            f"Native {group} stress is missing Gauss values for one or more cells")
+    stress = rows / counts
+    result = np.empty((len(positions), 3, 3), dtype=float)
+    result[:, 0, 0], result[:, 1, 1], result[:, 2, 2] = stress[:, :3].T
+    result[:, 0, 1] = result[:, 1, 0] = stress[:, 3]
+    result[:, 0, 2] = result[:, 2, 0] = stress[:, 4]
+    result[:, 1, 2] = result[:, 2, 1] = stress[:, 5]
+    return result
+
+
+def native_crackable_tensors(field, wall_cells, wall_tetra_cells):
+    groups = [
+        native_wall_tensors(field, np.asarray(cells, dtype=np.int64), group)
+        for group, cells in (
+            ("WALL", wall_cells),
+            ("WALL_TETRA", wall_tetra_cells),
+        )
+        if len(cells)
+    ]
+    return np.concatenate(groups, axis=0) if groups else np.empty((0, 3, 3))
 
 
 def dormant_ties(joints: ArrayLike, active: ArrayLike, fixed_pairs: ArrayLike) -> np.ndarray:
@@ -62,6 +82,46 @@ def dormant_ties(joints: ArrayLike, active: ArrayLike, fixed_pairs: ArrayLike) -
         for a, b in zip(face[:width], face[width:]):
             if join(a, b):
                 pairs.append((int(a), int(b)))
+    return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+
+
+def mixed_dormant_ties(
+    quad_joints: ArrayLike, penta_joints: ArrayLike, active: ArrayLike,
+    fixed_pairs: ArrayLike,
+) -> np.ndarray:
+    quad = np.asarray(quad_joints, dtype=np.int64).reshape(-1, 8)
+    penta = np.asarray(penta_joints, dtype=np.int64).reshape(-1, 6)
+    active = np.asarray(active, dtype=bool)
+    if active.shape != (len(quad) + len(penta),):
+        raise ValueError("Mixed cohesive active mask does not match QUAD/PENTA bank")
+    parent = {}
+
+    def root(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def join(a, b):
+        ra, rb = root(int(a)), root(int(b))
+        if ra == rb:
+            return False
+        parent[rb] = ra
+        return True
+
+    for a, b in np.asarray(fixed_pairs, dtype=np.int64).reshape(-1, 2):
+        join(a, b)
+    pairs = []
+    for joints, mask in (
+        (quad, active[:len(quad)]),
+        (penta, active[len(quad):]),
+    ):
+        width = joints.shape[1] // 2
+        for face in joints[~mask]:
+            for a, b in zip(face[:width], face[width:]):
+                if join(a, b):
+                    pairs.append((int(a), int(b)))
     return np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
 
 
@@ -102,6 +162,67 @@ def assess_round(points: ArrayLike, cells: ArrayLike, wall_mask: ArrayLike,
     }, eligible
 
 
+def assess_mixed_round(arrays: dict, displacement: ArrayLike,
+                       owners: ArrayLike, active: ArrayLike, target: float,
+                       stress: ArrayLike) -> tuple[dict, np.ndarray]:
+    points = np.asarray(arrays["nodes"], dtype=float)
+    displacement = np.asarray(displacement, dtype=float)
+    blocks = [
+        np.asarray(arrays.get(key, ()), dtype=np.int64)
+        for key in ("hexa8_wall", "tetra4_wall")
+        if len(arrays.get(key, ()))
+    ]
+    count = sum(len(block) for block in blocks)
+    tensors = np.asarray(stress, dtype=float)
+    owners = np.asarray(owners, dtype=np.int64)
+    if tensors.shape != (count, 3, 3):
+        raise ValueError("Mixed native stress must cover all wall cells")
+    principal = np.linalg.eigvalsh(
+        0.5 * (tensors + tensors.transpose(0, 2, 1))
+    )[:, -1]
+    eligible = (principal[owners] > float(target)).all(axis=1)
+    eligible &= ~np.asarray(active, dtype=bool)
+    peak = int(np.argmax(principal))
+    peak_cell = None
+    remaining = peak
+    for block in blocks:
+        if remaining < len(block):
+            peak_cell = block[remaining]
+            break
+        remaining -= len(block)
+    if peak_cell is None:
+        raise ValueError("Mixed peak-cell index is outside concrete blocks")
+    all_nodes = np.unique(np.concatenate([block.ravel() for block in blocks]))
+    return {
+        "threshold_pa": float(target),
+        "maximum_principal_tensile_stress_pa": float(principal[peak]),
+        "peak_centroid_xyz_m": points[peak_cell].mean(axis=0).tolist(),
+        "wall_cells_above_threshold": int(np.count_nonzero(principal > target)),
+        "maximum_wall_displacement_m": float(
+            np.linalg.norm(displacement[all_nodes], axis=1).max()
+        ),
+    }, eligible
+
+
+def activation_batch(eligible: ArrayLike, owners: ArrayLike, stress: ArrayLike,
+                     maximum_rounds: int, maximum_faces: int | None = None) -> np.ndarray:
+    eligible = np.asarray(eligible, dtype=bool)
+    selected = np.zeros_like(eligible)
+    ids = np.flatnonzero(eligible)
+    if not len(ids):
+        return selected
+    owners = np.asarray(owners, dtype=np.int64)
+    principal = np.linalg.eigvalsh(np.asarray(stress, dtype=float))[:, -1]
+    if owners.shape != (len(eligible), 2):
+        raise ValueError("Continuation facet owners must match the eligible face bank")
+    score = principal[owners[ids]].max(axis=1)
+    size = max(1, int(np.ceil(len(ids) / max(1, int(maximum_rounds)))))
+    if maximum_faces is not None:
+        size = min(size, max(1, int(maximum_faces)))
+    selected[ids[np.argsort(-score, kind="stable")[:size]]] = True
+    return selected
+
+
 def render(comm: str, settings: dict) -> str:
     """Add activation rounds after the design-load solve, on the same native mesh/result."""
     from inspect import getsource
@@ -111,17 +232,25 @@ def render(comm: str, settings: dict) -> str:
             raise ValueError(f"Cannot safely render fixed-mesh continuation: ambiguous/missing {anchor!r}")
     helpers = ("import numpy as np\nfrom numpy.typing import ArrayLike\n\n"
                + getsource(wall_cell_stress) + "\n" + getsource(native_wall_tensors)
-               + "\n" + getsource(dormant_ties) + "\n" + getsource(assess_round))
+               + "\n" + getsource(native_crackable_tensors)
+               + "\n" + getsource(dormant_ties) + "\n" + getsource(mixed_dormant_ties)
+               + "\n" + getsource(assess_round)
+               + "\n" + getsource(assess_mixed_round)
+               + "\n" + getsource(activation_batch))
     comm = comm.replace("history = {", (
         helpers + "\n"
         f"continuation_settings = {settings!r}\n"
         f"with np.load({settings['arrays_path']!r}, allow_pickle=False) as stored:\n"
         "    continuation_arrays = {key: stored[key] for key in ("
-        "'nodes', 'hexa8_wall', 'tetra4_concrete', 'concrete_body_ids', 'penta6_joints', "
-        "'quad8_joints', 'joint_parent_faces', 'tie_node_pairs', 'continuation_active_faces', "
+        "'nodes', 'hexa8_wall', 'tetra4_wall', 'tetra4_concrete', "
+        "'concrete_body_ids', 'penta6_joints', "
+        "'hexa8_joints', 'quad8_joints', 'joint_parent_faces', 'tie_node_pairs', "
+        "'continuation_active_faces', "
         "'continuation_face_owners') "
         "if key in stored.files}\n"
-        "if 'hexa8_wall' in continuation_arrays:\n"
+        "if len(continuation_arrays.get('tetra4_wall', ())):\n"
+        "    continuation_arrays['mixed_joints'] = True\n"
+        "elif 'hexa8_wall' in continuation_arrays:\n"
         "    continuation_arrays['tetra4_concrete'] = continuation_arrays['hexa8_wall']\n"
         "    continuation_arrays['concrete_body_ids'] = np.ones(len(continuation_arrays['hexa8_wall']), int)\n"
         "    continuation_arrays['penta6_joints'] = continuation_arrays['quad8_joints']\n"
@@ -143,8 +272,15 @@ def render(comm: str, settings: dict) -> str:
 BASE_EXCIT = EXCIT
 
 def activation_load():
-    pairs = dormant_ties(continuation_arrays['penta6_joints'], continuation_active,
-                         continuation_arrays['tie_node_pairs'])
+    if continuation_arrays.get('mixed_joints'):
+        pairs = mixed_dormant_ties(
+            continuation_arrays['quad8_joints'],
+            continuation_arrays['penta6_joints'],
+            continuation_active, continuation_arrays['tie_node_pairs'])
+    else:
+        pairs = dormant_ties(
+            continuation_arrays['penta6_joints'], continuation_active,
+            continuation_arrays['tie_node_pairs'])
     if not len(pairs):
         return BASE_EXCIT
     load = AFFE_CHAR_MECA(MODELE=MODELE, LIAISON_DDL=tuple(
@@ -241,15 +377,30 @@ PRELOAD_RUNTIME = '''
             if np.any(preload_damage > 1.e-9) or np.any(np.abs(preload_jump) > 1.e-12):
                 raise RuntimeError('Closed-bank preload unexpectedly damaged or opened a facet')
             preload_displacement = nodal_displacement(RESU.getField('DEPL', preload_last))
-            preload_assessment, _ = assess_round(
-                continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
-                continuation_arrays['concrete_body_ids'] == 1, preload_displacement,
-                continuation_arrays['continuation_face_owners'], np.zeros_like(continuation_active),
-                PRELOAD_STRENGTH, continuation_settings['youngs_modulus_pa'],
-                continuation_settings['poissons_ratio'],
-                native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),
-                                    list(MAIL.getCells('WALL')))
-                if 'hexa8_wall' in continuation_arrays else None)
+            if continuation_arrays.get('mixed_joints'):
+                preload_stress = native_crackable_tensors(
+                    RESU.getField('SIEF_ELGA', preload_last),
+                    list(MAIL.getCells('WALL')),
+                    list(MAIL.getCells('WALL_TETRA')))
+                preload_assessment, _ = assess_mixed_round(
+                    continuation_arrays, preload_displacement,
+                    continuation_arrays['continuation_face_owners'],
+                    np.zeros_like(continuation_active),
+                    PRELOAD_STRENGTH, preload_stress)
+            else:
+                preload_stress = (
+                    native_wall_tensors(
+                        RESU.getField('SIEF_ELGA', preload_last),
+                        list(MAIL.getCells('WALL')))
+                    if 'hexa8_wall' in continuation_arrays else None
+                )
+                preload_assessment, _ = assess_round(
+                    continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
+                    continuation_arrays['concrete_body_ids'] == 1, preload_displacement,
+                    continuation_arrays['continuation_face_owners'],
+                    np.zeros_like(continuation_active),
+                    PRELOAD_STRENGTH, continuation_settings['youngs_modulus_pa'],
+                    continuation_settings['poissons_ratio'], preload_stress)
             warnings = ['Intact preload assumes no earlier cracking; omitted fracture history is not simulated.']
             if preload_assessment['maximum_principal_tensile_stress_pa'] >= PRELOAD_STRENGTH:
                 warnings.append('Preload wall tension reaches material strength; earlier cracking may have occurred.')
@@ -260,9 +411,8 @@ PRELOAD_RUNTIME = '''
                     np.savez(folder / 'accepted_state.npz', displacement_m=preload_displacement,
                              damage_state_gauss=preload_damage, dissipated_energy_gauss=preload_dissipation,
                              wall_cell_stress_pa=(
-                                 native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),
-                                                     list(MAIL.getCells('WALL')))
-                                 if 'hexa8_wall' in continuation_arrays else np.empty((0, 3, 3))))
+                                 preload_stress if 'hexa8_wall' in continuation_arrays
+                                 else np.empty((0, 3, 3))))
             DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
             IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=0.,
                       NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
@@ -299,15 +449,28 @@ RUNTIME_ROUND = '''
                 raise RuntimeError('Cohesive history decreased at a retained integration point')
         accepted_damage_gauss = damage_gauss.copy()
         accepted_dissipation_gauss = dissipation_gauss.copy()
-        assessment, eligible = assess_round(
-            continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
-            continuation_arrays['concrete_body_ids'] == 1, displacement,
-            continuation_arrays['continuation_face_owners'], continuation_active,
-            continuation_settings['target_pa'], continuation_settings['youngs_modulus_pa'],
-            continuation_settings['poissons_ratio'],
-            native_wall_tensors(RESU.getField('SIEF_ELGA', last),
-                                list(MAIL.getCells('WALL')))
-            if 'hexa8_wall' in continuation_arrays else None)
+        if continuation_arrays.get('mixed_joints'):
+            round_stress = native_crackable_tensors(
+                RESU.getField('SIEF_ELGA', last),
+                list(MAIL.getCells('WALL')),
+                list(MAIL.getCells('WALL_TETRA')))
+            assessment, eligible = assess_mixed_round(
+                continuation_arrays, displacement,
+                continuation_arrays['continuation_face_owners'], continuation_active,
+                continuation_settings['target_pa'], round_stress)
+        else:
+            round_stress = (
+                native_wall_tensors(
+                    RESU.getField('SIEF_ELGA', last), list(MAIL.getCells('WALL')))
+                if 'hexa8_wall' in continuation_arrays else None
+            )
+            assessment, eligible = assess_round(
+                continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
+                continuation_arrays['concrete_body_ids'] == 1, displacement,
+                continuation_arrays['continuation_face_owners'], continuation_active,
+                continuation_settings['target_pa'],
+                continuation_settings['youngs_modulus_pa'],
+                continuation_settings['poissons_ratio'], round_stress)
         folder = Path(STEPS_PATH).parent / f'round_{continuation_round:04d}'
         with root_archive_write() as writer:
             if writer:
@@ -317,9 +480,8 @@ RUNTIME_ROUND = '''
                          normal_jump_m=history['normal_jump_m'][-1], damage_state_gauss=damage_gauss,
                          dissipated_energy_gauss=dissipation_gauss,
                          wall_cell_stress_pa=(
-                             native_wall_tensors(RESU.getField('SIEF_ELGA', last),
-                                                 list(MAIL.getCells('WALL')))
-                             if 'hexa8_wall' in continuation_arrays else np.empty((0, 3, 3))))
+                             round_stress if 'hexa8_wall' in continuation_arrays
+                             else np.empty((0, 3, 3))))
         DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
         IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=target,
                   NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
@@ -350,15 +512,40 @@ RUNTIME_ROUND = '''
         np.maximum.at(facet_jump, parents, history['normal_jump_m'][-1])
         initiated = facet_damage >= 1. - 1.e-9
         opened = initiated & (facet_jump > continuation_settings['opening_limit_m'] * (1. + 1.e-6))
-        joint_faces = continuation_arrays['penta6_joints']
-        corners = continuation_arrays['nodes'][joint_faces[:, :joint_faces.shape[1] // 2]]
-        if corners.shape[1] == 3:
-            areas = .5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0],
-                                                 corners[:, 2] - corners[:, 0]), axis=1)
-        else:
-            areas = .5 * (
-                np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
-                + np.linalg.norm(np.cross(corners[:, 2] - corners[:, 0], corners[:, 3] - corners[:, 0]), axis=1))
+        areas_by_kind = []
+        joint_keys = (
+            ('hexa8_joints', 'penta6_joints')
+            if continuation_arrays.get('mixed_joints')
+            else (
+                ('hexa8_joints',)
+                if len(continuation_arrays.get('hexa8_joints', ()))
+                else ('penta6_joints',)
+            )
+        )
+        for key in joint_keys:
+            joint_faces = continuation_arrays.get(
+                key, np.empty((0, 0), dtype=np.int64))
+            if not len(joint_faces):
+                continue
+            corners = continuation_arrays['nodes'][
+                joint_faces[:, :joint_faces.shape[1] // 2]]
+            if corners.shape[1] == 3:
+                areas_by_kind.append(.5 * np.linalg.norm(np.cross(
+                    corners[:, 1] - corners[:, 0],
+                    corners[:, 2] - corners[:, 0]), axis=1))
+            else:
+                areas_by_kind.append(.5 * (
+                    np.linalg.norm(np.cross(
+                        corners[:, 1] - corners[:, 0],
+                        corners[:, 2] - corners[:, 0]), axis=1)
+                    + np.linalg.norm(np.cross(
+                        corners[:, 2] - corners[:, 0],
+                        corners[:, 3] - corners[:, 0]), axis=1)))
+        areas = np.concatenate(areas_by_kind)
+        if len(areas) != len(continuation_active):
+            parent_areas = np.zeros(len(continuation_active), dtype=float)
+            np.add.at(parent_areas, continuation_arrays['joint_parent_faces'], areas)
+            areas = parent_areas
         row['opening_assessment'].update(
             initiated_faces=int(initiated.sum()), opened_faces=int(opened.sum()),
             separated_faces=int((facet_damage >= 2. - 1.e-9).sum()))

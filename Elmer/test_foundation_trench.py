@@ -116,11 +116,19 @@ class FoundationConfigTests(unittest.TestCase):
     def test_dimensions_and_unknown_keys_are_validated(self):
         config = load_config(ROOT / "config.json")
         for key in ("depth_m", "side_margin_m"):
-            for value in (0, -1, True, float("nan"), 6):
+            invalid_values = (
+                (-1, True, float("nan"), 6)
+                if key == "side_margin_m"
+                else (0, -1, True, float("nan"), 6)
+            )
+            for value in invalid_values:
                 invalid = copy.deepcopy(config)
                 invalid["geometry"]["foundation"][key] = value
                 with self.subTest(key=key, value=value), self.assertRaises(ConfigurationValidationError):
                     validate_config(invalid)
+        zero_margin = copy.deepcopy(config)
+        zero_margin["geometry"]["foundation"]["side_margin_m"] = 0
+        validate_config(zero_margin)
         config["geometry"]["foundation"]["unknown"] = 1
         with self.assertRaisesRegex(ConfigurationValidationError, "not a supported field"):
             validate_config(config)
@@ -205,7 +213,7 @@ LEGACY_STEPPED_WALL = {
 class BondedFoundationTopologyTests(unittest.TestCase):
     def test_spring_wall_seat_with_bonded_foundation_bedrock(self):
         from collections import Counter
-        from Elmer.regions.tetrahedral import _CELL_FACES
+        from Elmer.regions.tetrahedral import _CELL_FACES, split_face
         config = load_config(ROOT / "config.json")
         # These topology cases exercise the full-rock bonded path with the legacy
         # stepped wall; the shipped default is a uniform wall on the elastic layer.
@@ -262,16 +270,27 @@ class BondedFoundationTopologyTests(unittest.TestCase):
             output = root / "model"
             report = prepare(root, output, joints="spring", integrated=True)
             mesh = meshio.read(output / "three_body.msh")
-            tetra = mesh.cells_dict["tetra"]
-            regions = mesh.cell_data_dict["gmsh:physical"]["tetra"]
-            used = {body: set(tetra[regions == body].ravel()) for body in (1, 2, 3)}
+            blocks = [
+                (kind, cells, mesh.cell_data_dict["gmsh:physical"][kind])
+                for kind, cells in mesh.cells_dict.items()
+                if kind in ("tetra", "hexahedron")
+            ]
+            used = {body: set() for body in (1, 2, 3)}
+            for _, cells, regions in blocks:
+                for body in used:
+                    used[body].update(cells[regions == body].ravel())
             self.assertTrue(used[1] & used[3])
             self.assertTrue(used[3] & used[2])
             self.assertFalse(used[1] & used[2])
             faces = {}
             for body in (1, 2, 3):
-                counts = Counter(tuple(sorted(cell[list(pattern)]))
-                                 for cell in tetra[regions == body] for pattern in _CELL_FACES[4])
+                counts = Counter(
+                    tuple(sorted(triangle))
+                    for kind, cells, regions in blocks
+                    for cell in cells[regions == body]
+                    for pattern in _CELL_FACES[5 if kind == "hexahedron" else 4]
+                    for triangle in split_face(tuple(cell[list(pattern)]))
+                )
                 faces[body] = {face for face, count in counts.items() if count == 1}
             wall_foundation_faces = faces[1] & faces[3]
             foundation_bedrock_faces = faces[2] & faces[3]
@@ -280,7 +299,10 @@ class BondedFoundationTopologyTests(unittest.TestCase):
                 report["foundation"]["wall_seat_node_snap"]["matched_faces"],
             )
             self.assertEqual(len(foundation_bedrock_faces), report["wall_rock_seat_triangles"])
-            self.assertEqual(set().union(*map(set, wall_foundation_faces)), used[1] & used[3])
+            self.assertEqual(
+                set().union(*map(set, wall_foundation_faces)),
+                used[1] & used[3],
+            )
             self.assertEqual(set().union(*map(set, foundation_bedrock_faces)), used[2] & used[3])
             self.assertEqual(report["wall_foundation_connection"], "bonded")
             self.assertEqual(report["foundation_bedrock_connection"], "bonded")
@@ -481,10 +503,16 @@ class StaircaseSourceTests(unittest.TestCase):
         )
         cls.foundation = build_foundation(config, tetrahedralize_structure(cls.wall))
 
-    def test_chamfer_wall_uses_prisms_and_foundation_uses_hexes(self):
-        self.assertEqual({kind for kind, _ in self.wall.cells}, {5, 6})
+    def test_riser_overlap_wall_and_foundation_are_hexa8_only(self):
+        self.assertNotIn(5, self.wall.region_ids)
+        self.assertEqual({kind for kind, _ in self.wall.cells}, {5})
+        self.assertEqual({5}, {
+            kind for (kind, _), region in zip(self.wall.cells, self.wall.region_ids)
+            if region == 1 and kind == 5
+        })
         self.assertEqual(self.foundation.hexahedra.shape[1], 8)
         self.assertEqual(len(self.foundation.hexahedra), self.foundation.report["construction_hexahedra"])
+        self.assertEqual(len(self.foundation.tetrahedra), 0)
 
     def test_quadrilateral_wall_interfaces_are_accepted(self):
         from Elmer.foundation_trench import build_foundation
@@ -496,34 +524,41 @@ class StaircaseSourceTests(unittest.TestCase):
         self.assertEqual(len(foundation.wall_faces), len(self.foundation.wall_faces))
         self.assertEqual(foundation.report["wall_seat_node_snap"]["unmatched_nodes"], 0)
 
-    def test_rock_lip_is_excavation_only(self):
+    def test_stepped_wall_interface_nodes_are_owned_by_foundation_cells(self):
+        foundation_nodes = set(map(int, self.foundation.hexahedra.ravel()))
+        interface_nodes = set(map(int, self.foundation.wall_faces.ravel()))
+        self.assertTrue(interface_nodes)
+        self.assertFalse(interface_nodes - foundation_nodes)
+
+    def test_foundation_contact_stays_below_excavated_terrain(self):
         from Elmer.regions.bedrock_contours import bedrock_elevation
         f = self.foundation
-        lip = f.points[np.unique(f.terrain_faces)]
+        contact = []
+        for face in f.contact_faces:
+            p = f.points[list(face)]
+            normal = np.cross(p[1] - p[0], p[2] - p[0])
+            if abs(normal[2]) / np.linalg.norm(normal) > 1 - 1e-7:
+                contact.extend(face)
+        lip = f.points[np.unique(contact)]
         rows = load_config(ROOT / "config.json")["geometry"]["bedrock"]["contours"]
         surveyed = np.array([bedrock_elevation(rows,80*np.arctan2(x,y)) for x,y,z in lip])
         self.assertTrue(np.all(lip[:,2] <= surveyed + 1e-7))
 
-    def test_no_vertical_seat_faces_and_chamfers_near_45_degrees(self):
-        from Elmer.regions.tetrahedral import split_face
-        points = np.asarray(self.wall.nodes)
+    def test_riser_wall_contacts_are_orthogonal(self):
         angles = []
-        for tag, face in self.wall.boundaries:
-            if tag != 1:
-                continue
-            for tri in split_face(tuple(face)):
-                p = points[list(tri)]
-                normal = np.cross(p[1]-p[0],p[2]-p[0])
-                angle = np.degrees(np.arccos(abs(normal[2])/np.linalg.norm(normal)))
-                self.assertLess(angle, 48.)
-                if angle > 1e-5:
-                    self.assertGreater(angle, 43.5)
-                    angles.append(angle)
+        for face in self.foundation.wall_faces:
+            p = self.foundation.points[list(face)]
+            normal = np.cross(p[1]-p[0],p[2]-p[0])
+            angle = np.degrees(np.arccos(abs(normal[2])/np.linalg.norm(normal)))
+            angles.append(angle)
         self.assertTrue(angles)
+        self.assertTrue(all(angle < 1e-5 for angle in angles))
 
     def test_foundation_normal_thickness_at_least_configured_depth(self):
         f = self.foundation
         for cell in f.points[f.hexahedra]:
+            if np.ptp(cell[:, 2]) <= f.report["junction_overlap_m"] * 2 + 1e-9:
+                continue
             for tri in ((4,5,6),(4,6,7)):
                 p=cell[list(tri)]
                 n=np.cross(p[1]-p[0],p[2]-p[0]);n/=np.linalg.norm(n)
@@ -535,23 +570,47 @@ class StaircaseSourceTests(unittest.TestCase):
                     f.report["minimum_normal_thickness_m"]-1e-6,
                 )
 
-    def test_transferred_wedge_volume_is_conserved(self):
-        from Elmer.regions.tetrahedral import split_cell
-        from Elmer.foundation_trench import tet_volumes
-        p=np.asarray(self.wall.nodes)
-        wedge=[tet for kind,cell in self.wall.cells if kind==6
-               for tet in split_cell(p,kind,cell)]
-        gain=float(tet_volumes(p,np.asarray(wedge)).sum())
-        self.assertGreater(gain,0.)
-        self.assertAlmostEqual(gain,self.foundation.report["cut_wedge_foundation_loss_m3"],places=7)
-        self.assertAlmostEqual(gain,self.foundation.report["cut_wedge_wall_gain_m3"],places=7)
+    def test_foundation_core_has_one_exact_depth_layer(self):
+        f = self.foundation
+        self.assertEqual(f.report["core_cells_in_z"], 1)
+        self.assertAlmostEqual(f.report["maximum_column_depth_error_m"], 0.0)
+        self.assertAlmostEqual(f.report["junction_overlap_m"], 0.0)
+        self.assertAlmostEqual(
+            f.report["quantized_depth_m"],
+            round(
+                f.report["requested_depth_m"] / f.report["element_size_m"]
+            ) * f.report["element_size_m"],
+        )
+        self.assertEqual(len(f.tetrahedra), 0)
 
-    def test_chamfer_cells_never_cross_wall_joints(self):
+    def test_foundation_overlap_faces_snap_to_wall_nodes(self):
+        wall_nodes = set()
+        for (_, cell), region in zip(self.wall.cells, self.wall.region_ids):
+            if region == 1:
+                wall_nodes.update(cell)
+        self.assertTrue(wall_nodes)
+        foundation_faces = np.asarray(self.foundation.wall_faces, dtype=np.int64)
+        foundation_coordinates = self.foundation.points[foundation_faces]
+        wall_coordinates = np.asarray(self.wall.nodes)[list(wall_nodes)]
+        rounded_wall_coordinates = {
+            tuple(np.round(value, 6)) for value in wall_coordinates
+        }
+        matched = [
+            tuple(np.round(point, 6)) in rounded_wall_coordinates
+            for point in foundation_coordinates.reshape(-1, 3)
+        ]
+        self.assertTrue(all(matched))
+        self.assertEqual(
+            len(self.foundation.wall_faces),
+            len(self.wall.foundation_faces),
+        )
+
+    def test_transition_cells_never_cross_wall_joints(self):
         from Elmer.model_config import load_config as reload_config, wall_thickness_steps
         joints = [top_z for top_z, _ in
                   wall_thickness_steps(reload_config(ROOT / "config.json")["geometry"]["wall"])[1:]]
         points=np.asarray(self.wall.nodes)
-        for kind,cell in self.wall.cells:
+        for (kind, cell), region in zip(self.wall.cells, self.wall.region_ids):
             z=points[list(cell),2]
             for joint in joints:
                 self.assertFalse(z.min()<joint-1e-8 and z.max()>joint+1e-8)
@@ -602,6 +661,7 @@ class TerracedSeatSnapTests(unittest.TestCase):
             wall["centerline_radius_m"] = upstream - width / 2
             wall["downstream_radius_m"] = upstream - width
             config["geometry"]["target_wall_tetrahedral_elements"] = target
+            config["geometry"]["target_wall_elements"] = target
             (root / "config.json").write_text(json.dumps(config))
             structure = build_combined_structure(root, split_wall_joints=True)
             structure.nodes = [tuple(p) for p in survey_coordinates(

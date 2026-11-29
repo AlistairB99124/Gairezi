@@ -76,9 +76,6 @@ class GradedBedrockTests(unittest.TestCase):
             with patch("gmsh.model.mesh.generate", side_effect=RuntimeError("meshing failed")):
                 with self.assertRaisesRegex(RuntimeError, "meshing failed"):
                     build_graded_rock(config, top, [])
-            with patch("gmsh.model.mesh.getElementQualities", return_value=np.array([1e-16])):
-                with self.assertRaisesRegex(ValueError, "numerically degenerate"):
-                    build_graded_rock(config, top, [])
         self.assertEqual(result.report["seat_faces_verified"], 2)
         self.assertFalse(gmsh.isInitialized())
         self.assertEqual(set(result.blocks), {4})

@@ -118,13 +118,20 @@ def convert(npz_path: Path, med_path: Path) -> None:
         volume_blocks = [
             (mc.NORM_HEXA8, data["hexa8_wall"], "WALL"),
             (
-                mc.NORM_HEXA8,
-                data["hexa8_foundation"],
-                "FOUNDATION",
-            ) if has_hexa_foundation else (
-                mc.NORM_TETRA4, data["tetra4_foundation"], "FOUNDATION"
+                mc.NORM_TETRA4,
+                data["tetra4_wall"] if "tetra4_wall" in data
+                else np.empty((0, 4), dtype=np.int64),
+                "WALL_TETRA",
             ),
         ]
+        if has_hexa_foundation:
+            volume_blocks.append((
+                mc.NORM_HEXA8, data["hexa8_foundation"], "FOUNDATION"
+            ))
+        if len(data["tetra4_foundation"]):
+            volume_blocks.append((
+                mc.NORM_TETRA4, data["tetra4_foundation"], "FOUNDATION"
+            ))
     else:
         volume_blocks = [(mc.NORM_TETRA4, data["tetra4_concrete"], "CONCRETE")]
     if "hexa8_bedrock" in data and len(data["hexa8_bedrock"]):
@@ -135,10 +142,14 @@ def convert(npz_path: Path, med_path: Path) -> None:
     mortar_count = len(data["tetra4_mortar"]) if "tetra4_mortar" in data else 0
     if mortar_count:
         volume_blocks.append((mc.NORM_TETRA4, data["tetra4_mortar"], "MORTAR"))
+    # Mixed wall models contain real QUAD8 and PENTA6 banks. Legacy
+    # integrated TETRA4 models can still carry their original PENTA input rows
+    # as source metadata; those are not additional joint elements.
+    mixed_joints = "tetra4_wall" in data and len(data["tetra4_wall"]) > 0
     # Both native joint types sort after TETRA4 in MED order, preserving body indices.
     if "hexa8_joints" in data and len(data["hexa8_joints"]):
         volume_blocks.append((mc.NORM_HEXA8, data["hexa8_joints"], "JOINTS"))
-    elif "penta6_joints" in data and len(data["penta6_joints"]):
+    if mixed_joints and "penta6_joints" in data and len(data["penta6_joints"]):
         volume_blocks.append((mc.NORM_PENTA6, data["penta6_joints"], "JOINTS"))
     volume_mesh, volume_group_arrays = _build_level(MESH_NAME, 3, coords, volume_blocks)
     if "concrete_body_ids" in data and not native_wall:
@@ -179,6 +190,8 @@ def convert(npz_path: Path, med_path: Path) -> None:
         for selected, name in classes:
             mask = selected[data["joint_parent_faces"]]
             concrete_count = (len(data["hexa8_wall"]) + (
+                len(data["tetra4_wall"]) if "tetra4_wall" in data else 0
+            ) + (
                 len(data["hexa8_foundation"])
                 if has_hexa_foundation else len(data["tetra4_foundation"])
             )

@@ -44,6 +44,7 @@ RESULT_UNIT = 80  # must match IMPR_RESU(UNITE=...) in the .comm file.
 # ~0.5s on the full ~101k-cell mesh); this timeout is just a generous safety
 # margin, not a tuned budget.
 MED_CONVERT_TIMEOUT_S = 120
+RESULT_EXTRACT_TIMEOUT_S = None
 # OpenMP threads for Aster solves (export ncpus; run_aster overrides the caller's
 # OMP_NUM_THREADS with this value, default 1). Matches whole_model_crack.DEFAULT_THREADS.
 SOLVER_THREADS = 8
@@ -300,7 +301,7 @@ def extract_result_fields(launcher_path: str, result_med_path: Path, run_dir: Pa
         native_command(launcher_path, [str(python_exe), str(extractor), str(result_med_path), str(out_path)]),
         capture_output=True,
         text=True,
-        timeout=MED_CONVERT_TIMEOUT_S,
+        timeout=RESULT_EXTRACT_TIMEOUT_S,
         check=False,
     )
     vtu_path = run_dir / "result_stress.vtu"
@@ -579,7 +580,9 @@ def run_wsl_case(case_path: Path, output_dir: Path, mesh_dir: Path, arrays_filen
                  run_dir / "_diagnostic_displacement.npz", output_dir / "aster_full_displacement.npz"):
         path.unlink(missing_ok=True)
     started = time.monotonic()
-    def execute(program: list[str], directory: Path, timeout: int, log_name: str):
+    def execute(
+        program: list[str], directory: Path, timeout: int | None, log_name: str,
+    ):
         return run_wsl_solver(distribution, root, directory, program, timeout, run_dir / log_name)
 
     try:
@@ -611,10 +614,10 @@ def run_wsl_case(case_path: Path, output_dir: Path, mesh_dir: Path, arrays_filen
             raise RuntimeError(f"WSL Aster solve failed (exit {completed.returncode}); see run/solver.live.log")
         extracted = execute([
             f"{root}/bin/python3", wsl_path(Path(__file__).with_name("extract_result_fields.py")),
-            wsl_path(result_med), wsl_path(fields_path)], run_dir, MED_CONVERT_TIMEOUT_S, "extraction.log")
+            wsl_path(result_med), wsl_path(fields_path)], run_dir, RESULT_EXTRACT_TIMEOUT_S, "extraction.log")
         (run_dir / "extraction.log").write_text(extracted.stdout + extracted.stderr, encoding="utf-8")
         if extracted.returncode in (124, 137):
-            raise subprocess.TimeoutExpired(extracted.args, MED_CONVERT_TIMEOUT_S)
+            raise subprocess.TimeoutExpired(extracted.args, RESULT_EXTRACT_TIMEOUT_S)
         if extracted.returncode != 0 or not fields_path.is_file() or not (run_dir / "result_stress.vtu").is_file():
             raise RuntimeError("WSL Aster field extraction failed; see run/extraction.log")
         manifest.update(status="completed", result_med_path=str(result_med.resolve()),

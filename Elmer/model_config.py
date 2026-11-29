@@ -655,7 +655,13 @@ class _ConfigValidator:
                         elif "spring_n_per_m3" in interface:
                             self.issue(f"{support_path}.spring_n_per_m3", "is only valid for spring support")
                 for key in ("depth_m", "side_margin_m"):
-                    value = self.field_number(foundation, key, path, positive=True)
+                    value = self.field_number(
+                        foundation,
+                        key,
+                        path,
+                        positive=key == "depth_m",
+                        nonnegative=key == "side_margin_m",
+                    )
                     if value is not None and value > 5.:
                         self.issue(f"{path}.{key}", "must not exceed 5 m")
                 bedrock_value = geometry.get("bedrock")

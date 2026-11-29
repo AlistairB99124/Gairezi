@@ -10,7 +10,10 @@ import struct
 
 from .bedrock_contours import load_contours
 from .uniform_wall import build_bedrock_seated_wall
-from .model_groups import FACE_GROUP_IDS, REGION_GROUP_IDS, build_named_groups, is_wall_joint_boundary_id
+from .model_groups import (
+    FACE_GROUP_IDS, REGION_GROUP_IDS,
+    build_named_groups, is_wall_joint_boundary_id,
+)
 from ..mesh_sizing import (
     course_compatible_size,
     size_for_element_target,
@@ -98,6 +101,9 @@ class CombinedStructure:
     wall_tetrahedral_element_count: int | None = None
     target_wall_elements: int | None = None
     wall_hexa8_element_count: int | None = None
+    foundation_faces: list[tuple[int, ...]] | None = None
+    wall_chainages_m: tuple[float, ...] = ()
+    wall_base_levels_m: tuple[float, ...] = ()
 
 
 def load_material(path: Path) -> MaterialProperties:
@@ -175,7 +181,7 @@ def build_combined_structure(
         suggested_size_m, constrained_steps, not_coarser_than=True,
     )
     wall_mesh = build_wall(root, extra_radial_fractions, split_joints, element_size_m)
-    wall_count = wall_element_count(wall_mesh.cells)
+    wall_count = wall_mesh.source_hexa8_count or wall_element_count(wall_mesh.cells)
     for _ in range(50):
         if wall_count <= target:
             break
@@ -188,7 +194,7 @@ def build_combined_structure(
         if next_size_m <= wall_mesh.element_size_m * (1.0 + 1e-12):
             next_size_m = wall_mesh.element_size_m * 1.01
         wall_mesh = build_wall(root, extra_radial_fractions, split_joints, next_size_m)
-        wall_count = wall_element_count(wall_mesh.cells)
+        wall_count = wall_mesh.source_hexa8_count or wall_element_count(wall_mesh.cells)
     if wall_count > target:
         raise ValueError(
             f"Cannot reduce the wall mesh to {target:,} native HEXA8 cells with "
@@ -197,6 +203,12 @@ def build_combined_structure(
     regions = [(REGION_GROUP_IDS["WALL"], "wall", wall_mesh)]
 
     for region_id, region_name, mesh in regions:
+        local_region_ids = (
+            list(mesh.region_ids) if mesh.region_ids is not None
+            else [region_id] * len(mesh.cells)
+        )
+        if len(local_region_ids) != len(mesh.cells):
+            raise ValueError("Wall mesh region IDs do not match its cells")
         local_to_global: dict[int, int] = {}
         blocks = mesh.node_blocks or [0] * len(mesh.nodes)
         for local_id, coordinate in enumerate(mesh.nodes, start=1):
@@ -210,16 +222,33 @@ def build_combined_structure(
                 node_id = coordinate_nodes[key]
             local_to_global[local_id] = node_id
 
-        for element_type, cell in mesh.cells:
+        for (element_type, cell), cell_region_id in zip(mesh.cells, local_region_ids):
             cells.append((element_type, tuple(local_to_global[node_id] for node_id in cell)))
-            region_ids.append(region_id)
-        region_cell_counts[region_name] = region_cell_counts.get(region_name, 0) + len(mesh.cells)
+            region_ids.append(cell_region_id)
+            name = (
+                "foundation"
+                if cell_region_id == 3
+                else region_name
+            )
+            region_cell_counts[name] = region_cell_counts.get(name, 0) + 1
+
+        from .tetrahedral import _CELL_FACES
+        owner_by_face: dict[tuple[int, ...], int] = {}
+        for (element_type, cell), cell_region_id in zip(mesh.cells, local_region_ids):
+            for pattern in _CELL_FACES[element_type]:
+                face = tuple(local_to_global[node_id] for node_id in
+                             (cell[index] for index in pattern))
+                owner_by_face.setdefault(tuple(sorted(face)), cell_region_id)
 
         for boundary_id, face in mesh.boundaries:
             oriented_face = tuple(local_to_global[node_id] for node_id in face)
             global_face = set(oriented_face)
             face_key = tuple(sorted(global_face))
-            boundary_faces.setdefault(face_key, []).append((region_id, boundary_id, oriented_face))
+            owner_region_id = owner_by_face.get(face_key)
+            if owner_region_id is None:
+                raise ValueError("Boundary face has no wall/riser owner cell")
+            boundary_faces.setdefault(face_key, []).append(
+                (owner_region_id, boundary_id, oriented_face))
 
     boundaries = []
     for entries in boundary_faces.values():
@@ -229,6 +258,10 @@ def build_combined_structure(
         boundaries.append((boundary_id, oriented_face))
     if any(len(entries) > 2 for entries in boundary_faces.values()):
         raise ValueError("More than two regions share a boundary face")
+    foundation_faces = [
+        tuple(local_to_global[node_id] for node_id in face)
+        for face in (wall_mesh.foundation_faces or ())
+    ]
     combined = CombinedStructure(
         nodes=nodes,
         cells=cells,
@@ -245,6 +278,9 @@ def build_combined_structure(
         wall_tetrahedral_element_count=wall_count,
         target_wall_elements=target,
         wall_hexa8_element_count=wall_count,
+        foundation_faces=foundation_faces,
+        wall_chainages_m=tuple(wall_mesh.chainages_m),
+        wall_base_levels_m=tuple(wall_mesh.base_levels_m),
     )
     return combined
 
@@ -387,12 +423,21 @@ def write_combined_vtu(mesh: CombinedStructure, path: Path) -> None:
 
 def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
     element_counts = Counter(element_type for element_type, _ in mesh.cells)
-    if any(
-        element_type != 5
-        for (element_type, _), region_id in zip(mesh.cells, mesh.region_ids)
-        if region_id == REGION_GROUP_IDS["WALL"]
-    ):
-        raise ValueError("Production wall contains a non-HEXA8 cell")
+    invalid_region_types = [
+        (index, region_id, element_type)
+        for index, ((element_type, _), region_id) in
+        enumerate(zip(mesh.cells, mesh.region_ids))
+        if (
+            region_id == REGION_GROUP_IDS["WALL"] and element_type not in (4, 5)
+        )
+        or (region_id == 3 and element_type != 4)
+        or region_id == 5
+    ]
+    if invalid_region_types:
+        raise ValueError(
+            "Production source topology has invalid region/element pairs: "
+            f"{invalid_region_types[:8]}"
+        )
     expected_cells = sum(mesh.region_cell_counts.values())
     if len(mesh.cells) != expected_cells or len(mesh.region_ids) != expected_cells:
         raise ValueError("Combined cell arrays do not preserve all regional cells")
@@ -432,21 +477,24 @@ def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
 
     face_owners: dict[tuple[int, ...], int] = {}
     region_interfaces: Counter[tuple[int, int]] = Counter()
+    from .tetrahedral import split_face
     for cell_index, (element_type, cell) in enumerate(mesh.cells):
         for pattern in face_patterns[element_type]:
-            face = tuple(sorted(cell[index] for index in pattern))
-            if face in face_owners:
-                owner_index = face_owners[face]
-                first_region = mesh.region_ids[owner_index]
-                second_region = mesh.region_ids[cell_index]
-                if first_region != second_region:
-                    region_interfaces[tuple(sorted((first_region, second_region)))] += 1
-                first_root = find(cell_index)
-                second_root = find(owner_index)
-                if first_root != second_root:
-                    parents[second_root] = first_root
-            else:
-                face_owners[face] = cell_index
+            oriented = tuple(cell[index] for index in pattern)
+            for triangle in split_face(oriented):
+                face = tuple(sorted(triangle))
+                if face in face_owners:
+                    owner_index = face_owners[face]
+                    first_region = mesh.region_ids[owner_index]
+                    second_region = mesh.region_ids[cell_index]
+                    if first_region != second_region:
+                        region_interfaces[tuple(sorted((first_region, second_region)))] += 1
+                    first_root = find(cell_index)
+                    second_root = find(owner_index)
+                    if first_root != second_root:
+                        parents[second_root] = first_root
+                else:
+                    face_owners[face] = cell_index
     component_count = len({find(cell_index) for cell_index in range(len(mesh.cells))})
     if component_count != joint_count + 1:
         raise ValueError(

@@ -17,10 +17,54 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from Aster import automatic_cohesive as ac  # noqa: E402
+from Aster.cohesive_continuation import native_wall_tensors
 
 XS = (0.0, 0.5, 1.0)
 YS = (0.0, 1.0)
 SPRING_N_PER_M3 = 1.0e12
+
+
+class FakeCellField:
+    def toSimpleFieldOnCells(self):
+        return self
+
+    def getValuesWithDescription(self, components, groups):
+        component, = components
+        column = ('SIXX', 'SIYY', 'SIZZ', 'SIXY', 'SIXZ', 'SIYZ').index(component)
+        return np.array([column + 1., column + 1.]), (np.array([10, 10]), groups)
+
+
+class NativeWallStressTests(unittest.TestCase):
+    def test_activation_batch_limits_high_stress_facets(self):
+        from Aster.cohesive_continuation import activation_batch
+        eligible = np.ones(6, dtype=bool)
+        owners = np.array([[0, 3], [1, 4], [2, 5], [0, 4], [1, 5], [2, 3]])
+        stress = np.zeros((6, 3, 3))
+        stress[:, 0, 0] = np.arange(6, dtype=float)
+        selected = activation_batch(eligible, owners, stress, 2, maximum_faces=2)
+        self.assertEqual(int(selected.sum()), 2)
+
+    def test_native_wall_tensors_reduce_each_gauss_component_independently(self):
+        stress = native_wall_tensors(FakeCellField(), [10])
+        np.testing.assert_allclose(
+            stress[0],
+            [[1., 4., 5.],
+             [4., 2., 6.],
+             [5., 6., 3.]],
+        )
+
+    def test_archive_replace_retries_transient_windows_lock(self):
+        attempts = 0
+
+        def replace(source, destination):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError(13, "temporarily locked")
+
+        with patch.object(ac.os, "replace", side_effect=replace), patch.object(ac.time, "sleep"):
+            ac.archive_replace("source", "destination")
+        self.assertEqual(attempts, 3)
 
 
 def column_fixture() -> dict:
@@ -321,6 +365,41 @@ def star_split(subdivisions: int = 4) -> dict:
 
 
 class SplitSpringTests(unittest.TestCase):
+    def test_zero_radius_accepts_native_hexa8_foundation(self):
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., -1.], [1., 0., -1.],
+                [1., 1., -1.], [0., 1., -1.],
+                [0., 0., 0.], [1., 0., 0.],
+                [1., 1., 0.], [0., 1., 0.],
+                [0., 0., -2.],
+            ]),
+            "hexa8_wall": np.empty((0, 8), dtype=np.int64),
+            "hexa8_foundation": np.asarray([
+                [0, 1, 2, 3, 4, 5, 6, 7],
+            ], dtype=np.int64),
+            "tetra4_foundation": np.empty((0, 4), dtype=np.int64),
+            "tetra4_bedrock": np.asarray([
+                [0, 1, 2, 8],
+            ], dtype=np.int64),
+            "source_cell_rows": np.asarray([10, 11], dtype=np.int64),
+            "support_nodes": np.asarray([8], dtype=np.int64),
+            "support_matrices_n_per_m": np.eye(3)[None] * 99.,
+            "tri3_rock_bottom": np.asarray([[0, 1, 2]], dtype=np.int64),
+            "tri3_rock_sides": np.empty((0, 3), dtype=np.int64),
+            "poi1_rock_bottom_nodes": np.asarray(
+                [0, 1, 2], dtype=np.int64
+            ),
+        }
+        report = ac.limit_cracking_bedrock(
+            arrays, 0., {"x": 2., "y": 3., "z": 4.}
+        )
+        self.assertEqual(report["foundation_nodes"], 8)
+        self.assertEqual(report["interface_faces"], 1)
+        self.assertEqual(len(arrays["tetra4_bedrock"]), 0)
+        self.assertEqual(len(arrays["nodes"]), 8)
+        self.assertEqual(arrays["hexa8_foundation"].max(), 7)
+
     def test_limit_cracking_bedrock_supports_the_cut_surface(self):
         points = np.array([
             [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., -1.],
@@ -371,6 +450,7 @@ class SplitSpringTests(unittest.TestCase):
         self.assertEqual(report["retained_bedrock_cells"], 0)
         self.assertEqual(report["removed_bedrock_cells"], 1)
         self.assertEqual(len(arrays["tetra4_bedrock"]), 0)
+        self.assertEqual(len(arrays["nodes"]), 4)
         np.testing.assert_array_equal(arrays["support_nodes"], [0, 1, 2])
         np.testing.assert_allclose(arrays["support_matrices_n_per_m"], [
             np.diag([2., 3., 4.]) / 6.,
@@ -378,6 +458,28 @@ class SplitSpringTests(unittest.TestCase):
             np.diag([2., 3., 4.]) / 6.,
         ])
         np.testing.assert_array_equal(arrays["source_cell_rows"], [10])
+
+    def test_zero_radius_compaction_remaps_split_only_joint_and_tie_nodes(self):
+        arrays = {
+            "nodes": np.zeros((6, 3)),
+            "tetra4_concrete": np.array([[0, 1, 2, 4]], dtype=np.int64),
+            "concrete_body_ids": np.array([3], dtype=np.int64),
+            "tetra4_bedrock": np.array([[0, 1, 2, 3]], dtype=np.int64),
+            "source_cell_rows": np.array([10, 11], dtype=np.int64),
+            "support_nodes": np.array([3], dtype=np.int64),
+            "support_matrices_n_per_m": np.eye(3)[None],
+            "tri3_rock_bottom": np.array([[0, 1, 2]], dtype=np.int64),
+            "tri3_rock_sides": np.empty((0, 3), dtype=np.int64),
+            "poi1_rock_bottom_nodes": np.array([0, 1, 2], dtype=np.int64),
+            "quad8_joints": np.array([[0, 1, 2, 4, 0, 1, 2, 5]], dtype=np.int64),
+            "tie_node_pairs": np.array([[4, 5]], dtype=np.int64),
+        }
+
+        ac.limit_cracking_bedrock(arrays, 0., {"x": 2., "y": 3., "z": 4.})
+
+        self.assertEqual(len(arrays["nodes"]), 5)
+        np.testing.assert_array_equal(arrays["quad8_joints"], [[0, 1, 2, 3, 0, 1, 2, 4]])
+        np.testing.assert_array_equal(arrays["tie_node_pairs"], [[3, 4]])
 
     def test_split_for_joints_remaps_spring_with_two_split_endpoints(self):
         points = np.array([
@@ -446,11 +548,15 @@ class NeighbourhoodTests(unittest.TestCase):
         self.assertEqual(ac.relieve_neighbourhoods(split), 0)
         self.assertEqual(len(split["arrays"]["nodes"]), nodes)
 
-    def test_pinned_nodes_are_never_split(self):
+    def test_point_support_only_node_can_be_split_and_tied(self):
         split = star_split()
         split["arrays"]["support_nodes"] = np.array([0])
-        with self.assertRaisesRegex(ac.CorroborationError, "too many neighbours"):
-            ac.relieve_neighbourhoods(split, threshold=150)
+        split["arrays"]["support_matrices_n_per_m"] = np.eye(3)[None]
+        added = ac.relieve_neighbourhoods(split, threshold=150)
+        self.assertGreater(added, 0)
+        np.testing.assert_array_equal(split["arrays"]["support_nodes"], [0])
+        pairs = split["arrays"]["tie_node_pairs"]
+        self.assertTrue(np.all(pairs[:, 0] == 0))
 
 
 class CaseTests(unittest.TestCase):
@@ -690,6 +796,41 @@ def fake_fenicsx(directory: Path, faces_count: int, *, initiated=None, opened=No
 
 
 class PostprocessTests(unittest.TestCase):
+    def test_empty_reservoir_steps_report_failure_without_requiring_water_depth_field(self):
+        # The archive is created before the first accepted nonlinear step.
+        # Missing water-depth history must not mask the real solver failure.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output"
+            run = output / "run"
+            run.mkdir(parents=True)
+            candidates = root / "candidates"
+            candidates.mkdir()
+            (output / "case_inputs.json").write_text(json.dumps({
+                "joint": {
+                    "reservoir_loading": {
+                        "final_water_depth_m": 10.,
+                    },
+                },
+                "load_factors": [1.],
+                "candidate_faces": 0,
+                "split_nodes": 0,
+                "added_nodes": 0,
+            }))
+            (candidates / "summary.json").write_text(json.dumps({
+                "status": "prepared_aster_candidates",
+            }))
+            np.savez(
+                candidates / "cohesive_state.npz",
+                areas_m2=np.empty(0, dtype=float),
+            )
+            np.savez(run / ac.STEPS_NAME)
+            report = ac.postprocess(
+                output, candidates, {"status": "failed"}
+            )
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["steps"], [])
+
     def test_open_face_traction_uses_only_opened_faces_and_area_weights(self):
         result = ac.open_face_traction_summary(
             [1., 9., 100.], [True, True, False], [800000., 400000., 2e6],
@@ -1232,6 +1373,24 @@ class AsterFixtureRun(unittest.TestCase):
         self.assertIsNotNone(report["stress_comparison"]["intact"])
         with np.load(root / "run" / ac.STEPS_NAME.replace(".npz", "_displacement.npz")) as filling:
             np.testing.assert_allclose(filling["intact"], filling["final"], rtol=1e-7, atol=1e-12)
+
+    def test_reservoir_preload_supplies_native_hexa8_cell_stress(self):
+        from Aster.reservoir_continuation import PRELOAD
+
+        self.assertIn(
+            "native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),",
+            PRELOAD)
+        self.assertIn("wall_cell_stress_pa=(", PRELOAD)
+        self.assertIn(
+            "except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError)",
+            PRELOAD)
+
+    def test_reservoir_hydraulics_support_one_native_joint_per_parent_face(self):
+        from Aster.reservoir_continuation import INITIALISE
+
+        self.assertIn("JOINT_PARENTS = np.asarray", INITIALISE)
+        self.assertIn("np.logical_or.at(opened, JOINT_PARENTS, patch_open)", INITIALISE)
+        self.assertNotIn("patch_open).reshape", INITIALISE)
 
     def test_native_reservoir_history_and_wet_pressure_follow_accepted_depths(self):
         root, status = self.continuation_case(

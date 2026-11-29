@@ -51,6 +51,7 @@ def config_for_wall_element_size(config: dict, size_m: float) -> dict:
         raise ValueError("Element size must be finite and positive")
     result = deepcopy(config)
     geometry = result["geometry"]
+    geometry.setdefault("_wall_lattice_size_m", geometry["global_element_size_m"])
     geometry["global_element_size_m"] = size_m
     bedrock_mesh = geometry["bedrock"].get("mesh")
     if bedrock_mesh is not None:

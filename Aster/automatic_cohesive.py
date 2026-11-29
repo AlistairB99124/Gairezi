@@ -93,6 +93,17 @@ DIFFERENCES = (
 )
 
 
+def archive_replace(source, destination) -> None:
+    for attempt in range(20):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
+
+
 class CorroborationError(RuntimeError):
     """The Aster corroboration cannot be prepared or run for this job."""
 
@@ -123,6 +134,12 @@ def split_for_joints(arrays: dict, faces: np.ndarray) -> dict:
     that the case ties back to the node. Returns the new arrays plus ``joints``
     (one PENTA6 row per face, in ``faces`` order: minus triangle then plus triangle).
     """
+    if isinstance(faces, dict):
+        return _split_mixed_wall_for_joints(
+            arrays,
+            np.asarray(faces.get("quad", ()), dtype=np.int64).reshape(-1, 4),
+            np.asarray(faces.get("tri", ()), dtype=np.int64).reshape(-1, 3),
+        )
     nodes = np.asarray(arrays["nodes"], dtype=float)
     faces_array = np.asarray(faces, dtype=np.int64)
     if "hexa8_wall" in arrays and faces_array.ndim == 2 and faces_array.shape[1] == 4:
@@ -390,27 +407,45 @@ def split_for_joints(arrays: dict, faces: np.ndarray) -> dict:
 
 def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
     """Split native HEXA8 wall QUAD4 interfaces and retain each node star."""
+    import time
+    from collections import defaultdict
+
     points = np.asarray(arrays["nodes"], dtype=float)
     wall = np.asarray(arrays["hexa8_wall"], dtype=np.int64)
     from Aster.mixed_topology import HEX_FACES, interior_wall_faces
     inventory, owners = interior_wall_faces(wall)
-    lookup = {tuple(face): tuple(pair) for face, pair in zip(inventory.tolist(), owners.tolist())}
-    if len(np.unique(np.sort(faces, axis=1), axis=0)) != len(faces):
+    lookup = {
+        tuple(sorted(face)): (np.asarray(face, dtype=np.int64), tuple(pair))
+        for face, pair in zip(inventory.tolist(), owners.tolist())
+    }
+    face_keys = np.sort(faces, axis=1)
+    if len(np.unique(face_keys, axis=0)) != len(faces):
         raise CorroborationError("Candidate facets are repeated")
     adjacent = []
-    for face in np.sort(faces, axis=1).tolist():
-        pair = lookup.get(tuple(face))
-        if pair is None:
+    oriented = []
+    for face_key in face_keys.tolist():
+        match = lookup.get(tuple(face_key))
+        if match is None:
             raise CorroborationError("Candidate facet is not shared by exactly two native wall HEXA8 cells")
+        face, pair = match
+        oriented.append(face)
         adjacent.append(pair)
+    faces = np.asarray(oriented, dtype=np.int64).reshape(-1, 4)
     adjacent = np.asarray(adjacent, dtype=np.int64).reshape(-1, 2)
-    candidate = {tuple(face) for face in np.sort(faces, axis=1).tolist()}
+    candidate = {tuple(face) for face in face_keys.tolist()}
     shared: dict[tuple[int, ...], tuple[int, int]] = {}
     all_faces = np.sort(wall[:, HEX_FACES], axis=2)
+    incident_faces: dict[int, list[tuple[int, ...]]] = defaultdict(list)
+    incident_cells: dict[int, list[int]] = defaultdict(list)
+    for owner, row in enumerate(wall.tolist()):
+        for node in row:
+            incident_cells[int(node)].append(owner)
     for face_cell, pair in ((tuple(face), int(owner)) for owner, face_rows in enumerate(all_faces.tolist())
                             for face in face_rows):
         existing = shared.get(face_cell)
         shared[face_cell] = (existing[0], pair) if existing else (pair, -1)
+        for node in face_cell:
+            incident_faces[node].append(face_cell)
     base = len(points)
     changed = wall.copy()
     source_ids = np.asarray(arrays.get("source_node_ids", np.arange(base)), dtype=np.int64)
@@ -418,8 +453,10 @@ def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
     added_points: list[np.ndarray] = []
     added_sources: list[int] = []
     next_id = base
-    for node in np.unique(faces):
-        incident = np.flatnonzero(np.isin(wall, node).any(axis=1))
+    split_nodes = np.unique(faces)
+    started = time.monotonic()
+    for progress, node in enumerate(split_nodes, start=1):
+        incident = np.asarray(incident_cells[int(node)], dtype=np.int64)
         parent = {int(cell): int(cell) for cell in incident}
 
         def root(cell):
@@ -428,8 +465,9 @@ def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
                 cell = parent[cell]
             return cell
 
-        for face_key, pair in shared.items():
-            if node not in face_key or pair[1] < 0 or face_key in candidate:
+        for face_key in incident_faces[int(node)]:
+            pair = shared[face_key]
+            if pair[1] < 0 or face_key in candidate:
                 continue
             left, right = pair
             if left in parent and right in parent:
@@ -451,6 +489,13 @@ def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
             added_sources.append(int(source_ids[node]))
             next_id += 1
         copies[int(node)] = assignments
+        if progress % 1000 == 0 or time.monotonic() - started > 10:
+            print(
+                f"      Split progress: {progress:,}/{len(split_nodes):,} "
+                "crack nodes indexed",
+                flush=True,
+            )
+            started = time.monotonic()
 
     def remap(face, cell):
         return [int(changed[cell][list(wall[cell]).index(int(node))]) for node in face]
@@ -485,8 +530,10 @@ def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
         rows = np.asarray(arrays.get(key, np.empty((0, width))), dtype=np.int64).reshape(-1, width).copy()
         for row in np.flatnonzero(np.isin(rows, list(copies)).any(axis=1)):
             source = tuple(sorted(rows[row].tolist()))
-            cell = next((int(cell) for cell in range(len(wall))
-                         if np.isin(wall[cell], source).sum() >= min(3, width)), None)
+            candidates = set(incident_cells[int(rows[row, 0])])
+            for node in rows[row, 1:]:
+                candidates.intersection_update(incident_cells[int(node)])
+            cell = min(candidates) if candidates else None
             if cell is not None:
                 rows[row] = remap(rows[row], cell)
         result[key] = rows
@@ -498,6 +545,282 @@ def _split_hexa_wall_for_joints(arrays: dict, faces: np.ndarray) -> dict:
         "added_nodes": len(result["nodes"]) - len(points),
         "tip_ties": len(tip_pairs),
         "spring_shares": [],
+    }
+
+
+def _split_mixed_wall_for_joints(
+    arrays: dict, quad_faces: np.ndarray, tri_faces: np.ndarray
+) -> dict:
+    """Split mixed HEXA8/TETRA4 wall concrete on QUAD4/TRI3 banks."""
+    from collections import defaultdict
+    from Aster.mixed_topology import (
+        HEX_FACES, TET_FACES, crackable_cell_inventory, mixed_interior_faces,
+    )
+
+    blocks, _, _ = crackable_cell_inventory(arrays)
+    points = np.asarray(arrays["nodes"], dtype=float)
+    quad_inventory, quad_inventory_owners, tri_inventory, tri_inventory_owners, _ = (
+        mixed_interior_faces(arrays)
+    )
+    quad_lookup = {
+        tuple(sorted(face.tolist())): (face.copy(), tuple(owner))
+        for face, owner in zip(quad_inventory, quad_inventory_owners)
+    }
+    tri_lookup = {
+        tuple(sorted(face.tolist())): (face.copy(), tuple(owner))
+        for face, owner in zip(tri_inventory, tri_inventory_owners)
+    }
+    ordered_quads, quad_adjacency = [], []
+    for face in quad_faces.tolist():
+        match = quad_lookup.get(tuple(sorted(face)))
+        if match is None:
+            raise CorroborationError(
+                "Mixed candidate QUAD4 is not an interior wall face")
+        ordered_quads.append(match[0])
+        quad_adjacency.append(match[1])
+    ordered_tris, tri_adjacency = [], []
+    for face in tri_faces.tolist():
+        match = tri_lookup.get(tuple(sorted(face)))
+        if match is None:
+            raise CorroborationError(
+                "Mixed candidate TRI3 is not an interior wall face")
+        ordered_tris.append(match[0])
+        tri_adjacency.append(match[1])
+    quad_faces = np.asarray(ordered_quads, dtype=np.int64).reshape(-1, 4)
+    tri_faces = np.asarray(ordered_tris, dtype=np.int64).reshape(-1, 3)
+
+    candidate_quad = {tuple(sorted(face.tolist())) for face in quad_faces}
+    candidate_tri = {tuple(sorted(face.tolist())) for face in tri_faces}
+    blocked_tri = set(candidate_tri)
+    for face in quad_faces:
+        start = int(np.argmin(face))
+        blocked_tri.update((
+            tuple(sorted(face[[start, (start + 1) % 4, (start + 2) % 4]].tolist())),
+            tuple(sorted(face[[start, (start + 2) % 4, (start + 3) % 4]].tolist())),
+        ))
+
+    cell_locations: list[tuple[int, int]] = []
+    incident_cells: dict[int, list[int]] = defaultdict(list)
+    incident_faces: dict[int, list[tuple[str, tuple[int, ...]]]] = defaultdict(list)
+    records: dict[tuple[str, tuple[int, ...]], list[int]] = defaultdict(list)
+    offset = 0
+    for block_index, rows in enumerate(blocks):
+        if rows.shape[1] == 8:
+            patterns = HEX_FACES
+        else:
+            patterns = TET_FACES
+        for local, row in enumerate(rows):
+            owner = offset + local
+            cell_locations.append((block_index, local))
+            for node in row:
+                incident_cells[int(node)].append(owner)
+            for pattern in patterns:
+                face = row[list(pattern)]
+                key = tuple(sorted(map(int, face)))
+                if len(face) == 4:
+                    record = ("q", key)
+                    records[record].append(owner)
+                    for face_node in key:
+                        incident_faces[face_node].append(record)
+                    start = int(np.argmin(face))
+                    for indices in (
+                        (start, (start + 1) % 4, (start + 2) % 4),
+                        (start, (start + 2) % 4, (start + 3) % 4),
+                    ):
+                        triangle_key = tuple(sorted(map(int, face[list(indices)])))
+                        record = ("t", triangle_key)
+                        records[record].append(owner)
+                        for face_node in triangle_key:
+                            incident_faces[face_node].append(record)
+                else:
+                    record = ("t", key)
+                    records[record].append(owner)
+                    for face_node in key:
+                        incident_faces[face_node].append(record)
+        offset += len(rows)
+
+    source_ids = np.asarray(
+        arrays.get("source_node_ids", np.arange(len(points))), dtype=np.int64
+    )
+    changed = [np.asarray(block, dtype=np.int64).copy() for block in blocks]
+    added_points: list[np.ndarray] = []
+    added_sources: list[int] = []
+    next_id = len(points)
+    copies: dict[int, list[tuple[int, np.ndarray]]] = {}
+    split_nodes = np.unique(np.concatenate((
+        quad_faces.ravel() if len(quad_faces) else np.empty(0, dtype=np.int64),
+        tri_faces.ravel() if len(tri_faces) else np.empty(0, dtype=np.int64),
+    )))
+
+    for node in split_nodes.tolist():
+        incident = sorted(set(incident_cells[int(node)]))
+        if len(incident) < 2:
+            continue
+        parent = {cell: cell for cell in incident}
+
+        def root(cell):
+            while parent[cell] != cell:
+                parent[cell] = parent[parent[cell]]
+                cell = parent[cell]
+            return cell
+
+        for width, key in set(incident_faces[int(node)]):
+            owners = records[(width, key)]
+            if len(set(owners)) != 2:
+                continue
+            if width == "q" and key in candidate_quad:
+                continue
+            if width == "t" and key in blocked_tri:
+                continue
+            left, right = sorted(set(owners))
+            if left not in parent or right not in parent:
+                continue
+            a, b = root(left), root(right)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+        groups: dict[int, list[int]] = {}
+        for cell in incident:
+            groups.setdefault(root(cell), []).append(cell)
+        components = [np.asarray(group, dtype=np.int64)
+                      for _, group in sorted(groups.items())]
+        if len(components) < 2:
+            continue
+        assignments = [(int(node), components[0])]
+        for component in components[1:]:
+            for owner in component:
+                block_index, local = cell_locations[int(owner)]
+                changed[block_index][local][changed[block_index][local] == node] = next_id
+            assignments.append((next_id, component))
+            added_points.append(points[node])
+            added_sources.append(int(source_ids[node]))
+            next_id += 1
+        copies[int(node)] = assignments
+
+    new_points = np.vstack([
+        points, np.asarray(added_points, dtype=float).reshape(-1, 3)
+    ])
+
+    def remap(face, owner):
+        block_index, local = cell_locations[int(owner)]
+        result = []
+        source_cell = blocks[block_index][local]
+        changed_cell = changed[block_index][local]
+        for node in face:
+            result.append(int(changed_cell[list(source_cell).index(int(node))]))
+        return result
+
+    def orient(face, pair):
+        face = np.asarray(face, dtype=np.int64)
+        normal = np.cross(
+            points[face[1]] - points[face[0]],
+            points[face[2]] - points[face[0]],
+        )
+        first, second = pair
+        first_block, first_local = cell_locations[first]
+        second_block, second_local = cell_locations[second]
+        centre_first = points[blocks[first_block][first_local]].mean(axis=0)
+        centre_second = points[blocks[second_block][second_local]].mean(axis=0)
+        if np.dot(centre_second - centre_first, normal) < 0:
+            if len(face) == 4:
+                return face[[0, 3, 2, 1]]
+            return face[[0, 2, 1]]
+        return face
+
+    quad_joints = np.empty((len(quad_faces), 8), dtype=np.int64)
+    for index, (face, owners) in enumerate(zip(quad_faces, quad_adjacency)):
+        oriented = orient(face, owners)
+        quad_joints[index, :4] = remap(oriented, owners[0])
+        quad_joints[index, 4:] = remap(oriented, owners[1])
+    tri_joints = np.empty((len(tri_faces), 6), dtype=np.int64)
+    for index, (face, owners) in enumerate(zip(tri_faces, tri_adjacency)):
+        oriented = orient(face, owners)
+        tri_joints[index, :3] = remap(oriented, owners[0])
+        tri_joints[index, 3:] = remap(oriented, owners[1])
+
+    tip_pairs = []
+    for joints in (quad_joints, tri_joints):
+        width = joints.shape[1] // 2
+        for joint in joints:
+            for column in range(width):
+                if joint[column] != joint[column + width]:
+                    continue
+                original = int(joint[column])
+                copy = len(new_points)
+                new_points = np.vstack([new_points, new_points[original][None, :]])
+                if original < len(source_ids):
+                    added_sources.append(int(source_ids[original]))
+                else:
+                    added_sources.append(int(added_sources[original - len(source_ids)]))
+                joint[column + width] = copy
+                tip_pairs.append((original, copy))
+
+    result = {key: np.asarray(value).copy() for key, value in arrays.items()}
+    result["nodes"] = new_points
+    result["source_node_ids"] = np.concatenate((
+        source_ids, np.asarray(added_sources, dtype=np.int64)
+    ))
+    result["tie_node_pairs"] = np.asarray(
+        sorted(tip_pairs), dtype=np.int64
+    ).reshape(-1, 2)
+    loaded_faces = (
+        ("tri3_upstream", 3), ("tri3_downstream", 3), ("tri3_crest", 3),
+        ("quad4_upstream", 4), ("quad4_downstream", 4), ("quad4_crest", 4),
+    )
+    for key, width in loaded_faces:
+        rows = np.asarray(
+            arrays.get(key, np.empty((0, width), dtype=np.int64)),
+            dtype=np.int64,
+        ).reshape(-1, width).copy()
+        for row in np.flatnonzero(np.isin(rows, list(copies)).any(axis=1)):
+            face_key = tuple(sorted(map(int, rows[row].tolist())))
+            owners = sorted(set(records[("q", face_key) if width == 4
+                                             else ("t", face_key)]))
+            if not owners:
+                source = set(map(int, rows[row].tolist()))
+                foundation_owners = sum(
+                    source.issubset(set(map(int, cell.tolist())))
+                    for key in ("hexa8_foundation", "tetra4_foundation")
+                    for cell in np.asarray(
+                        arrays.get(
+                            key,
+                            np.empty(
+                                (0, 8 if key.startswith("hexa") else 4),
+                                dtype=np.int64,
+                            ),
+                        ),
+                        dtype=np.int64,
+                    ).reshape(
+                        -1, 8 if key.startswith("hexa") else 4
+                    )
+                )
+                if foundation_owners == 1:
+                    continue
+                raise CorroborationError(
+                    f"Loaded face {key}[{row}] is not attached to one exterior "
+                    "concrete cell"
+                )
+            if len(owners) != 1:
+                raise CorroborationError(
+                    f"Loaded face {key}[{row}] is not attached to one exterior "
+                    "wall cell")
+            rows[row] = remap(rows[row], owners[0])
+        result[key] = rows
+    result_keys = [
+        key for key in ("hexa8_wall", "tetra4_wall")
+        if len(arrays.get(key, ()))
+    ]
+    for key, changed_rows in zip(result_keys, changed):
+        result[key] = changed_rows
+    return {
+        "arrays": result,
+        "quad_joints": quad_joints,
+        "tri_joints": tri_joints,
+        "joints": quad_joints if len(quad_joints) else tri_joints,
+        "split_nodes": len(copies),
+        "added_nodes": len(new_points) - len(points),
+        "tip_ties": len(tip_pairs),
+        "spring_shares": [],
+        "mixed": True,
     }
 
 
@@ -577,11 +900,6 @@ def limit_cracking_bedrock(
     if coefficients.shape != (3,) or not np.isfinite(coefficients).all() or np.any(coefficients <= 0):
         raise CorroborationError("Cracking bedrock cut supports need positive directional stiffness")
     native_wall = "hexa8_wall" in arrays
-    concrete = np.asarray(
-        arrays["tetra4_foundation"] if native_wall else arrays["tetra4_concrete"],
-        dtype=np.int64)
-    bodies = (np.full(len(concrete), 3, dtype=np.int64) if native_wall
-              else np.asarray(arrays["concrete_body_ids"], dtype=np.int64))
     hexa_bedrock = np.asarray(
         arrays.get("hexa8_bedrock", np.empty((0, 8), dtype=np.int64)),
         dtype=np.int64,
@@ -593,24 +911,48 @@ def limit_cracking_bedrock(
     points = np.asarray(arrays["nodes"], dtype=float)
     if len(bedrock) == 0:
         return {"enabled": False, "radius_m": float(radius_m), "reason": "no bedrock volume"}
-    foundation = concrete[bodies == 3]
-    if len(foundation) == 0:
-        raise CorroborationError("Local bedrock cracking scope requires a concrete foundation")
-    foundation_nodes = np.unique(foundation)
-    if float(radius_m) == 0:
-        if len(arrays.get("hexa8_foundation", ())) > 0:
-            from Aster.mixed_topology import HEX_FACES
-            foundation_quads = np.sort(
-                foundation[:, HEX_FACES].reshape(-1, 4), axis=1
+    if native_wall:
+        foundation_blocks = [
+            np.asarray(arrays.get(key, np.empty((0, width), dtype=np.int64)),
+                       dtype=np.int64).reshape(-1, width)
+            for key, width in (
+                ("hexa8_foundation", 8),
+                ("tetra4_foundation", 4),
             )
-            foundation_faces = np.asarray([
-                tuple(sorted((int(face[0]), int(face[1]), int(face[2]))))
-                for face in foundation_quads
-            ] + [
-                tuple(sorted((int(face[0]), int(face[2]), int(face[3]))))
-                for face in foundation_quads
-            ], dtype=np.int64)
+            if len(arrays.get(key, ()))
+        ]
+        if foundation_blocks:
+            foundation_nodes = np.unique(np.concatenate([
+                block.ravel() for block in foundation_blocks
+            ]))
         else:
+            foundation_nodes = np.empty(0, dtype=np.int64)
+    else:
+        concrete = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
+        bodies = np.asarray(arrays["concrete_body_ids"], dtype=np.int64)
+        foundation_nodes = np.unique(concrete[bodies == 3])
+    if len(foundation_nodes) == 0:
+        raise CorroborationError("Local bedrock cracking scope requires a concrete foundation")
+    if float(radius_m) == 0:
+        if native_wall:
+            from Aster.mixed_topology import HEX_FACES
+            foundation_triangles = []
+            for block in foundation_blocks:
+                if block.shape[1] == 8:
+                    quads = np.sort(block[:, HEX_FACES].reshape(-1, 4), axis=1)
+                    foundation_triangles.extend(
+                        np.concatenate((quads[:, [0, 1, 2]],
+                                        quads[:, [0, 2, 3]])).tolist()
+                    )
+                else:
+                    foundation_triangles.extend(
+                        block[:, _TET_FACES].reshape(-1, 3).tolist()
+                    )
+            keys = np.sort(np.asarray(foundation_triangles, dtype=np.int64), axis=1)
+            unique, counts = np.unique(keys, axis=0, return_counts=True)
+            foundation_faces = unique[counts == 1]
+        else:
+            foundation = concrete[bodies == 3]
             foundation_faces = np.sort(
                 foundation[:, _TET_FACES].reshape(-1, 3), axis=1
             )
@@ -658,6 +1000,7 @@ def limit_cracking_bedrock(
         rows = np.asarray(arrays["source_cell_rows"])
         arrays["source_cell_rows"] = rows[:-len(bedrock)] if native_wall else rows[:len(concrete)]
         arrays["cracking_bedrock_scope"] = np.asarray([0, source_bedrock], dtype=np.int64)
+        arrays["_cracking_node_remap"] = _compact_array_nodes(arrays)
         return {
             "enabled": True,
             "radius_m": 0.0,
@@ -745,7 +1088,64 @@ def limit_cracking_bedrock(
     }
     arrays["cracking_bedrock_scope"] = np.asarray([len(retained_cells), len(source_bedrock)],
                                                   dtype=np.int64)
+    arrays["_cracking_node_remap"] = _compact_array_nodes(arrays)
     return report
+
+
+def _compact_array_nodes(arrays: dict) -> np.ndarray:
+    volume_keys = (
+        "hexa8_wall", "tetra4_wall", "tetra4_concrete",
+        "hexa8_foundation", "tetra4_foundation", "hexa8_bedrock", "tetra4_bedrock",
+    )
+    retained = [
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in volume_keys if key in arrays
+    ]
+    if "support_nodes" in arrays:
+        retained.append(np.asarray(arrays["support_nodes"], dtype=np.int64))
+    for key in ("quad8_joints", "hexa8_joints", "penta6_joints", "tie_node_pairs"):
+        if key in arrays:
+            retained.append(np.asarray(arrays[key], dtype=np.int64).ravel())
+    used = np.unique(np.concatenate(retained)).astype(np.int64)
+    old_count = len(arrays["nodes"])
+    if not len(used) or np.any(used < 0) or np.any(used >= old_count):
+        raise CorroborationError("Cracking bedrock compaction found invalid retained nodes")
+    remap = np.full(old_count, -1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    connectivity_keys = (
+        "hexa8_wall", "tetra4_wall", "tetra4_concrete",
+        "hexa8_foundation", "tetra4_foundation", "hexa8_bedrock", "tetra4_bedrock",
+        "tri3_upstream", "tri3_downstream", "tri3_crest",
+        "tri3_rock_bottom", "tri3_rock_sides", "quad4_upstream",
+        "quad4_downstream", "quad4_crest", "quad4_rock_bottom",
+        "quad4_rock_sides", "poi1_rock_bottom_nodes",
+        "seg2_wall_foundation_springs", "joint_slave_tri3", "joint_master_tri3",
+        "tri3_wall_foundation_contact", "tri3_foundation_bedrock_contact",
+        "local_bedrock_cut_faces", "support_nodes", "quad8_joints",
+        "hexa8_joints", "penta6_joints", "tie_node_pairs",
+    )
+    for key in connectivity_keys:
+        if key not in arrays:
+            continue
+        values = np.asarray(arrays[key], dtype=np.int64)
+        if key in (
+            "tri3_upstream", "tri3_downstream", "tri3_crest",
+            "tri3_rock_bottom", "tri3_rock_sides",
+            "quad4_upstream", "quad4_downstream", "quad4_crest",
+            "quad4_rock_bottom", "quad4_rock_sides",
+        ):
+            if values.size:
+                values = values[np.all(remap[values] >= 0, axis=1)]
+        mapped = remap[values] if values.size else values.copy()
+        if np.any(mapped < 0):
+            raise CorroborationError(
+                f"Cracking bedrock compaction left {key} referencing removed nodes")
+        arrays[key] = mapped.reshape(values.shape)
+    arrays["nodes"] = np.asarray(arrays["nodes"], dtype=float)[used]
+    if "source_node_ids" in arrays:
+        arrays["source_node_ids"] = np.asarray(
+            arrays["source_node_ids"], dtype=np.int64)[used]
+    return remap
 
 
 def split_manifest(manifest: dict, split: dict) -> dict:
@@ -755,25 +1155,40 @@ def split_manifest(manifest: dict, split: dict) -> dict:
     arrays = split["arrays"]
     if "hexa8_wall" in arrays:
         split["relief_copies"] = 0
-        return 0
-    if len(springs) + sum(len(share["rows"]) - 1 for share in split["spring_shares"]) != \
-            len(arrays["seg2_wall_foundation_springs"]):
-        raise CorroborationError("Mesh manifest springs do not match the mesh arrays")
-    template = {}
-    for share in split["spring_shares"]:
-        for row, fraction in zip(share["rows"], share["fractions"]):
-            template[row] = (share["row"], fraction)
-    for row, (source, fraction) in sorted(template.items()):
-        entry = dict(manifest["wall_foundation_springs"][source])
-        entry["group"] = f"SPR_WF_{row:05d}"
-        entry["tributary_area_m2"] = float(entry["tributary_area_m2"]) * fraction
-        entry["stiffness_n_per_m"] = (np.asarray(entry["stiffness_n_per_m"], dtype=float) * fraction).tolist()
-        if row < len(springs):
-            springs[row] = entry
-        else:
-            springs.append(entry)
-    result["joints"] = {"group": "JOINTS", "cells": int(len(arrays.get("hexa8_joints", split["joints"]))),
-                        "candidate_faces": int(len(split["joints"])),
+    else:
+        if len(springs) + sum(
+            len(share["rows"]) - 1 for share in split["spring_shares"]
+        ) != len(arrays["seg2_wall_foundation_springs"]):
+            raise CorroborationError(
+                "Mesh manifest springs do not match the mesh arrays"
+            )
+        template = {}
+        for share in split["spring_shares"]:
+            for row, fraction in zip(share["rows"], share["fractions"]):
+                template[row] = (share["row"], fraction)
+        for row, (source, fraction) in sorted(template.items()):
+            entry = dict(manifest["wall_foundation_springs"][source])
+            entry["group"] = f"SPR_WF_{row:05d}"
+            entry["tributary_area_m2"] = (
+                float(entry["tributary_area_m2"]) * fraction
+            )
+            entry["stiffness_n_per_m"] = (
+                np.asarray(entry["stiffness_n_per_m"], dtype=float)
+                * fraction
+            ).tolist()
+            if row < len(springs):
+                springs[row] = entry
+            else:
+                springs.append(entry)
+    joint_cells = len(arrays.get("hexa8_joints", ())) + len(
+        arrays.get("penta6_joints", ())
+    )
+    candidate_faces = (
+        len(split["quad_joints"]) + len(split["tri_joints"])
+        if split.get("mixed") else len(split["joints"])
+    )
+    result["joints"] = {"group": "JOINTS", "cells": int(joint_cells),
+                        "candidate_faces": int(candidate_faces),
                         "split_nodes": split["split_nodes"], "added_nodes": split["added_nodes"]}
     if "cracking_bedrock_scope" in arrays:
         result["support_springs"] = [
@@ -798,6 +1213,19 @@ def integrate_joint_faces(split: dict) -> None:
     jump energy exactly, including rotations of otherwise isolated tetrahedra.
     """
     arrays = split["arrays"]
+    if split.get("mixed"):
+        quad = np.asarray(split["quad_joints"], dtype=np.int64).reshape(-1, 8)
+        tri = np.asarray(split["tri_joints"], dtype=np.int64).reshape(-1, 6)
+        arrays["hexa8_joints"] = quad
+        arrays["penta6_joints"] = tri
+        arrays["joint_parent_faces"] = np.concatenate((
+            np.arange(len(quad), dtype=np.int64),
+            len(quad) + np.arange(len(tri), dtype=np.int64),
+        ))
+        arrays["interpolation_nodes"] = np.empty(0, dtype=np.int64)
+        arrays["interpolation_parents"] = np.empty((0, 3), dtype=np.int64)
+        arrays["interpolation_weights"] = np.empty((0, 3), dtype=float)
+        return
     joints = np.asarray(split["joints"], dtype=np.int64)
     if joints.ndim == 2 and joints.shape[1] == 8:
         # A native QUAD4 wall interface maps directly to one trilinear HEXA8
@@ -873,22 +1301,45 @@ def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> in
     tetrahedra and is tied back to it (``tie_node_pairs``), which leaves the
     displacement field and stiffness unchanged. Returns the number of copies."""
     arrays = split["arrays"]
-    concrete_count = len(arrays["tetra4_concrete"])
-    tets = np.vstack([arrays["tetra4_concrete"], arrays["tetra4_bedrock"]]).astype(np.int64)
+    native_wall = "hexa8_wall" in arrays
+    if native_wall:
+        concrete_count = 0
+        tets = np.asarray(arrays["tetra4_bedrock"], dtype=np.int64)
+        if not len(tets):
+            split["relief_copies"] = 0
+            return 0
+    else:
+        concrete_count = len(arrays["tetra4_concrete"])
+        tets = np.vstack([
+            arrays["tetra4_concrete"], arrays["tetra4_bedrock"]
+        ]).astype(np.int64)
     points = np.asarray(arrays["nodes"], dtype=float)
     sources = list(np.asarray(arrays["source_node_ids"], dtype=np.int64))
-    others = [np.asarray(split["joints"], dtype=np.int64)]
+    others = (
+        [
+            np.asarray(split["quad_joints"], dtype=np.int64).reshape(-1, 8),
+            np.asarray(split["tri_joints"], dtype=np.int64).reshape(-1, 6),
+        ]
+        if split.get("mixed") else
+        [np.asarray(split["joints"], dtype=np.int64)]
+    )
     others += [np.asarray(arrays[key], dtype=np.int64).reshape(-1, 3) for key in LOADED_TRI_KEYS]
     others += [np.asarray(arrays["seg2_wall_foundation_springs"], dtype=np.int64).reshape(-1, 2),
                np.asarray(arrays["support_nodes"], dtype=np.int64).reshape(-1, 1)]
-    pinned = set(np.unique(np.concatenate([o.ravel() for o in others])).tolist())
+    # Point springs can remain on the original node: any relief copy is tied
+    # back exactly, so the support displacement and stiffness are preserved.
+    # Surface/interface connectivity is still pinned because it cannot be
+    # moved without also remapping the corresponding face or joint.
+    pinned = set(np.unique(np.concatenate([o.ravel() for o in others[:-1]])).tolist())
     pairs = [tuple(pair) for pair in np.asarray(arrays["tie_node_pairs"], dtype=np.int64).reshape(-1, 2).tolist()]
     root = {copy: node for node, copy in pairs}
     pinned.update(root)
     pinned.update(node for node, _ in pairs)
     added = 0
+    relief_cell_limit = len(tets) + sum(len(cell) for cell in others[:-1])
     for _ in range(64):
         over, (order, starts, owner, valence) = _neighbour_counts([tets] + others, len(points), threshold)
+        over = over[over < relief_cell_limit]
         if not len(over):
             break
         chosen = set()
@@ -901,6 +1352,7 @@ def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> in
             chosen.add(max(free, key=lambda v: valence[v]))
         for node in sorted(chosen):
             incident = owner[order[starts[node]:starts[node + 1]]]
+            incident = incident[incident < len(tets)]
             centroids = points[tets[incident]].mean(axis=1) - points[node]
             axis = np.linalg.svd(centroids - centroids.mean(axis=0), full_matrices=False)[2][0]
             projection = centroids @ axis
@@ -919,7 +1371,8 @@ def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> in
         raise CorroborationError("Could not bring the mesh within Code_Aster's joint neighbour limit")
     arrays["nodes"] = points
     arrays["source_node_ids"] = np.asarray(sources, dtype=np.int64)
-    arrays["tetra4_concrete"] = tets[:concrete_count]
+    if not native_wall:
+        arrays["tetra4_concrete"] = tets[:concrete_count]
     arrays["tetra4_bedrock"] = tets[concrete_count:]
     arrays["tie_node_pairs"] = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
     split["relief_copies"] = added
@@ -942,6 +1395,23 @@ def find_fenicsx_output(job_dir: Path) -> Path:
 
 def candidate_faces(state) -> np.ndarray:
     """FEniCSx candidate facets as Aster parent-node triples (FEniCSx face order)."""
+    if "quad_minus" in state.files or "tri_minus" in state.files:
+        quads = np.asarray(
+            state["quad_minus"] if "quad_minus" in state.files
+            else np.empty((0, 4)), dtype=np.int64
+        )
+        triangles = np.asarray(
+            state["tri_minus"] if "tri_minus" in state.files
+            else np.empty((0, 3)), dtype=np.int64
+        )
+        return {
+            "quad": np.sort(
+                np.asarray(state["parent_node_ids"])[quads], axis=1
+            ).reshape(-1, 4),
+            "tri": np.sort(
+                np.asarray(state["parent_node_ids"])[triangles], axis=1
+            ).reshape(-1, 3),
+        }
     parents = np.asarray(state["parent_node_ids"], dtype=np.int64)
     minus = np.sort(parents[np.asarray(state["minus"])], axis=1)
     plus = np.sort(parents[np.asarray(state["plus"])], axis=1)
@@ -1010,25 +1480,54 @@ def load_factors(summary: dict) -> list[float]:
     return factors
 
 
-def joint_parameters(arrays: dict, faces: np.ndarray, summary: dict, concrete_e_pa: float,
+def joint_parameters(arrays: dict, faces, summary: dict, concrete_e_pa: float,
                      concrete_nu: float) -> dict:
     f_t = float(summary["tensile_strength_pa"])
     g_f = float(summary["fracture_energy_j_m2"])
     if not all(np.isfinite(value) and value > 0 for value in (f_t, g_f, concrete_e_pa)):
         raise CorroborationError("Cohesive strength, fracture energy and elastic modulus must be finite and positive")
     nodes = np.asarray(arrays["nodes"], dtype=float)
-    if len(faces):
+    if isinstance(faces, dict):
+        edge_lengths = []
+        for values in (faces.get("quad", ()), faces.get("tri", ())):
+            values = np.asarray(values, dtype=np.int64)
+            if not len(values):
+                continue
+            width = values.shape[1]
+            edge_lengths.extend([
+                np.linalg.norm(nodes[values[:, i]]
+                               - nodes[values[:, (i + 1) % width]], axis=1)
+                for i in range(width)
+            ])
+        if not edge_lengths:
+            raise CorroborationError("Mixed cohesive bank requires candidate faces")
+        edges = np.concatenate(edge_lengths)
+        h = float(edges.mean())
+    elif len(faces):
         edge_faces = np.asarray(faces, dtype=np.int64)
+        width = edge_faces.shape[1]
+        edges = np.concatenate([
+            np.linalg.norm(nodes[edge_faces[:, i]]
+                           - nodes[edge_faces[:, (i + 1) % width]], axis=1)
+            for i in range(width)])
+        h = float(edges.mean())
     elif "hexa8_wall" in arrays:
         from Aster.mixed_topology import HEX_FACES
         edge_faces = np.asarray(arrays["hexa8_wall"], dtype=np.int64)[:, HEX_FACES].reshape(-1, 4)
+        width = edge_faces.shape[1]
+        edges = np.concatenate([
+            np.linalg.norm(nodes[edge_faces[:, i]]
+                           - nodes[edge_faces[:, (i + 1) % width]], axis=1)
+            for i in range(width)])
+        h = float(edges.mean())
     else:
         edge_faces = np.asarray(arrays["tetra4_concrete"])[:, :3]
-    width = edge_faces.shape[1]
-    edges = np.concatenate([
-        np.linalg.norm(nodes[edge_faces[:, i]] - nodes[edge_faces[:, (i + 1) % width]], axis=1)
-        for i in range(width)])
-    h = float(edges.mean())
+        width = edge_faces.shape[1]
+        edges = np.concatenate([
+            np.linalg.norm(nodes[edge_faces[:, i]]
+                           - nodes[edge_faces[:, (i + 1) % width]], axis=1)
+            for i in range(width)])
+        h = float(edges.mean())
     stiffness = JOINT_PENALTY_FACTOR * concrete_e_pa / h
     critical = 2.0 * g_f / f_t
     # CZM_LIN_REG leaves its elastic branch at the jump PENA_ADHERENCE * critical opening
@@ -1063,6 +1562,16 @@ def vertical_joint_strength(critical_opening_m: float, fracture_energy_j_m2: flo
 
 def save_split_arrays(output_dir: Path, split: dict) -> None:
     """Write the split mesh arrays; the MED converter reads every group flag from this file."""
+    if split.get("mixed"):
+        payload = dict(split["arrays"])
+        payload["quad8_joints"] = np.asarray(
+            split["quad_joints"], dtype=np.int64
+        )
+        payload["penta6_joints"] = np.asarray(
+            split["tri_joints"], dtype=np.int64
+        )
+        np.savez(output_dir / SPLIT_ARRAYS_NAME, **payload)
+        return
     joints = np.asarray(split["joints"], dtype=np.int64)
     key = "quad8_joints" if joints.ndim == 2 and joints.shape[1] == 8 else "penta6_joints"
     np.savez(output_dir / SPLIT_ARRAYS_NAME, **{key: joints}, **split["arrays"])
@@ -1279,9 +1788,14 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
             not factors or factors[-1] != 1.0 or any(factor > 1.0 for factor in factors)):
         raise CorroborationError("Fixed-mesh continuation requires a ramp ending at design load factor 1.0")
     anchors = dict(_ANCHORS)
-    if base_comm.count(anchors["concrete_mat"]) == 0 and base_comm.count(
-            "        _F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),\n") == 1:
-        anchors["concrete_mat"] = "        _F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),\n"
+    native_assignments = (
+        "        _F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
+        "        _F(GROUP_MA=('WALL', 'WALL_TETRA', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
+    )
+    if base_comm.count(anchors["concrete_mat"]) == 0:
+        matches = [value for value in native_assignments if base_comm.count(value) == 1]
+        if len(matches) == 1:
+            anchors["concrete_mat"] = matches[0]
     for name, anchor in anchors.items():
         if base_comm.count(anchor) != 1:
             raise CorroborationError(f"The baseline case no longer has its '{name}' section")
@@ -1516,6 +2030,7 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
             "    inactive = np.ones(len(result), dtype=bool)\n"
             "    inactive[active] = False\n"
             "    result[inactive] = 0.0\n")
+    comm += getsource(archive_replace) + "\n"
     comm += getsource(resource_failure) + "\n"
     comm += f'''{gravity_ramp}RAMP = DEFI_FONCTION(NOM_PARA='INST', VALE=(0.0, 0.0, 100.0, 100.0), PROL_DROITE='LINEAIRE')
 # Every load is scaled by the load factor (= INST), as in the FEniCSx proportional ramp.
@@ -1598,12 +2113,12 @@ def save(final=None, record_timing=False):
             archive_started = time.perf_counter()
             with open(STEPS_PATH + '.tmp', 'wb') as stream:
                 np.savez(stream, **{{key: np.asarray(value, dtype=float) for key, value in history.items()}})
-            os.replace(STEPS_PATH + '.tmp', STEPS_PATH)
+            archive_replace(STEPS_PATH + '.tmp', STEPS_PATH)
             if record_timing:
                 status["step_timings"][-1]["archive_s"] = time.perf_counter() - archive_started
             with open(STATUS_PATH + '.tmp', 'w', encoding='utf-8') as stream:
                 json.dump(status, stream, indent=2)
-            os.replace(STATUS_PATH + '.tmp', STATUS_PATH)
+            archive_replace(STATUS_PATH + '.tmp', STATUS_PATH)
 
 
 def stop_for_resource_failure(error):
@@ -1731,7 +2246,7 @@ if history["load_factor"]:
             path = STEPS_PATH.replace('.npz', '_displacement.npz')
             with open(path + '.tmp', 'wb') as stream:
                 np.savez(stream, first=first_depl, final=accepted_depl, coordinates=mesh_coordinates)
-            os.replace(path + '.tmp', path)
+            archive_replace(path + '.tmp', path)
 if status["status"] == "running":
     save({{"status": "completed"}})
 elif not history["load_factor"]:
@@ -1840,6 +2355,10 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             or not np.allclose(arrays["nodes"][parent_nodes], fenicsx_coordinates, rtol=0., atol=1e-8)):
         raise CorroborationError("Aster source node identities/coordinates differ from the candidate mesh")
     split = split_for_joints(arrays, faces)
+    mixed_faces = isinstance(faces, dict)
+    face_count = (
+        len(faces["quad"]) + len(faces["tri"]) if mixed_faces else len(faces)
+    )
     bedrock_scope = None
     baseline_manifest = json.loads((baseline_dir / MESH_MANIFEST_NAME).read_text(encoding="utf-8"))
     source_config = json.loads(Path(baseline_manifest["source_config"]).read_text(encoding="utf-8"))
@@ -1851,16 +2370,42 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
                    or source_config["material"]["bedrock"]["support"]["spring_n_per_m3"])
         bedrock_scope = limit_cracking_bedrock(
             split["arrays"], radius, support)
+        node_remap = split["arrays"].pop("_cracking_node_remap")
+        if split.get("mixed"):
+            split["quad_joints"] = node_remap[
+                np.asarray(split["quad_joints"], dtype=np.int64)
+            ]
+            split["tri_joints"] = node_remap[
+                np.asarray(split["tri_joints"], dtype=np.int64)
+            ]
+            split["joints"] = (
+                split["quad_joints"] if len(split["quad_joints"])
+                else split["tri_joints"]
+            )
+        else:
+            split["joints"] = node_remap[
+                np.asarray(split["joints"], dtype=np.int64)
+            ]
     if summary.get("continuation") is not None:
         with np.load(fenicsx_output / "cohesive_state.npz", allow_pickle=False) as state:
             split["arrays"]["continuation_active_faces"] = state["continuation_active_faces"].copy()
             split["arrays"]["continuation_face_owners"] = state["continuation_face_owners"].copy()
     ties = len(split["arrays"]["tie_node_pairs"])
     support_aux = len(arrays.get("support_interpolation_nodes", []))
-    if len(split["arrays"]["nodes"]) - ties - support_aux != fenicsx_nodes:
+    if "hexa8_wall" in arrays:
+        if len(arrays["nodes"]) != fenicsx_nodes:
+            raise CorroborationError(
+                "The native Aster source has "
+                f"{len(arrays['nodes'])} nodes but the candidate mesh has "
+                f"{fenicsx_nodes}; source topology differs"
+            )
+    elif len(split["arrays"]["nodes"]) - ties - support_aux != fenicsx_nodes:
         raise CorroborationError(
-            f"The Aster split mesh has {len(split['arrays']['nodes']) - ties - support_aux} nodes but the candidate mesh has "
-            f"{fenicsx_nodes}; the two crack topologies differ")
+            f"The Aster split mesh has "
+            f"{len(split['arrays']['nodes']) - ties - support_aux} nodes "
+            f"but the candidate mesh has {fenicsx_nodes}; the two crack "
+            "topologies differ"
+        )
     relieve_neighbourhoods(split)
     ties = len(split["arrays"]["tie_node_pairs"])
     integrate_joint_faces(split)
@@ -1872,13 +2417,15 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         volume_rows = split["arrays"]["source_cell_rows"]
         selected = np.isin(volume_rows, selected_rows)
         native_wall = "hexa8_wall" in split["arrays"]
-        concrete_count = len(
-            split["arrays"].get(
-                "hexa8_foundation",
-                split["arrays"]["tetra4_foundation"],
-            )
+        foundation_count = (
+            len(split["arrays"].get("hexa8_foundation", ()))
+            + len(split["arrays"].get("tetra4_foundation", ()))
+        ) if native_wall else 0
+        crackable_count = (
+            len(split["arrays"]["hexa8_wall"])
+            + len(split["arrays"].get("tetra4_wall", ()))
         ) if native_wall else len(split["arrays"]["tetra4_concrete"])
-        body_start = len(split["arrays"]["hexa8_wall"]) + concrete_count if native_wall else concrete_count
+        body_start = crackable_count + foundation_count
         if (len(np.unique(selected_rows)) != len(selected_rows) or selected.sum() != len(selected_rows)
                 or selected[body_start:].any()
                 or (not native_wall and np.any(~np.isin(
@@ -1887,39 +2434,78 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
     # Three facet classes. Lift facets (the recorded near-horizontal planes) take JOINT_MECA_RUPT;
     # the remaining facets between degraded elements take the degraded-material CZM (or
     # friction); everything else is intact. A lift facet is never also a damaged facet.
-    lift_faces = np.zeros(len(faces), dtype=bool)
+    lift_faces = np.zeros(face_count, dtype=bool)
     if lift_properties is not None:
         with np.load(fenicsx_output / "cohesive_state.npz") as state:
             if "lift_joint_faces" not in state.files:
                 raise CorroborationError("Lift joints are configured but the prepared candidates carry no lift facet mask")
             lift_faces = np.asarray(state["lift_joint_faces"], dtype=bool)
-        if lift_faces.shape != (len(faces),) or not lift_faces.any():
+        if lift_faces.shape != (face_count,) or not lift_faces.any():
             raise CorroborationError("The lift facet mask does not match the candidate facets or selects none")
         if int(lift_faces.sum()) != int(lift_properties.get("lift_joint_facets", -1)):
             raise CorroborationError("The lift facet mask disagrees with the screening's lift-joint facet count")
         from FEniCSx.lift_joints import facet_unit_normals
         limit = math.cos(math.radians(float(lift_properties["max_normal_deviation_deg"]))) - 1e-12
+        if mixed_faces:
+            raise CorroborationError(
+                "Configured lift joints are not yet supported by mixed wall faces"
+            )
         if np.any(np.abs(facet_unit_normals(arrays["nodes"], faces[lift_faces])[:, 2]) < limit):
             raise CorroborationError("A recorded lift-joint facet is not near-horizontal in the Aster mesh")
     if assignment is not None:
         split["arrays"]["lift_joint_faces"] = lift_faces
         if degraded:
             split["arrays"]["damaged_cells"] = selected
-            if native_wall:
+            if native_wall and not mixed_faces:
                 from Aster.mixed_topology import HEX_FACES
                 wall_selected = selected[:len(arrays["hexa8_wall"])]
                 selected_faces = {
                     tuple(sorted(cell[list(pattern)]))
                     for cell in arrays["hexa8_wall"][wall_selected] for pattern in HEX_FACES
                 }
+            elif mixed_faces:
+                from Aster.mixed_topology import HEX_FACES, TET_FACES
+                selected_cells = np.flatnonzero(selected)
+                offsets = np.cumsum((
+                    0,
+                    len(arrays["hexa8_wall"]),
+                    len(arrays.get("tetra4_wall", ())),
+                ))
+                selected_faces = set()
+                for cell in arrays["hexa8_wall"][
+                    selected_cells[
+                        (selected_cells >= offsets[0]) & (selected_cells < offsets[1])
+                    ]
+                ]:
+                    selected_faces.update(
+                        tuple(sorted(cell[list(pattern)]))
+                        for pattern in HEX_FACES
+                    )
+                for key, start, end in (
+                    ("tetra4_wall", offsets[1], offsets[2]),
+                ):
+                    local = selected_cells[
+                        (selected_cells >= start) & (selected_cells < end)
+                    ] - start
+                    for cell in arrays.get(key, np.empty((0, 4), dtype=np.int64))[local]:
+                        selected_faces.update(
+                            tuple(sorted(cell[list(pattern)]))
+                            for pattern in TET_FACES
+                        )
             else:
                 selected_faces = {tuple(sorted(face)) for cell in arrays["tetra4_concrete"][selected[:concrete_count]]
                                   for face in (cell[[0, 1, 2]], cell[[0, 1, 3]], cell[[0, 2, 3]], cell[[1, 2, 3]])}
+            selected_face_rows = (
+                [*faces["quad"], *faces["tri"]] if mixed_faces
+                else list(faces)
+            )
             split["arrays"]["damaged_joint_faces"] = np.array(
-                [tuple(sorted(face)) in selected_faces for face in faces], dtype=bool) & ~lift_faces
+                [tuple(sorted(face)) in selected_faces for face in selected_face_rows],
+                dtype=bool
+            ) & ~lift_faces
         else:
             split["arrays"]["damaged_cells"] = np.zeros(len(split["arrays"]["source_cell_rows"]), dtype=bool)
-            split["arrays"]["damaged_joint_faces"] = np.zeros(len(faces), dtype=bool)
+            split["arrays"]["damaged_joint_faces"] = np.zeros(face_count, dtype=bool)
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = split_manifest(baseline_manifest, split)
     if bedrock_scope is not None:
@@ -1962,12 +2548,17 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
     # a 21 N absolute residual), so that is the acceptance level.
     if "hexa8_wall" in arrays:
         wall_points = np.asarray(arrays["nodes"], dtype=float)[arrays["hexa8_wall"]]
-        foundation_cells = arrays.get(
-            "hexa8_foundation", arrays["tetra4_foundation"]
+        foundation_hex = np.asarray(
+            arrays.get("hexa8_foundation", np.empty((0, 8), dtype=np.int64)),
+            dtype=np.int64,
         )
-        foundation_points = np.asarray(
-            arrays["nodes"], dtype=float
-        )[foundation_cells]
+        foundation_tet = np.asarray(
+            arrays.get("tetra4_foundation", np.empty((0, 4), dtype=np.int64)),
+            dtype=np.int64,
+        )
+        coordinates = np.asarray(arrays["nodes"], dtype=float)
+        foundation_hex_points = coordinates[foundation_hex]
+        foundation_tet_points = coordinates[foundation_tet]
         # Six trilinear corner tetrahedra give the source HEXA8 volume used only
         # as a structural residual scale; this does not recover wall stress.
         wall_volume = np.sum(np.abs(np.linalg.det(
@@ -1978,19 +2569,29 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             np.stack((wall_points[:, 1] - wall_points[:, 6],
                       wall_points[:, 3] - wall_points[:, 6],
                       wall_points[:, 4] - wall_points[:, 6]), axis=2)))) / 6.0
-        if foundation_cells.shape[1] == 8:
+        wall_tets = coordinates[np.asarray(
+            arrays.get("tetra4_wall", np.empty((0, 4), dtype=np.int64)),
+            dtype=np.int64,
+        )]
+        if len(wall_tets):
+            wall_volume += float(np.abs(np.linalg.det(
+                wall_tets[:, 1:] - wall_tets[:, :1]
+            )).sum() / 6.)
+        if len(foundation_hex):
             foundation_volume = 0.
             for corners in ((0, 1, 3, 4), (1, 2, 3, 6),
                             (1, 3, 4, 6), (1, 4, 5, 6),
                             (3, 4, 6, 7), (0, 1, 2, 6)):
-                xyz = foundation_points[:, corners]
+                xyz = foundation_hex_points[:, corners]
                 foundation_volume += float(np.abs(np.linalg.det(
                     xyz[:, 1:] - xyz[:, :1]
                 )).sum() / 6.)
         else:
-            foundation_volume = np.abs(np.linalg.det(
-                foundation_points[:, 1:] - foundation_points[:, :1]
-            )).sum() / 6.0
+            foundation_volume = 0.
+        if len(foundation_tet):
+            foundation_volume += float(np.abs(np.linalg.det(
+                foundation_tet_points[:, 1:] - foundation_tet_points[:, :1]
+            )).sum() / 6.)
         volume = float(wall_volume + foundation_volume)
     else:
         corners = np.asarray(arrays["nodes"], dtype=float)[np.asarray(arrays["tetra4_concrete"], dtype=np.int64)]
@@ -2008,7 +2609,7 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         neighbour = float(concrete["youngs_modulus_pa"]) / mean_facet_edge(arrays["nodes"], faces[lift_faces])
         joint["lift_joint"] = lift_joint_parameters(lift_properties, joint["initial_stiffness_pa_per_m"], neighbour)
         joint["lift_joint"]["residual_tolerance_n"] = residual_tolerance_n
-    joint["has_joints"] = bool(len(faces))
+    joint["has_joints"] = face_count > 0
     joint["stop_overload_on_opening"] = summary.get("status") == "prepared_aster_candidates"
     joint["material_assignment"] = assignment
     joint["solver_controls"] = summary.get("solver_controls") or {}
@@ -2042,17 +2643,29 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             concrete["youngs_modulus_pa"], concrete["poissons_ratio"])
         joint["damaged_joint_count"] = int(split["arrays"]["damaged_joint_faces"].sum())
         joint["lift_joint_count"] = int(split["arrays"]["lift_joint_faces"].sum())
-        joint["candidate_face_count"] = len(faces)
+        joint["candidate_face_count"] = face_count
         vertical_cfg = vertical_joint_settings(config)
-        vertical = np.zeros(len(faces), dtype=bool)
+        vertical = np.zeros(face_count, dtype=bool)
         if vertical_cfg is not None:
             peak = summary.get("peak_location_m")
             if peak is None:
                 raise CorroborationError("The vertical joint path needs the tensile peak (peak_location_m) from screening")
             band = (vertical_cfg["band_m"] if vertical_cfg["band_m"] is not None
                     else joint["intact_joint"]["mean_facet_edge_m"])
-            vertical = (vertical_crack_facets(arrays["nodes"], faces, peak, band,
-                                              vertical_cfg["max_normal_deviation_deg"])
+            if mixed_faces:
+                vertical = np.concatenate((
+                    vertical_crack_facets(
+                        arrays["nodes"], faces["quad"], peak, band,
+                        vertical_cfg["max_normal_deviation_deg"]),
+                    vertical_crack_facets(
+                        arrays["nodes"], faces["tri"], peak, band,
+                        vertical_cfg["max_normal_deviation_deg"]),
+                ))
+            else:
+                vertical = vertical_crack_facets(
+                    arrays["nodes"], faces, peak, band,
+                    vertical_cfg["max_normal_deviation_deg"])
+            vertical = (vertical
                         & ~np.asarray(split["arrays"]["lift_joint_faces"], dtype=bool)
                         & ~np.asarray(split["arrays"]["damaged_joint_faces"], dtype=bool))
             if not vertical.any():
@@ -2117,15 +2730,20 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         "schema_version": SCHEMA_VERSION,
         "joint": joint,
         "load_factors": factors,
-        "candidate_faces": int(len(faces)),
+        "candidate_faces": int(face_count),
         "split_nodes": split["split_nodes"],
         "added_nodes": split["added_nodes"],
         "tip_ties": split["tip_ties"],
         "neighbourhood_relief_copies": split["relief_copies"],
-        "joint_integration": ("one_HEXA8_FPG4_patch_per_native_QUAD4"
+        "joint_integration": ("mixed_HEXA8_QUAD4_and_PENTA6_TRI3"
+                              if split.get("mixed")
+                              else "one_HEXA8_FPG4_patch_per_native_QUAD4"
                               if "hexa8_wall" in split["arrays"]
                               else "three_HEXA8_FPG4_patches_exact_P1_trace"),
-        "native_joint_cells": len(split["arrays"]["hexa8_joints"]),
+        "native_joint_cells": (
+            len(split["arrays"].get("hexa8_joints", ()))
+            + len(split["arrays"].get("penta6_joints", ()))
+        ),
         "interpolation_nodes": len(split["arrays"]["interpolation_nodes"]),
         "tangent_update_interval": 1,
         "shared_interface_springs": len(split["spring_shares"]),
@@ -2174,9 +2792,9 @@ def solve(output_dir: Path, time_limit_s: int | None, memory_limit_mb: int = MEM
         converter = ROOT / "Aster" / "convert_three_body_to_med.py"
         converted = run_wsl_solver(distribution, root, output_dir, [
             f"{root}/bin/python3", wsl_path(converter), wsl_path(output_dir / SPLIT_ARRAYS_NAME),
-            wsl_path(med_path)], min(time_limit_s, 120) if time_limit_s is not None else 120, run_dir / "conversion.log")
+            wsl_path(med_path)], time_limit_s, run_dir / "conversion.log")
         if converted.returncode in (124, 137):
-            raise subprocess.TimeoutExpired(converted.args, min(time_limit_s, 120) if time_limit_s is not None else 120)
+            raise subprocess.TimeoutExpired(converted.args, time_limit_s)
         if converted.returncode != 0 or not med_path.is_file():
             raise CorroborationError(f"WSL Aster mesh conversion failed: {converted.stdout}\n{converted.stderr}")
         case = output_dir / CASE_NAME
@@ -2320,6 +2938,98 @@ def _stress_summary(points, tets, stress, displacement) -> dict:
         "compressive_peak_centroid_xyz_m": points[tets[compressive]].mean(axis=0).tolist(),
         "maximum_displacement_m": float(np.linalg.norm(displacement[wall_nodes], axis=1).max()),
         "maximum_wall_displacement_m": float(np.linalg.norm(displacement[wall_nodes], axis=1).max()),
+    }
+
+
+def _mixed_stress_summary(points, cell_blocks, stress, displacement) -> dict:
+    blocks = [np.asarray(block, dtype=np.int64) for block in cell_blocks if len(block)]
+    if not blocks:
+        raise CorroborationError("Mixed concrete stress summary has no wall cells")
+    tensors = np.asarray(stress, dtype=float)
+    principal = np.linalg.eigvalsh(
+        0.5 * (tensors + tensors.transpose(0, 2, 1))
+    )
+    tensile = int(np.argmax(principal[:, 2]))
+    compressive = int(np.argmin(principal[:, 0]))
+    cells = []
+    offsets = [0]
+    for block in blocks:
+        cells.extend(block.tolist())
+        offsets.append(offsets[-1] + len(block))
+
+    def centroid(index):
+        for start, end, block in zip(offsets, offsets[1:], blocks):
+            if start <= index < end:
+                return points[block[index - start]].mean(axis=0).tolist()
+        raise CorroborationError("Mixed peak cell lies outside the crackable inventory")
+
+    wall_nodes = np.unique(np.concatenate([block.ravel() for block in blocks]))
+    return {
+        "maximum_principal_tensile_stress_pa": float(principal[tensile, 2]),
+        "maximum_principal_compressive_stress_pa": float(principal[compressive, 0]),
+        "tensile_peak_centroid_xyz_m": centroid(tensile),
+        "compressive_peak_centroid_xyz_m": centroid(compressive),
+        "maximum_displacement_m": float(
+            np.linalg.norm(displacement[wall_nodes], axis=1).max()
+        ),
+        "maximum_wall_displacement_m": float(
+            np.linalg.norm(displacement[wall_nodes], axis=1).max()
+        ),
+    }
+
+
+def mixed_unjointed_overstress(
+    points, cell_blocks, stress, joint_rows, strength_pa,
+    *, residual_target_pa=None,
+) -> dict:
+    from Aster.mixed_topology import HEX_FACES, TET_FACES
+
+    joint_faces = set()
+    for row in joint_rows:
+        width = len(row) // 2
+        for face in (row[:width], row[width:]):
+            joint_faces.add(tuple(sorted(map(int, face))))
+    cells = []
+    patterns = []
+    for block in cell_blocks:
+        block = np.asarray(block, dtype=np.int64)
+        if not len(block):
+            continue
+        cells.extend(block.tolist())
+        patterns.extend([HEX_FACES if block.shape[1] == 8 else TET_FACES] * len(block))
+    stress = np.asarray(stress, dtype=float)
+    principal = np.linalg.eigvalsh(
+        0.5 * (stress + stress.transpose(0, 2, 1))
+    )[:, -1]
+    jointed = np.asarray([
+        any(tuple(sorted(cell[list(pattern)])) in joint_faces
+            for pattern in face_patterns)
+        for cell, face_patterns in zip(cells, patterns)
+    ], dtype=bool)
+    threshold = float(
+        strength_pa if residual_target_pa is None else residual_target_pa
+    )
+    over = ~jointed & (principal > threshold)
+    unjointed = np.flatnonzero(~jointed)
+    peak = int(unjointed[np.argmax(principal[unjointed])]) if len(unjointed) else None
+    return {
+        "tensile_strength_pa": float(strength_pa),
+        "threshold_pa": threshold,
+        "jointed_wall_cells": int(jointed.sum()),
+        "unjointed_wall_cells": int((~jointed).sum()),
+        "cells": int(over.sum()),
+        "volume_m3": 0.0,
+        "peak_principal_stress_pa": (
+            float(principal[peak]) if peak is not None else None
+        ),
+        "peak_centroid_xyz_m": (
+            points[cells[peak]].mean(axis=0).tolist() if peak is not None else None
+        ),
+        "wall_cell_indices": np.flatnonzero(over).tolist(),
+        "note": (
+            f"{int(over.sum())} wall cells outside the mixed joint bank exceed "
+            f"the {'residual target' if residual_target_pa is not None else 'tensile strength'}."
+        ),
     }
 
 
@@ -2683,12 +3393,19 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         report.update(status="failed", steps=[])
         return report
     with np.load(steps_path) as steps:
+        if "load_factor" not in steps.files:
+            report.update(status="failed", steps=[])
+            return report
         factors = np.asarray(steps["load_factor"], dtype=float)
-        instants = np.asarray(steps["solver_instant"], dtype=float) if joint.get("continuation") is not None else factors
-        depths = np.asarray(steps["water_depth_m"], dtype=float) if loading is not None else None
         if len(factors) == 0:
             report.update(status="failed", steps=[])
             return report
+        instants = np.asarray(steps["solver_instant"], dtype=float) if joint.get("continuation") is not None else factors
+        if loading is not None and "water_depth_m" not in steps.files:
+            raise CorroborationError(
+                "Reservoir preload archive is missing accepted water-depth history"
+            )
+        depths = np.asarray(steps["water_depth_m"], dtype=float) if loading is not None else None
         native_faces = report["native_joint_cells"]
         damage = np.asarray(steps["damage_state"], dtype=float).reshape(len(factors), native_faces)
         jump = np.asarray(steps["normal_jump_m"], dtype=float).reshape(len(factors), native_faces)
@@ -2894,13 +3611,38 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         with np.load(output_dir / SPLIT_ARRAYS_NAME, allow_pickle=True) as arrays:
             nodes = np.asarray(arrays["nodes"], dtype=float)
             native_wall = "hexa8_wall" in arrays
+            mixed_concrete = len(arrays.get("tetra4_wall", ())) > 0
             wall_mask = (np.ones(len(arrays["hexa8_wall"]), dtype=bool) if native_wall
                          else np.asarray(arrays["concrete_body_ids"]) == 1)
             wall = np.asarray(arrays["hexa8_wall"] if native_wall else arrays["tetra4_concrete"])[wall_mask]
+            wall_blocks = (
+                [wall]
+                + [np.asarray(arrays.get(
+                    "tetra4_wall", np.empty((0, 4), dtype=np.int64)
+                ), dtype=np.int64)]
+            ) if mixed_concrete else [wall]
             source_ids = arrays["source_node_ids"].copy()
             damaged_wall = (arrays["damaged_cells"][:len(wall_mask)][wall_mask]
                             if "damaged_cells" in arrays else np.zeros(len(wall), dtype=bool))
-            if "quad8_joints" in arrays:
+            if mixed_concrete:
+                joint_groups = (
+                    np.asarray(arrays.get(
+                        "quad8_joints", np.empty((0, 8), dtype=np.int64)
+                    ), dtype=np.int64),
+                    np.asarray(arrays.get(
+                        "penta6_joints", np.empty((0, 6), dtype=np.int64)
+                    ), dtype=np.int64),
+                )
+                joint_lips = [
+                    [*row] for row in np.concatenate(
+                        [
+                            np.pad(group, ((0, 0), (0, 8 - group.shape[1])),
+                                   constant_values=-1)
+                            for group in joint_groups
+                        ]
+                    )
+                ]
+            elif "quad8_joints" in arrays:
                 joint_lips = np.asarray(arrays["quad8_joints"], dtype=np.int64)
             else:
                 joint_lips = np.asarray(arrays["penta6_joints"], dtype=np.int64) \
@@ -2915,7 +3657,13 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
                         if "wall_cell_stress_pa" in checkpoint and len(checkpoint["wall_cell_stress_pa"]):
                             native_final_stress = checkpoint["wall_cell_stress_pa"].copy()
                 report["active_candidate_faces"] = int(active_faces.sum())
-                joint_lips = joint_lips[active_faces]
+                if not mixed_concrete:
+                    joint_lips = joint_lips[active_faces]
+                else:
+                    joint_lips = [
+                        row for row, active in zip(joint_lips, active_faces)
+                        if active
+                    ]
         with np.load(displacement_path) as fields:
             coordinates, first_u, final_u = fields["coordinates"], fields["first"], fields["final"]
         if (first_u.shape != nodes.shape or final_u.shape != nodes.shape
@@ -2925,9 +3673,10 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             raise CorroborationError("Aster node order does not match the split mesh arrays")
         e_pa, nu = joint["concrete_youngs_modulus_pa"], joint["concrete_poissons_ratio"]
         if native_wall:
-            if native_final_stress is None or native_final_stress.shape != (len(wall), 3, 3):
+            expected_cells = sum(len(block) for block in wall_blocks)
+            if native_final_stress is None or native_final_stress.shape != (expected_cells, 3, 3):
                 raise CorroborationError(
-                    "Native HEXA8 post-processing requires saved Code_Aster wall Gauss stress; "
+                    "Native mixed post-processing requires saved Code_Aster wall Gauss stress; "
                     "P1 tetrahedral recovery is not used")
             final_stress = native_final_stress
         else:
@@ -2940,7 +3689,11 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
                 raise CorroborationError("Native HEXA8 damaged-element stress post-processing is not implemented")
             final_stress[damaged_wall] = wall_cell_stress(
                 nodes, wall[damaged_wall], final_u, properties["youngs_modulus"], properties["poisson_ratio"])
-        cracked = _stress_summary(nodes, wall, final_stress, final_u)
+        cracked = (
+            _mixed_stress_summary(nodes, wall_blocks, final_stress, final_u)
+            if mixed_concrete else
+            _stress_summary(nodes, wall, final_stress, final_u)
+        )
         target = residual_target_tensile_stress_pa(summary) if "residual_target_tensile_stress_pa" in summary else float(
             (summary.get("solver_controls") or {}).get("whole_wall_tension_tolerance_pa", 1.0))
         if joint.get("continuation") is not None:
@@ -2981,7 +3734,16 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
                             "npi,np->ni", intact_u[parents], weights)
                 if not np.allclose(baseline["coordinates_m"][valid][first][positions], nodes[physical], atol=1e-9, rtol=0.):
                     raise CorroborationError("Intact baseline coordinates do not match selected-material result")
-            if native_wall:
+            if native_wall and mixed_concrete:
+                stress_path = path.parent / "aster_result_fields.npz"
+                if not stress_path.is_file():
+                    stress_path = path.parent / "run" / "aster_result_fields.npz"
+                with np.load(stress_path) as baseline_fields_data:
+                    intact_stress = baseline_fields_data["crackable_cell_stress_pa"]
+                comparison["intact"] = _mixed_stress_summary(
+                    nodes, wall_blocks, intact_stress * factors[-1], intact_u
+                )
+            elif native_wall:
                 stress_path = path.parent / "aster_result_fields.npz"
                 if not stress_path.is_file():
                     stress_path = path.parent / "run" / "aster_result_fields.npz"
@@ -3022,10 +3784,22 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         # Where the model cannot crack although the stress says it would.
         intact_strength = (joint["intact_joint"]["tensile_strength_pa"] if "intact_joint" in joint
                            else joint["tensile_strength_pa"])
-        report["unjointed_overstress"] = unjointed_overstress(
-            nodes, wall, final_stress, joint_lips, intact_strength)
-        report["unjointed_residual_tension"] = unjointed_overstress(
-            nodes, wall, final_stress, joint_lips, intact_strength, residual_target_pa=target)
+        if mixed_concrete:
+            mixed_joint_rows = []
+            for group in joint_groups:
+                width = group.shape[1] // 2
+                for row in group:
+                    mixed_joint_rows.append(row[:2 * width])
+            report["unjointed_overstress"] = mixed_unjointed_overstress(
+                nodes, wall_blocks, final_stress, mixed_joint_rows, intact_strength)
+            report["unjointed_residual_tension"] = mixed_unjointed_overstress(
+                nodes, wall_blocks, final_stress, mixed_joint_rows,
+                intact_strength, residual_target_pa=target)
+        else:
+            report["unjointed_overstress"] = unjointed_overstress(
+                nodes, wall, final_stress, joint_lips, intact_strength)
+            report["unjointed_residual_tension"] = unjointed_overstress(
+                nodes, wall, final_stress, joint_lips, intact_strength, residual_target_pa=target)
         with np.load(output_dir / SPLIT_ARRAYS_NAME, allow_pickle=False) as stored:
             source_rows = np.asarray(stored["source_cell_rows"], dtype=np.int64)
         growth_assessment = (report["unjointed_residual_tension"]
@@ -3048,12 +3822,14 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         proportional = loading is None and joint.get("damaged_friction") is None and not (
             lift_law is not None and lift_law.get("law") == "JOINT_MECA_FROT")
         report["displacement_attribution"] = displacement_attribution(
-            first_u, final_u, intact_u, np.unique(wall), factors,
+            first_u, final_u, intact_u,
+            np.unique(np.concatenate([block.ravel() for block in wall_blocks])),
+            factors,
             bool(initiated[0].any()), proportional, sources)
         report.update(cracked)
         report["peak_scope"] = "wall"
         report["mesh_nodes"] = len(nodes)
-        report["mesh_cells"] = len(wall)
+        report["mesh_cells"] = sum(len(block) for block in wall_blocks)
         report["configured_tensile_strength_pa"] = joint["tensile_strength_pa"]
         report["crack_surface_measure_m2"] = step_rows[-1]["opened_area_m2"]
         report["stress_recovery"] = {
@@ -3069,15 +3845,22 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         # damaged cells' assigned material, so ParaView shows post-cracking stresses.
         if native_wall:
             all_wall = np.asarray(export_arrays["hexa8_wall"], dtype=np.int64)
-            all_foundation = np.asarray(
-                export_arrays.get(
-                    "hexa8_foundation",
-                    export_arrays["tetra4_foundation"],
-                ),
-                dtype=np.int64,
-            )
-            all_stress = np.full((len(all_wall) + len(all_foundation), 3, 3), np.nan)
-            all_stress[:len(all_wall)] = native_final_stress
+            all_wall_tet = np.asarray(export_arrays.get(
+                "tetra4_wall", np.empty((0, 4), dtype=np.int64)
+            ), dtype=np.int64)
+            all_foundation_hex = np.asarray(export_arrays.get(
+                "hexa8_foundation", np.empty((0, 8), dtype=np.int64)
+            ), dtype=np.int64)
+            all_foundation_tet = np.asarray(export_arrays.get(
+                "tetra4_foundation", np.empty((0, 4), dtype=np.int64)
+            ), dtype=np.int64)
+            all_stress = np.full((
+                len(all_wall) + len(all_wall_tet)
+                + len(all_foundation_hex) + len(all_foundation_tet), 3, 3
+            ), np.nan)
+            all_stress[
+                :len(all_wall) + len(all_wall_tet)
+            ] = native_final_stress
         else:
             all_concrete = np.asarray(export_arrays["tetra4_concrete"], dtype=np.int64)
             all_stress = wall_cell_stress(nodes, all_concrete, final_u, e_pa, nu)
@@ -3089,8 +3872,17 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             all_stress[damaged_all] = wall_cell_stress(
                 nodes, all_concrete[damaged_all], final_u,
                 properties["youngs_modulus"], properties["poisson_ratio"])
-        principals = np.linalg.eigvalsh(0.5 * (all_stress + np.transpose(all_stress, (0, 2, 1))))
-        deviator = all_stress - np.trace(all_stress, axis1=1, axis2=2)[:, None, None] / 3.0 * np.eye(3)
+        principals = np.full((len(all_stress), 3), np.nan)
+        deviator = np.full_like(all_stress, np.nan)
+        recovered = np.isfinite(all_stress).all(axis=(1, 2))
+        if recovered.any():
+            recovered_stress = all_stress[recovered]
+            principals[recovered] = np.linalg.eigvalsh(
+                0.5 * (recovered_stress + np.transpose(recovered_stress, (0, 2, 1))))
+            deviator[recovered] = (
+                recovered_stress
+                - np.trace(recovered_stress, axis1=1, axis2=2)[:, None, None] / 3.0 * np.eye(3)
+            )
         concrete_cell_stress = {
             "max_principal_stress_pa": principals[:, 2],
             "min_principal_stress_pa": principals[:, 0],
@@ -3104,7 +3896,9 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             output_dir / "paraview")
         report["paraview"]["stress_arrays"] = {
             "names": sorted(concrete_cell_stress),
-            "scope": "concrete (wall + foundation) cells; rock cells are NaN",
+            "scope": ("wall cells have recovered native Code_Aster stress; "
+                      "foundation and rock cells are NaN" if native_wall else
+                      "concrete (wall + foundation) cells; rock cells are NaN"),
             "measure": "final-state constant P1 cell stress from the solved displacement, "
                        "using each cell's assigned material (damaged or intact)",
         }
@@ -3178,7 +3972,7 @@ def run(baseline_dir: Path, fenicsx_output: Path, output_dir: Path, time_limit_s
           f"{', '.join(f'{v:g}' for v in inputs['load_factors'])}", flush=True)
     print("[2/3] Solving the cohesive model with Code_Aster (one nonlinear solve per load factor) ...", flush=True)
     status = solve(output_dir, time_limit_s)
-    print("[3/3] Comparing with FEniCSx ...", flush=True)
+    print("[3/3] Post-processing the native Code_Aster result ...", flush=True)
     report = postprocess(output_dir, fenicsx_output, status)
     if (inputs["joint"].get("hydraulic_loads", {}).get("settings", {}).get("base_uplift") == "none"
             and report.get("status") == "completed"):

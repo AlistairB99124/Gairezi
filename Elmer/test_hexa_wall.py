@@ -68,6 +68,96 @@ class NativeHexaWallTests(unittest.TestCase):
         }
         self.assertTrue(seat <= wall)
 
+    def test_foundation_springs_cover_the_complete_wall_underside(self):
+        foundation = build_foundation(
+            config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
+            self.mesh,
+        )
+
+        def triangle_area(points, face):
+            a, b, c = np.asarray(points)[list(face)]
+            return float(np.linalg.norm(np.cross(b - a, c - a)) / 2.)
+
+        foundation_area = sum(
+            triangle_area(foundation.points, face)
+            for face in foundation.wall_faces
+        )
+        wall_area = 0.
+        for boundary, face in self.mesh.boundaries:
+            if boundary != FACE_GROUP_IDS["FOUNDATION"]:
+                continue
+            if len(face) == 4:
+                wall_area += triangle_area(
+                    self.mesh.nodes, (face[0], face[1], face[2])
+                )
+                wall_area += triangle_area(
+                    self.mesh.nodes, (face[0], face[2], face[3])
+                )
+            else:
+                wall_area += triangle_area(self.mesh.nodes, face)
+        self.assertAlmostEqual(foundation_area, wall_area, places=6)
+
+    def test_foundation_and_wall_interfaces_follow_lego_steps(self):
+        foundation = build_foundation(
+            config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
+            self.mesh,
+        )
+        points = np.asarray(foundation.points)
+        wall_faces = points[foundation.wall_faces]
+        contact_faces = points[foundation.contact_faces]
+        horizontal_wall = np.ptp(wall_faces[:, :, 2], axis=1) <= 1e-8
+        horizontal_contact = np.ptp(contact_faces[:, :, 2], axis=1) <= 1e-8
+        self.assertTrue(np.any(horizontal_wall))
+        self.assertTrue(np.any(~horizontal_wall))
+        self.assertTrue(np.any(horizontal_contact))
+        self.assertTrue(np.any(~horizontal_contact))
+        self.assertGreater(len(np.unique(np.round(
+            contact_faces[horizontal_contact, :, 2], 6
+        ))), 2)
+        self.assertGreater(len(foundation.exposed_rock_faces), 0)
+
+    def test_foundation_depth_is_local_to_each_wall_course(self):
+        foundation = build_foundation(
+            config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
+            self.mesh,
+        )
+        depth = float(self.config["geometry"]["foundation"]["depth_m"])
+        self.assertTrue(foundation.report["column_depths_m"])
+        self.assertTrue(np.all(
+            (np.asarray(foundation.report["column_depths_m"]) - depth >= -1e-9)
+        ))
+        self.assertLessEqual(
+            foundation.report["maximum_column_depth_error_m"],
+            foundation.report["junction_overlap_m"] + 1e-9,
+        )
+        self.assertEqual(foundation.report["junction_overlap_m"], 1e-2)
+        self.assertLess(foundation.report["volume_m3"], 1000.)
+
+    def test_foundation_dimensions_round_up_to_wall_element_lattice(self):
+        config = dict(self.config)
+        config["geometry"] = dict(self.config["geometry"])
+        config["geometry"]["foundation"] = dict(
+            self.config["geometry"]["foundation"]
+        )
+        config["geometry"]["foundation"]["depth_m"] = .6
+        config["geometry"]["foundation"]["side_margin_m"] = .6
+        foundation = build_foundation(
+            config_for_wall_element_size(config, self.mesh.element_size_target_m),
+            self.mesh,
+        )
+        lattice_size = self.config["geometry"]["global_element_size_m"]
+        self.assertAlmostEqual(
+            foundation.report["requested_depth_m"], .6
+        )
+        self.assertAlmostEqual(
+            foundation.report["quantized_depth_m"],
+            np.ceil(.6 / lattice_size - 1e-9) * lattice_size,
+        )
+        self.assertAlmostEqual(
+            foundation.report["quantized_side_margin_m"],
+            np.ceil(.6 / lattice_size - 1e-9) * lattice_size,
+        )
+
     def test_lego_foundation_never_rises_above_the_surveyed_contour(self):
         foundation = build_foundation(
             config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
@@ -126,12 +216,37 @@ class NativeHexaWallTests(unittest.TestCase):
         self.assertGreater(audit["wall_foundation_faces"], 0)
         self.assertGreater(audit["foundation_bedrock_faces"], 0)
         self.assertEqual(audit["solver_cell_types"], {
-            "wall": "HEXA8", "foundation": "TETRA4", "bedrock": "TETRA4",
+            "wall": "HEXA8", "foundation": "HEXA8", "bedrock": "TETRA4",
         })
-        self.assertEqual(report["foundation"]["solver_cell_type"], "tetrahedron")
+        self.assertEqual(report["foundation"]["solver_cell_type"], "hexahedron")
         self.assertEqual(report["geometry"]["solver_cell_type"], "tetrahedron")
+        self.assertEqual(report["geometry"]["locked_contact_oblique_faces"], 0)
+        self.assertGreater(
+            audit["foundation_bedrock_shared_node_ids"], 0
+        )
+        self.assertEqual(audit["wall_bedrock_shared_node_ids"], 0)
+        self.assertEqual(audit["locked_contact_oblique_faces"], 0)
         self.assertGreater(report["wall_rock_seat_triangles"], 0)
         self.assertTrue((output / "three_body.msh").is_file())
+
+    def test_bonded_wall_foundation_merges_only_supported_contact(self):
+        config = json.loads(json.dumps(self.config))
+        config["geometry"]["foundation"]["support"] = {"model": "bonded"}
+        root = self.root / "bonded-config"
+        root.mkdir(exist_ok=True)
+        (root / "config.json").write_text(json.dumps(config))
+        report = prepare(
+            root, root / "model", joints="spring", integrated=True,
+        )
+        audit = report["conforming_interface_audit"]
+        self.assertEqual(report["wall_foundation_connection"], "bonded")
+        self.assertEqual(
+            report["foundation_bedrock_connection"], "bonded"
+        )
+        self.assertEqual(report["wall_bedrock_connection"], "not_in_contact")
+        self.assertNotIn("wall_foundation", report["spring_pairs"])
+        self.assertEqual(audit["wall_foundation_faces"], 0)
+        self.assertGreater(audit["foundation_bedrock_faces"], 0)
 
     def test_coincident_inner_and_outer_shells_are_separated(self):
         points = np.asarray([

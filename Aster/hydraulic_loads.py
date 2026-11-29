@@ -182,39 +182,58 @@ class CrackWater:
     def __init__(self, arrays: dict, upstream_z: float, gradient: float, tolerance: float,
                  pore_faces: np.ndarray | None = None, downstream_z: float | None = None):
         self.nodes = arrays["nodes"]
-        self.faces = np.asarray(
-            arrays["quad8_joints"] if "quad8_joints" in arrays else arrays["penta6_joints"],
-            dtype=np.int64)
-        self.width = self.faces.shape[1] // 2
-        if self.width not in (3, 4):
-            raise ValueError("Crack-water joints must be TRI6 or QUAD8")
-        minus = self.faces[:, :self.width]
+        joint_rows, widths = [], []
+        for key, width in (("quad8_joints", 4), ("penta6_joints", 3)):
+            rows = np.asarray(
+                arrays.get(key, np.empty((0, 2 * width), dtype=np.int64)),
+                dtype=np.int64,
+            )
+            for row in rows:
+                if width == 4:
+                    joint_rows.append(row)
+                else:
+                    joint_rows.append(np.concatenate((
+                        row[:3], row[2:3], row[3:6], row[5:6],
+                    )))
+                widths.append(width)
+        if not joint_rows:
+            self.faces = np.empty((0, 8), dtype=np.int64)
+        else:
+            self.faces = np.asarray(joint_rows, dtype=np.int64).reshape(-1, 8)
+        self.widths = np.asarray(widths, dtype=np.int64)
+        self.width = 4
+        minus = self.faces[:, :4]
         self.head = upstream_z - self.nodes[minus, 2]
         self.gradient = gradient
         self.tolerance = tolerance
         vertices = self.nodes[minus]
-        if self.width == 3:
-            cross = np.cross(vertices[:, 1] - vertices[:, 0], vertices[:, 2] - vertices[:, 0])
-            self._twice_area = np.linalg.norm(cross, axis=1)
-        else:
-            # Newell normal is order-independent in sign only through node ordering.
-            cross = np.empty((len(vertices), 3))
-            cross[:, 0] = np.sum(vertices[:, :, 1] * np.roll(vertices[:, :, 2], -1, axis=1)
-                                - vertices[:, :, 2] * np.roll(vertices[:, :, 1], -1, axis=1), axis=1)
-            cross[:, 1] = np.sum(vertices[:, :, 2] * np.roll(vertices[:, :, 0], -1, axis=1)
-                                - vertices[:, :, 0] * np.roll(vertices[:, :, 2], -1, axis=1), axis=1)
-            cross[:, 2] = np.sum(vertices[:, :, 0] * np.roll(vertices[:, :, 1], -1, axis=1)
-                                - vertices[:, :, 1] * np.roll(vertices[:, :, 0], -1, axis=1), axis=1)
-            first = (np.cross(vertices[:, 1] - vertices[:, 0], vertices[:, 2] - vertices[:, 0])
-                    + np.cross(vertices[:, 2] - vertices[:, 0], vertices[:, 3] - vertices[:, 0]))
-            self._twice_area = np.linalg.norm(first, axis=1)
+        cross = np.empty((len(vertices), 3))
+        tri = self.widths == 3
+        if tri.any():
+            cross[tri] = np.cross(
+                vertices[tri, 1] - vertices[tri, 0],
+                vertices[tri, 2] - vertices[tri, 0],
+            )
+        if (~tri).any():
+            quad = vertices[~tri]
+            cross[~tri] = np.column_stack((
+                np.sum(quad[:, :, 1] * np.roll(quad[:, :, 2], -1, axis=1)
+                       - quad[:, :, 2] * np.roll(quad[:, :, 1], -1, axis=1), axis=1),
+                np.sum(quad[:, :, 2] * np.roll(quad[:, :, 0], -1, axis=1)
+                       - quad[:, :, 0] * np.roll(quad[:, :, 2], -1, axis=1), axis=1),
+                np.sum(quad[:, :, 0] * np.roll(quad[:, :, 1], -1, axis=1)
+                       - quad[:, :, 1] * np.roll(quad[:, :, 0], -1, axis=1), axis=1),
+            ))
+        self._twice_area = np.linalg.norm(cross, axis=1)
         area = np.linalg.norm(cross, axis=1)
         if np.any(area <= 0):
             raise ValueError("Degenerate crack-water triangle")
         self.normals = cross / area[:, None]
-        self.weights = np.asarray([
-            self._pressure_forces(face, head, gradient) for face, head in zip(minus, self.head)
-        ], dtype=float)
+        weights = []
+        for face, head, width in zip(minus, self.head, self.widths):
+            values = self._pressure_forces(face[:width], head[:width], gradient)
+            weights.append(np.pad(values, (0, 4 - width)))
+        self.weights = np.asarray(weights, dtype=float).reshape(-1, 4)
         self.pore = None
         self.pore_report = {"mode": "none"}
         if pore_faces is not None:
@@ -225,11 +244,18 @@ class CrackWater:
                 raise ValueError("Lift-plane uplift needs the tailwater elevation")
             if not pore.any():
                 raise ValueError("Lift-plane uplift has no lift facets")
-            rows = self.faces[pore, :self.width]
-            ids = np.unique(rows)
+            rows = [
+                self.faces[index, :width]
+                for index, width in zip(np.flatnonzero(pore), self.widths[pore])
+            ]
+            ids = np.unique(np.concatenate(rows)) if rows else np.empty(0, dtype=np.int64)
             edges = np.concatenate([
-                np.linalg.norm(self.nodes[rows[:, i]] - self.nodes[rows[:, (i + 1) % self.width]], axis=1)
-                for i in range(self.width)])
+                np.array([
+                    np.linalg.norm(
+                        self.nodes[row[i]] - self.nodes[row[(i + 1) % len(row)]]
+                    ) for i in range(len(row))
+                ]) for row in rows
+            ])
             band = 0.5 * float(edges.mean())
             upstream_nodes = np.unique(np.concatenate([
                 np.asarray(arrays.get("tri3_upstream", ()), dtype=np.int64).ravel(),
@@ -254,7 +280,10 @@ class CrackWater:
             self.pore = pore
             self.pore_weights = np.zeros_like(self.weights)
             self.pore_weights[pore] = np.array([
-                self._pressure_forces(face, linear[face], gradient) for face in rows
+                np.pad(
+                    self._pressure_forces(face, linear[face], gradient),
+                    (0, 4 - len(face)),
+                ) for face in rows
             ])
             self.pore_report = {
                 "mode": "linear_upstream_to_downstream",
@@ -280,16 +309,17 @@ class CrackWater:
         }
         self.edges = {}
         self.seeds = []
-        for row, face in enumerate(source[minus]):
-            for i in range(self.width):
-                j = (i + 1) % self.width
+        for row, face_padded in enumerate(source[minus]):
+            face = face_padded[:self.widths[row]]
+            for i in range(self.widths[row]):
+                j = (i + 1) % self.widths[row]
                 edge = tuple(sorted((face[i], face[j])))
                 self.edges.setdefault(edge, []).append((row, i, j))
                 if edge in reservoir_edges:
                     self.seeds.append((row, i, j))
 
     def evaluate(self, displacement: np.ndarray, eligible_faces: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        minus, plus = self.faces[:, :self.width], self.faces[:, self.width:]
+        minus, plus = self.faces[:, :4], self.faces[:, 4:]
         opening = np.einsum("fki,fi->fk", displacement[minus] - displacement[plus], self.normals)
         available = (opening.mean(axis=1) > self.tolerance) & (self.head.max(axis=1) > 0)
         if eligible_faces is not None:
@@ -340,7 +370,7 @@ class CrackWater:
             for face, head in zip(self.faces, self.head)])
 
     def _pressure_forces(self, face: np.ndarray, head: np.ndarray, gradient: float) -> np.ndarray:
-        if self.width == 3:
+        if len(face) == 3:
             return triangle_pressure_forces(self.nodes[np.asarray(face)], np.asarray(head)) * gradient
         result = np.zeros(4, dtype=float)
         for rows in ((0, 1, 2), (0, 2, 3)):
@@ -406,7 +436,7 @@ COUPLED_SOLVE = '''    try:
                         with open(path + '.tmp', 'wb') as stream:
                             np.savez(stream, load_factor=np.array([row['load_factor'] for row in hydraulic_history]),
                                      wet_faces=np.asarray(hydraulic_masks + [wet]))
-                        os.replace(path + '.tmp', path)
+                        archive_replace(path + '.tmp', path)
                 hydraulic_masks.append(wet.copy())
                 if previous is not None:
                     DETRUIRE(CONCEPT=_F(NOM=previous))

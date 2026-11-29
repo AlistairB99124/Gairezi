@@ -106,7 +106,7 @@ def split_planar_interfaces(points, boundaries, pairs):
     replacement,contract = {},dict(pairs)
     next_tag = FIRST_PLANAR_MORTAR_BOUNDARY_ID
     def location(face):
-        return tuple(sorted(tuple(p) for p in np.round(points[list(face)],8)))
+        return tuple(sorted(tuple(p) for p in np.round(points[list(face)], 6)))
     for name in ("foundation_bedrock","wall_foundation","wall_mortar"):
         if name not in pairs:
             continue

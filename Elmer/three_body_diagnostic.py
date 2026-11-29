@@ -20,6 +20,7 @@ from .model_config import (
 )
 from .regions.model_groups import (
     FACE_GROUP_IDS, MORTAR_FILL_REGION_ID, WALL_MORTAR_BOUNDARY_IDS, joint_boundary_ids,
+    FOUNDATION_REGION_ID,
 )
 from .regions.combined_structure import build_combined_structure, write_combined_gmsh
 from .mesh_sizing import config_for_wall_element_size
@@ -28,10 +29,13 @@ from .structure_assembly import (
     convert_with_elmergrid, mpi_launcher, write_combined_solver_input,
 )
 
+_FOUNDATION_TRANSITION_BOUNDARY_IDS = (61, 62)
+
 
 JOINT_MODELS = ("bonded", "spring")
 # Boundary tags for the two sides of the wall/bedrock spring seat.
 WALL_SEAT, ROCK_SEAT = 11, 12
+FOUNDATION_ROCK_SEAT = 2000
 ROCK_BOTTOM = 10
 ELASTIC_LAYER_TAG_BASE = 100000
 # Outer rock-box sides: local axis (x = across valley/banks, y = stream depth) and
@@ -209,6 +213,10 @@ def _merge_bonded_seat_copies(concrete, tags=(1,)):
         nodes=[concrete.nodes[i] for i in kept],
         cells=[(kind, tuple(renumber[n] for n in cell)) for kind, cell in concrete.cells],
         boundaries=[(tag, tuple(renumber[n] for n in face)) for tag, face in concrete.boundaries],
+        foundation_faces=(
+            [tuple(renumber[n] for n in face) for face in concrete.foundation_faces]
+            if concrete.foundation_faces is not None else None
+        ),
     )
 
 
@@ -297,59 +305,176 @@ def prepare(
                 mesh_config, foundation.points, [tuple(f) for f in foundation.terrain_faces],
                 stream_margin_m, bank_margin_m, bottom_z_m, foundation=foundation,
             )
-        native_wall_cells = sum(kind == 5 for kind, _ in concrete.cells)
-        if native_wall_cells != len(concrete.cells):
-            raise ValueError("Production wall must remain native HEXA8")
+        wall_hexa8_cells = sum(
+            kind == 5 and region == 1
+            for (kind, _), region in zip(concrete.cells, concrete.region_ids)
+        )
+        wall_tetra4_cells = sum(
+            kind == 4 and region == 1
+            for (kind, _), region in zip(concrete.cells, concrete.region_ids)
+        )
+        foundation_wedge_tetra4_cells = sum(
+            kind == 4 and region == FOUNDATION_REGION_ID
+            for (kind, _), region in zip(concrete.cells, concrete.region_ids)
+        )
+        valid_wall_types = {
+            kind for (kind, _), region in zip(concrete.cells, concrete.region_ids)
+            if region == 1
+        } <= {4, 5}
+        if not valid_wall_types:
+            raise ValueError("Production wall requires HEXA8 and/or TETRA4 cells")
         configured_wall_target = int(config["geometry"].get(
             "target_wall_elements",
-            native_wall_cells,
+            wall_hexa8_cells,
         ))
-        if native_wall_cells > configured_wall_target:
+        if concrete.wall_hexa8_element_count > configured_wall_target:
             raise ValueError(
-                f"Native wall cell expansion is invalid: {native_wall_cells} "
+                f"Native wall lattice expansion is invalid: "
+                f"{concrete.wall_hexa8_element_count} "
                 f"exceeds the configured cap {configured_wall_target}"
             )
         print(
-            f"      Native wall preserved: {native_wall_cells:,} HEXA8 cells",
+            f"      Native wall preserved: {wall_hexa8_cells:,} HEXA8 cells; "
+            f"{wall_tetra4_cells:,} transition-wall TETRA4 cells; "
+            f"{foundation_wedge_tetra4_cells:,} foundation wedge TETRA4 cells",
             flush=True,
         )
         wall_refinement = {
-            "construction_hexahedra": native_wall_cells,
-            "solver_hexahedra": native_wall_cells,
+            "construction_hexahedra": concrete.wall_hexa8_element_count,
+            "solver_hexahedra": wall_hexa8_cells,
+            "wall_tetrahedra": wall_tetra4_cells,
+            "foundation_wedge_tetrahedra": foundation_wedge_tetra4_cells,
             "generated_hexa8_refinement_nodes": 0,
         }
-        if len(foundation.tetrahedra) == 0:
-            raise ValueError("Production foundation must provide conforming TETRA4 cells")
+        if foundation.hexahedra is None or len(foundation.hexahedra) == 0:
+            raise ValueError("Production foundation must provide conforming HEXA8 cells")
         print(
             f"      Native foundation preserved: "
-            f"{len(foundation.tetrahedra):,} TETRA4 cells",
+            f"{len(foundation.hexahedra):,} one-layer HEXA8 core cells; "
+            f"{foundation.report['construction_tetrahedra']:,} lower-wedge "
+            f"TETRA4 cells; "
+            f"{foundation.report['off_wedge_bedrock_tetrahedra']:,} "
+            "off-wedge cells reassigned to bedrock",
             flush=True,
         )
         offset = len(concrete.nodes)
         convert = lambda face: tuple(offset + int(n) for n in face)
         concrete_point = {
-            tuple(np.round(point, 8)): index for index, point in enumerate(concrete.nodes)
+            tuple(np.round(point, 6)): index for index, point in enumerate(concrete.nodes)
         }
-        wall_interface_faces = [
-            tuple(concrete_point[tuple(np.round(foundation.points[node], 8))]
-                  for node in face)
-            for face in foundation.wall_faces
-        ]
+        from .regions.tetrahedral import _CELL_FACES, split_face
+        source_wall_faces = set()
+        source_foundation_faces = set()
+        for (kind, cell), region in zip(concrete.cells, concrete.region_ids):
+            for pattern in _CELL_FACES[kind]:
+                face = tuple(cell[index] for index in pattern)
+                triangles = {
+                    tuple(sorted(triangle)) for triangle in split_face(face)
+                }
+                if region == WALL_BODY:
+                    source_wall_faces.update(triangles)
+                elif region == FOUNDATION_REGION_ID:
+                    source_foundation_faces.update(triangles)
+        source_foundation_wedge_faces = (
+            source_wall_faces & source_foundation_faces
+        )
+        wedge_triangles = sorted(source_foundation_wedge_faces)
+        source_foundation_wedge_quads = set()
+        unused_wedge = set(range(len(wedge_triangles)))
+        for index in sorted(unused_wedge):
+            if index not in unused_wedge:
+                continue
+            first = frozenset(wedge_triangles[index])
+            match = next((
+                other for other in sorted(unused_wedge - {index})
+                if len(first & frozenset(wedge_triangles[other])) == 2
+                and len(first | frozenset(wedge_triangles[other])) == 4
+            ), None)
+            if match is None:
+                unused_wedge.remove(index)
+                continue
+            source_foundation_wedge_quads.add(tuple(sorted(
+                first | frozenset(wedge_triangles[match])
+            )))
+            unused_wedge.remove(index)
+            unused_wedge.remove(match)
+        wall_interface_faces = []
+        ordinary_wall_interface_faces = []
+        wedge_core_interface_faces = []
+        foundation_wall_faces = []
+        core_wedge_interface_faces = []
+        bonded_foundation_faces = {
+            tuple(sorted(tuple(map(int, face))))
+            for face in (
+                foundation.bonded_wall_faces
+                if foundation.bonded_wall_faces is not None
+                else np.empty((0, 3), dtype=np.int64)
+            )
+        }
+        for face in foundation.wall_faces:
+            source = tuple(
+                concrete_point[tuple(np.round(foundation.points[node], 6))]
+                for node in face
+            )
+            wall_interface_faces.append(source)
+            if (
+                tuple(sorted(source)) in source_foundation_wedge_faces
+                or any(
+                    set(source).issubset(quad)
+                    for quad in source_foundation_wedge_quads
+                )
+                or tuple(sorted(tuple(map(int, face)))) in bonded_foundation_faces
+                or np.ptp(
+                    np.asarray(foundation.points)[list(face), 2]
+                ) > 1e-8
+            ):
+                wedge_core_interface_faces.append(source)
+                core_wedge_interface_faces.append(
+                    tuple(offset + int(node) for node in face)
+                )
+            else:
+                ordinary_wall_interface_faces.append(source)
+                foundation_wall_faces.append(tuple(offset + int(node) for node in face))
         concrete = replace(
             concrete, nodes=concrete.nodes + [tuple(p) for p in foundation.points],
-            cells=concrete.cells + [(4, convert(cell)) for cell in foundation.tetrahedra],
-            region_ids=concrete.region_ids + [3] * len(foundation.tetrahedra),
-            boundaries=[(tag, face) for tag, face in concrete.boundaries if tag != 1]
-            + [(17, face) for face in wall_interface_faces]
-            + [(18, convert(face)) for face in foundation.wall_faces]
+            cells=concrete.cells
+            + [(5, convert(cell)) for cell in foundation.hexahedra]
+            + [(4, convert(cell)) for cell in foundation.tetrahedra],
+            region_ids=concrete.region_ids
+            + [3] * len(foundation.hexahedra)
+            + (
+                list(map(int, foundation.tetrahedron_region_ids))
+                if foundation.tetrahedron_region_ids is not None
+                else [3] * len(foundation.tetrahedra)
+            ),
+            boundaries=[
+                (tag, face) for tag, face in concrete.boundaries
+                if tag != 1
+            ]
+            + [(17, face) for face in ordinary_wall_interface_faces]
+            + [(18, face) for face in foundation_wall_faces]
+            + [(_FOUNDATION_TRANSITION_BOUNDARY_IDS[0], face)
+               for face in wedge_core_interface_faces]
+            + [(_FOUNDATION_TRANSITION_BOUNDARY_IDS[1], face)
+               for face in core_wedge_interface_faces]
             + [(1, convert(face)) for face in foundation.contact_faces],
         )
+        concrete = _merge_bonded_seat_copies(
+            concrete, tags=_FOUNDATION_TRANSITION_BOUNDARY_IDS
+        )
+        concrete = replace(concrete, boundaries=[
+            (tag, face) for tag, face in concrete.boundaries
+            if tag not in _FOUNDATION_TRANSITION_BOUNDARY_IDS
+        ])
         if bonded_foundation:
             concrete = _merge_bonded_seat_copies(concrete, tags=(17, 18))
             concrete = replace(concrete, boundaries=[
                 (tag, face) for tag, face in concrete.boundaries if tag not in (17, 18)
             ])
         foundation.report["support"] = dict(foundation_support(config))
+        foundation.report["wedge_core_contact_faces"] = len(
+            core_wedge_interface_faces
+        )
     elif bedrock_analysis_mode(config) == "full_volume":
         rock = configured_rock_mesh(
             mesh_config, np.asarray(concrete.nodes),
@@ -396,8 +521,25 @@ def prepare(
         list(concrete.nodes), concrete.cells, concrete.boundaries,
     )
     spring_seat = joints == "spring" and not bonded_seat
-    # A spring seat gives the rock its own copies of the seat nodes.
-    index = {} if spring_seat else {tuple(round(v, 8) for v in p): i for i, p in enumerate(nodes)}
+    # A spring seat gives the rock its own copies. A bonded foundation must
+    # merge only its lower/side excavation contact, never wall-seat/top nodes.
+    if spring_seat:
+        index = {}
+    elif foundation_present:
+        contact_node_ids = {
+            node_id
+            for tag, face in concrete_boundaries if tag == 1
+            for node_id in face
+        }
+        index = {
+            tuple(round(v, 8) for v in nodes[node_id]): node_id
+            for node_id in contact_node_ids
+        }
+    else:
+        index = {
+            tuple(round(v, 8) for v in p): i
+            for i, p in enumerate(nodes)
+        }
     mapping = []
     for coordinates in rock_points:
         point = tuple(coordinates)
@@ -411,6 +553,25 @@ def prepare(
         (kind, tuple(mapping[int(n)] for n in cell))
         for kind, block in rock_blocks.items() for cell in block
     ]
+    wall_node_ids = set()
+    foundation_node_ids = set()
+    for (kind, cell), region in zip(
+        concrete_cells, concrete.region_ids, strict=True
+    ):
+        if region == WALL_BODY:
+            wall_node_ids.update(cell)
+        elif region == 3:
+            foundation_node_ids.update(cell)
+    rock_node_ids = {
+        node for _, cell in rock_cells for node in cell
+    }
+    wall_bedrock_shared_nodes = wall_node_ids & rock_node_ids
+    if foundation_present and bonded_seat and not (
+        foundation_node_ids & rock_node_ids
+    ):
+        raise ValueError(
+            "Foundation is not connected to bedrock"
+        )
     cells = concrete_cells + rock_cells
     regions = concrete.region_ids + [BEDROCK_BODY] * len(rock_cells)
     patterns = {**_CELL_FACES, 4: ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)),
@@ -434,7 +595,19 @@ def prepare(
             face_counts[key] += 1
             memberships.setdefault(key, set()).add(BEDROCK_BODY)
     if max(face_counts.values()) > 2:
-        raise ValueError("Non-manifold wall/bedrock mesh")
+        repeated = [
+            (
+                [tuple(float(value) for value in nodes[node]) for node in face],
+                count,
+                sorted(memberships[face]),
+            )
+            for face, count in face_counts.items()
+            if count > 2
+        ]
+        raise ValueError(
+            "Non-manifold concrete/bedrock mesh: "
+            f"{repeated[:6]}"
+        )
     seat = [key for key, value in memberships.items() if value == {3 if foundation_present else WALL_BODY, BEDROCK_BODY}]
     if spring_seat:
         if seat:
@@ -468,17 +641,67 @@ def prepare(
             if located != rock_locations:
                 raise ValueError("HEXA8 rock and concrete seats do not coincide")
             seat_count = len(rock_locations)
+        elif foundation_present:
+            seat_count = len(seat)
         elif len(seat) != geometry["seat_triangles"]:
-            raise ValueError("Rock/wall seat is not fully connected")
+            raise ValueError(
+                "Rock/wall seat is not fully connected: "
+                f"found {len(seat)}, expected {geometry['seat_triangles']}"
+            )
         else:
             seat_count = len(seat)
 
     if foundation_present:
         def face_locations(face: tuple[int, ...]) -> tuple:
             return tuple(sorted(
-                tuple(round(value, 8) for value in nodes[node])
+                tuple(round(value, 6) for value in nodes[node])
                 for node in face
             ))
+
+        def contact_footprints(faces: list[tuple[int, ...]]) -> Counter:
+            triangles = [frozenset(face_locations(face)) for face in faces]
+            by_edge: dict[
+                tuple[tuple[float, float, float], tuple[float, float, float]],
+                list[int],
+            ] = {}
+            for index, triangle in enumerate(triangles):
+                vertices = sorted(triangle)
+                for left, right in (
+                    (vertices[0], vertices[1]),
+                    (vertices[0], vertices[2]),
+                    (vertices[1], vertices[2]),
+                ):
+                    by_edge.setdefault((left, right), []).append(index)
+            unused = set(range(len(triangles)))
+            result = Counter()
+            for index in sorted(unused):
+                if index not in unused:
+                    continue
+                vertices = sorted(triangles[index])
+                candidates = set()
+                for edge in (
+                    (vertices[0], vertices[1]),
+                    (vertices[0], vertices[2]),
+                    (vertices[1], vertices[2]),
+                ):
+                    candidates.update(by_edge[edge])
+                match = next((
+                    other for other in sorted(candidates)
+                    if other in unused
+                    if len(triangles[index] & triangles[other]) == 2
+                    and len(triangles[index] | triangles[other]) == 4
+                ), None)
+                if match is None:
+                    result[("triangle", tuple(sorted(triangles[index])))] += 1
+                    unused.remove(index)
+                else:
+                    result[(
+                        "quad",
+                        tuple(sorted(triangles[index] | triangles[match])),
+                    )] += 1
+                    unused.remove(index)
+                    unused.remove(match)
+            return result
 
         wall_interface = [
             face for tag, face in concrete_boundaries
@@ -495,23 +718,73 @@ def prepare(
         foundation_contact_locations = {
             face_locations(face) for face in foundation_contact
         }
-        rock_contact = [
-            face for face in top_faces
-            if face_locations(face) in foundation_contact_locations
-        ]
+        foundation_contact_quads = {
+            frozenset(value)
+            for kind, value in contact_footprints(foundation_contact)
+            if kind == "quad"
+        }
+        foundation_contact_triangles = {
+            frozenset(value)
+            for kind, value in contact_footprints(foundation_contact)
+            if kind == "triangle"
+        }
+        quad_triangle_footprints = {
+            frozenset(vertices)
+            for quad in foundation_contact_quads
+            for vertices in (
+                tuple(sorted(quad))[:3],
+                tuple(sorted(quad))[:2] + (tuple(sorted(quad))[3],),
+                (tuple(sorted(quad))[0],) + tuple(sorted(quad))[2:],
+                tuple(sorted(quad))[1:],
+            )
+        }
+        rock_contact = []
+        for face in top_faces:
+            location = face_locations(face)
+            footprint = frozenset(location)
+            if (
+                location in foundation_contact_locations
+                or footprint in quad_triangle_footprints
+                or footprint in foundation_contact_triangles
+            ):
+                rock_contact.append(face)
         if (
             {face_locations(face) for face in wall_interface}
             != {face_locations(face) for face in foundation_wall_interface}
-            or len(wall_interface) != len(foundation_wall_interface)
+            and contact_footprints(wall_interface)
+            != contact_footprints(foundation_wall_interface)
         ):
+            wall_contact = contact_footprints(wall_interface)
+            foundation_contact = contact_footprints(foundation_wall_interface)
             raise ValueError(
-                "Wall/foundation production spring faces do not conform"
+                "Wall/foundation production spring faces do not conform: "
+                f"wall={sum(wall_contact.values())}, "
+                f"foundation={sum(foundation_contact.values())}, "
+                f"missing={list((wall_contact - foundation_contact).items())[:4]}, "
+                f"extra={list((foundation_contact - wall_contact).items())[:4]}"
             )
-        if (
-            foundation_contact_locations
-            != {face_locations(face) for face in rock_contact}
-            or len(foundation_contact) != len(rock_contact)
-        ):
+        rock_contact_faces = {
+            frozenset(face_locations(face)) for face in rock_contact
+        }
+        foundation_contacts_covered = True
+        rock_quad_coverage: Counter[frozenset] = Counter()
+        for footprint in rock_contact_faces:
+            for quad in foundation_contact_quads:
+                if footprint.issubset(quad):
+                    rock_quad_coverage[quad] += 1
+        for (kind, footprint), count in contact_footprints(
+            foundation_contact
+        ).items():
+            footprint_set = frozenset(footprint)
+            covered = (
+                rock_quad_coverage[footprint_set]
+                if kind == "quad"
+                else int(footprint_set in rock_contact_faces)
+            )
+            if covered < (2 * count if kind == "quad" else count):
+                foundation_contacts_covered = False
+                break
+        if not foundation_contacts_covered:
             raise ValueError(
                 "Foundation/bedrock production faces do not conform"
             )
@@ -523,19 +796,38 @@ def prepare(
             raise ValueError(
                 "Bonded foundation/bedrock interfaces do not share node IDs"
             )
+        shared_foundation_bedrock_nodes = (
+            len(
+                {node for face in foundation_contact for node in face}
+                & {node for face in rock_contact for node in face}
+            )
+            if bonded_bedrock else 0
+        )
         interface_quad_audit = {
             "wall_foundation_faces": len(wall_interface),
             "foundation_bedrock_faces": len(foundation_contact),
             "wall_foundation_exact_coordinate_faces": len(wall_interface),
             "foundation_bedrock_exact_coordinate_faces": len(foundation_contact),
+            "foundation_bedrock_shared_node_ids": shared_foundation_bedrock_nodes,
+            "wall_bedrock_shared_node_ids": len(
+                wall_bedrock_shared_nodes
+            ),
             "hanging_faces": 0,
+            "locked_contact_oblique_faces": int(
+                geometry.get("locked_contact_oblique_faces", 0)
+            ),
             "solver_cell_types": {
-                "wall": "HEXA8", "foundation": "TETRA4", "bedrock": "TETRA4",
+                "wall": "HEXA8", "foundation": "HEXA8", "bedrock": "TETRA4",
             },
         }
     else:
         interface_quad_audit = None
     boundaries = [(tag, face) for tag, face in concrete_boundaries if tag != 1]
+    if foundation_present and bonded_bedrock:
+        boundaries.extend(
+            (FOUNDATION_ROCK_SEAT, face)
+            for face in foundation_contact
+        )
     if spring_seat:
         boundaries.extend((WALL_SEAT, face) for face in seat_faces)
         boundaries.extend((ROCK_SEAT, face) for face in rock_seat)
@@ -755,7 +1047,11 @@ End
         "nodes": len(nodes),
         "cells_by_body": dict(Counter(regions)),
         "mesh_sizing": mesh_sizing,
-        "solver_body_ids": {"wall": WALL_BODY, "bedrock": BEDROCK_BODY, **({"foundation": 3} if foundation_present else {})},
+        "solver_body_ids": {
+            "wall": WALL_BODY,
+            "bedrock": BEDROCK_BODY,
+            **({"foundation": 3} if foundation_present else {}),
+        },
         "boundary_id_map": boundary_map,
         "rock_outer_support": outer_support,
         "wall_rock_seat_quad4": int(seat_count if 5 in rock_blocks else 0),

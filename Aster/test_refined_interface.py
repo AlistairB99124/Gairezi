@@ -165,6 +165,30 @@ class RefinedInterfaceTests(unittest.TestCase):
 
 
 class SourceInterfaceTests(unittest.TestCase):
+    def test_fully_bonded_concrete_needs_no_spring_interface(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            mesh = directory / "mesh.msh"
+            mesh.write_bytes(b"fixture")
+            (directory / "config.json").write_text("{}")
+            (directory / "diagnostic.json").write_text(json.dumps({
+                "wall_foundation_connection": "bonded",
+                "foundation_bedrock_connection": "bonded",
+                "rock_outer_support": {"faces": {}},
+            }))
+            (directory / "dam_model.sif").write_text("")
+            with patch(
+                "Aster.source_contract.saved_pressures",
+                return_value=({}, 0.),
+            ):
+                contract = source_springs(
+                    mesh,
+                    np.empty((0, 3)),
+                    np.empty((0, 3), dtype=np.int64),
+                    np.empty((0,), dtype=np.int64),
+                )
+            self.assertEqual(contract["pairs"].shape, (0, 2))
+
     def test_source_faces_retain_split_identities_and_physical_coefficients(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
@@ -187,6 +211,9 @@ class SourceInterfaceTests(unittest.TestCase):
                 np.testing.assert_array_equal(contract["joint_master_tri3"], [[3, 4, 5]])
                 np.testing.assert_array_equal(contract["joint_coefficients_n_per_m3"], [[2000, 3000, 4000]])
                 np.testing.assert_allclose(contract["stiffness"].sum(0), [6000, 9000, 12000])
+                nodes[3:, 0] += 8e-7
+                snapped = source_springs(mesh, nodes, faces, tags)
+                np.testing.assert_allclose(snapped["pairs"], contract["pairs"])
                 with self.assertRaisesRegex(ValueError, "triangulations"):
                     source_springs(mesh, nodes, np.vstack([faces, faces[1]]), np.array([10, 20, 20]))
                 nodes[5, 0] += 1

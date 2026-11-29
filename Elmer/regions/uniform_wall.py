@@ -54,6 +54,9 @@ class UniformWallMesh:
     node_blocks: list[int] | None = None
     # Step elevations (top to bottom) that are split into spring joints.
     joint_levels_m: tuple[float, ...] = ()
+    region_ids: list[int] | None = None
+    source_hexa8_count: int = 0
+    foundation_faces: list[tuple[int, ...]] | None = None
 
 
 def target_chainages(start_m: float, end_m: float, anchors_m: list[float], target_size_m: float) -> list[float]:
@@ -213,16 +216,20 @@ def build_uniform_wall(
     chainages_m = target_chainages(start_chainage_m, end_chainage_m, anchor_chainages_m, element_size_m)
     surveyed_levels_m = [min(bedrock_elevation(bedrock_rows, value), CREST_Z_M) for value in chainages_m]
     station_base_levels_m = [
-        excavated_seat_level(z_m, element_size_m, step_levels_m) for z_m in surveyed_levels_m
+        round(
+            excavated_seat_level(z_m, element_size_m, step_levels_m)
+            / element_size_m
+        ) * element_size_m
+        for z_m in surveyed_levels_m
     ]
     interval_base_levels_m = [
-        min(left, right) for left, right in zip(station_base_levels_m, station_base_levels_m[1:])
+        max(left, right) for left, right in zip(station_base_levels_m, station_base_levels_m[1:])
     ]
     for index, (base_z_m, left_z_m, right_z_m) in enumerate(zip(
             interval_base_levels_m, surveyed_levels_m, surveyed_levels_m[1:])):
-        if base_z_m > min(left_z_m, right_z_m) + tolerance:
+        if base_z_m > max(left_z_m, right_z_m) + tolerance:
             raise ValueError(
-                f"LEGO wall interval {index} rises above the surveyed contour")
+                f"LEGO overlap interval {index} rises above both surveyed seat endpoints")
     interval_levels_m = [
         vertical_levels(base_z_m, CREST_Z_M, element_size_m, step_levels_m)
         for base_z_m in interval_base_levels_m
@@ -252,21 +259,44 @@ def build_uniform_wall(
     first_touch: dict[tuple[int, float, int], int] = {}
     keyed_cells: list[tuple[int, tuple[tuple[tuple[int, float, int], int], ...]]] = []
     keyed_base_faces: list[tuple[tuple[tuple[int, float, int], int], ...]] = []
+    keyed_foundation_faces: list[tuple[tuple[tuple[int, float, int], int], ...]] = []
+    keyed_region_ids: list[int] = []
+    source_hexa8_count = 0
+
     for station_index in range(len(chainages_m) - 1):
         levels = interval_levels_m[station_index]
         interval_seat_m = interval_base_levels_m[station_index]
+        left_seat_m = station_base_levels_m[station_index]
+        right_seat_m = station_base_levels_m[station_index + 1]
+        low_seat_m = min(left_seat_m, right_seat_m)
+        high_seat_m = max(left_seat_m, right_seat_m)
+        has_riser = high_seat_m - low_seat_m > tolerance
         # Taper uses the shallower endpoint, while the cell volume starts at the
         # conservative interval-minimum LEGO course.
         column_seat_m = max(
             station_base_levels_m[station_index],
             station_base_levels_m[station_index + 1],
         )
+        overlap_ceiling_m = max(
+            interval_seat_m,
+            interval_base_levels_m[station_index - 1]
+            if station_index else interval_seat_m,
+            interval_base_levels_m[station_index + 1]
+            if station_index + 1 < len(interval_base_levels_m)
+            else interval_seat_m,
+        )
         for radial_index in range(len(radii_m) - 1):
             for lower_m, upper_m in zip(levels, levels[1:]):
+                if (
+                    overlap_ceiling_m - interval_seat_m > tolerance
+                    and lower_m < overlap_ceiling_m - tolerance
+                ):
+                    continue
                 z_m = 0.5 * (lower_m + upper_m)
                 # Keep the radial strip only where the wall at this course is thick enough.
                 if radii_m[radial_index] < tapered_wall_downstream_radius_at(wall, z_m, column_seat_m) - tolerance:
                     continue
+                source_hexa8_count += 1
                 block = sum(1 for level_m in step_levels_m if z_m < level_m) if split_joints else 0
                 left_inner = lattice_key(station_index, lower_m, radial_index)
                 right_inner = lattice_key(station_index + 1, lower_m, radial_index)
@@ -296,8 +326,11 @@ def build_uniform_wall(
                     else (0, 3, 2, 1, 4, 7, 6, 5)
                 )
                 keyed_cells.append((5, tuple((lattice_cell[i], block) for i in order)))
-                if abs(lower_m - interval_seat_m) <= tolerance:
+                keyed_region_ids.append(1)
+                if abs(lower_m - overlap_ceiling_m) <= tolerance:
                     keyed_base_faces.append(tuple((key, block) for key in lattice_cell[:4]))
+                    keyed_foundation_faces.append(
+                        tuple((key, block) for key in lattice_cell[:4]))
 
     # Number nodes by first use of their lattice point, then block. Without joints this is the
     # original first-touch numbering; with joints the two copies of a node are adjacent, so
@@ -306,22 +339,42 @@ def build_uniform_wall(
     node_ids = {key: index for index, key in enumerate(node_keys, start=1)}
     nodes = [lattice[lattice_key] for lattice_key, _ in node_keys]
     node_blocks = [block for _, block in node_keys]
-    cells: list[tuple[int, tuple[int, ...]]] = [
-        (element_type, tuple(node_ids[key] for key in cell)) for element_type, cell in keyed_cells
-    ]
+    expanded: list[tuple[int, tuple[int, ...], tuple[tuple[int, float, int], int], ...]] = []
+    region_ids = []
+    id_to_key = {node_id: key for key, node_id in node_ids.items()}
+    from .tetrahedral import split_cell
+    for (element_type, cell), region_id in zip(keyed_cells, keyed_region_ids):
+        numeric = tuple(node_ids[key] for key in cell)
+        if element_type == 6:
+            for tetra_zero in split_cell(nodes, element_type, tuple(node_id - 1 for node_id in numeric)):
+                tetra = tuple(node_id + 1 for node_id in tetra_zero)
+                expanded.append((4, tetra, tuple(id_to_key[node_id] for node_id in tetra)))
+                region_ids.append(region_id)
+        else:
+            expanded.append((element_type, numeric, cell))
+            region_ids.append(region_id)
+    cells = [(element_type, cell) for element_type, cell, _ in expanded]
+    from .tetrahedral import split_face
     base_face_keys = {
-        tuple(sorted(node_ids[key] for key in face)) for face in keyed_base_faces
+        tuple(sorted(triangle))
+        for face in keyed_base_faces for triangle in split_face(tuple(node_ids[key] for key in face))
     }
+    foundation_faces = [
+        tuple(triangle)
+        for face in keyed_foundation_faces
+        for triangle in split_face(tuple(node_ids[key] for key in face))
+    ]
     # Lattice faces shared by cells of two different blocks are the joints between bands.
     lattice_face_blocks: dict[tuple[tuple[int, int, int], ...], set[int]] = {}
 
     face_patterns = {
+        4: ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)),
         5: ((0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)),
         6: ((0, 1, 2), (3, 5, 4), (0, 3, 4, 1), (1, 4, 5, 2), (2, 5, 3, 0)),
     }
     face_counts: Counter[tuple[int, ...]] = Counter()
     oriented_faces: dict[tuple[int, ...], tuple[int, ...]] = {}
-    for (element_type, cell), (_, keyed_cell) in zip(cells, keyed_cells):
+    for (element_type, cell, keyed_cell), region_id in zip(expanded, region_ids):
         for pattern in face_patterns[element_type]:
             face = tuple(cell[index] for index in pattern)
             key = tuple(sorted(face))
@@ -387,6 +440,7 @@ def build_uniform_wall(
     return UniformWallMesh(
         nodes, cells, boundaries, chainages_m, base_levels_m, element_size_m,
         node_blocks, step_levels_m if split_joints else (),
+        region_ids, source_hexa8_count, foundation_faces,
     )
 
 

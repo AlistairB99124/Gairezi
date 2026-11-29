@@ -360,6 +360,49 @@ class BedrockPreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             seated_bedrock_geometry(contours, concrete, [(0, 1, 2, 3)], stream_margin_m=-1.)
 
+    def test_near_wall_surface_follows_foundation_steps_then_returns_to_contour(self):
+        contours = [
+            {"chainage": 6, "height": 0.},
+            {"chainage": 174, "height": 0.},
+        ]
+        _, _, frame = bedrock_geometry(contours, self.concrete)
+        origin = np.array(frame["section_origin_xy_m"])
+        across = np.array(frame["across_unit_vector_xy"])
+        depth = np.array(frame["depth_unit_vector_xy"])
+        local = np.array([[40., 10.], [80., 10.], [80., 20.], [40., 20.]])
+        plan = origin + local[:, :1] * across + local[:, 1:] * depth
+        concrete = np.column_stack((plan, [-2., -3., -3., -2.]))
+        step_points = concrete.copy()
+        step_points[:, 2] = [-4., -8., -8., -4.]
+        points, _, report = seated_bedrock_geometry(
+            contours,
+            concrete,
+            [(0, 1, 2, 3)],
+            stream_margin_m=20.,
+            element_size_m=50.,
+            stepped_surface_points=step_points,
+            stepped_surface_distance_m=10.,
+        )
+        top = points[len(points) // 2:]
+        top_local = np.column_stack((
+            (top[:, :2] - origin) @ across,
+            (top[:, :2] - origin) @ depth,
+        ))
+        near_left = top[
+            np.isclose(top_local[:, 0], 40., atol=1e-7)
+            & np.isclose(top_local[:, 1], 5., atol=1e-7)
+        ]
+        near_right = top[
+            np.isclose(top_local[:, 0], 80., atol=1e-7)
+            & np.isclose(top_local[:, 1], 5., atol=1e-7)
+        ]
+        far = top[np.isclose(top_local[:, 1], -10., atol=1e-7)]
+        self.assertAlmostEqual(float(near_left[0, 2]), -2.)
+        self.assertAlmostEqual(float(near_right[0, 2]), -4.)
+        self.assertTrue(np.allclose(far[:, 2], 0.))
+        self.assertEqual(report["stepped_surface_distance_m"], 10.)
+        self.assertEqual(report["stepped_surface_station_points"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

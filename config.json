@@ -13,26 +13,27 @@
   },
   "geometry": {
     "foundation": {
-      "depth_m": 0.5,
-      "side_margin_m": 0.5,
+      "depth_m": 1.0,
+      "side_margin_m": 0,
       "support": {
         "model": "spring",
         "spring_n_per_m3": {
-          "x": 1250000000.0,
-          "y": 1250000000.0,
-          "z": 3000000000.0
+          "x": 12500000.0,
+          "y": 12500000.0,
+          "z": 500000.0
         }
       }
     },
     "global_element_size_m": 0.5,
     "local_element_size_m": 0.1,
-    "target_wall_elements": 100000,
+    "target_wall_elements": 20000,
     "wall": {
       "radial_width_m": 4.0,
       "height_m": 30.0,
       "upstream_radius_m": 80.0,
       "centerline_radius_m": 78,
       "downstream_radius_m": 76,
+      "step_end_taper_ratio": 1,
       "joint_support": {
         "model": "spring",
         "spring_n_per_m3": {

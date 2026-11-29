@@ -191,6 +191,8 @@ def seated_bedrock_geometry(
     grade_mesh: bool = False,
     resample_surface: bool = True,
     preserve_seat_edges: bool = True,
+    stepped_surface_points: np.ndarray | None = None,
+    stepped_surface_distance_m: float = 0.,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Use the actual wall underside as the rock seat, extending the canyon outside it.
 
@@ -204,9 +206,11 @@ def seated_bedrock_geometry(
     if (
         not all(math.isfinite(value) for value in (
             stream_margin_m, bank_margin_m, extension_spacing_m, element_size_m,
+            stepped_surface_distance_m,
         ))
         or stream_margin_m < 0 or bank_margin_m < 0
         or extension_spacing_m <= 0 or element_size_m <= 0
+        or stepped_surface_distance_m < 0
     ):
         raise ValueError("Rock extension margins must be non-negative with positive spacing")
     _, _, report = bedrock_geometry(contours, concrete, bottom_z_m=bottom_z_m)
@@ -257,6 +261,17 @@ def seated_bedrock_geometry(
     d_max += stream_margin_m
     projected = np.array(report["projected_stations_m"])
     heights = np.array([row["height"] for row in contours])
+    step_local = np.empty((0, 3), dtype=float)
+    step_distance = float(stepped_surface_distance_m)
+    if stepped_surface_points is not None and step_distance > 0.:
+        step_rows = np.asarray(stepped_surface_points, dtype=float)
+        if step_rows.ndim != 2 or step_rows.shape[1] != 3 or not len(step_rows):
+            raise ValueError("Stepped bedrock surface points must be N x 3")
+        step_local = np.column_stack((
+            (step_rows[:, :2] - origin) @ across,
+            (step_rows[:, :2] - origin) @ depth,
+            step_rows[:, 2],
+        ))
     xy: list[tuple[float, float]] = []
     tops: list[float] = []
     index_by_xy: dict[tuple[float, float], int] = {}
@@ -285,12 +300,38 @@ def seated_bedrock_geometry(
         if end > start:
             divisions = max(1, math.ceil((end - start) / extension_spacing_m))
             rows.update(np.linspace(start, end, divisions + 1).tolist())
-    for x in sorted({x_min, x_max, *projected.tolist()}):
-        if x_min <= x <= x_max:
-            for d in sorted(rows):
+    if len(step_local):
+        rows.update((
+            max(d_min, seat_d_min - step_distance),
+            min(d_max, seat_d_max + step_distance),
+        ))
+    contour_stations = {x_min, x_max, *projected.tolist()}
+    stepped_stations = set(contour_stations)
+    if len(step_local):
+        stepped_stations.update(float(value) for value in np.unique(
+            np.round(step_local[:, 0], 8)
+        ))
+    from scipy.spatial import cKDTree
+    step_tree = cKDTree(step_local[:, :2]) if len(step_local) else None
+    for d in sorted(rows):
+        inside_stream_band = (
+            seat_d_min - step_distance <= d <= seat_d_max + step_distance
+        )
+        sample_stations = stepped_stations if inside_stream_band else contour_stations
+        for x in sorted(sample_stations):
+            if x_min <= x <= x_max:
                 key = (round(x, 8), round(d, 8))
                 if key not in index_by_xy:
-                    vertex(x, d, float(np.interp(x, projected, heights)))
+                    contour_z = float(np.interp(x, projected, heights))
+                    z = contour_z
+                    if step_tree is not None:
+                        distance, nearest = step_tree.query((x, d))
+                        if distance < step_distance:
+                            blend = float(distance / step_distance)
+                            blend = blend * blend * (3. - 2. * blend)
+                            step_z = float(step_local[nearest, 2])
+                            z = step_z + blend * (contour_z - step_z)
+                    vertex(x, d, z)
     points_2d = np.array(xy)
     triangulation = Triangulation(points_2d[:, 0], points_2d[:, 1])
     required_edges = {
@@ -363,6 +404,8 @@ def seated_bedrock_geometry(
         "rock_depth_limits_m": [d_min, d_max],
         "stream_margin_m": stream_margin_m,
         "bank_margin_m": bank_margin_m,
+        "stepped_surface_distance_m": step_distance,
+        "stepped_surface_station_points": int(len(step_local)),
         "element_size_m": element_size_m,
         "mesh_grading": (
             {

@@ -25,6 +25,9 @@ class FoundationMesh:
     hexahedra: np.ndarray | None = None
     terrain_faces: np.ndarray | None = None
     exposed_rock_faces: np.ndarray | None = None
+    lego_lattice: dict | None = None
+    bonded_wall_faces: np.ndarray | None = None
+    tetrahedron_region_ids: np.ndarray | None = None
 
 
 def refine_foundation_solver_mesh(foundation: FoundationMesh) -> FoundationMesh:

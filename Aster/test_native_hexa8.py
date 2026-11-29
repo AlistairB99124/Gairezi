@@ -4,7 +4,9 @@ import numpy as np
 
 from Aster import automatic_cohesive as native
 from Aster.cohesive_continuation import assess_round
-from Aster.mixed_topology import interior_wall_faces, native_screening
+from Aster.mixed_topology import (
+    interior_wall_faces, mixed_interior_faces, native_screening,
+)
 
 
 def two_hexes() -> dict:
@@ -34,6 +36,88 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_mixed_wall_inventory_has_quad_and_tri_interfaces(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
+        arrays["tetra4_wall"] = np.array([[1, 5, 6, 8], [1, 6, 2, 9]])
+        arrays["nodes"] = np.vstack((
+            arrays["nodes"][:8],
+            np.array([[.5, .5, 2.], [.5, 1.5, 1.]]),
+        ))
+        quads, _, triangles, tri_owners, _ = mixed_interior_faces(arrays)
+        self.assertEqual(quads.shape, (0, 4))
+        self.assertGreater(len(triangles), 0)
+        self.assertEqual(tri_owners.shape, (len(triangles), 2))
+
+    def test_foundation_wedge_is_not_a_crackable_wall_cell(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
+        arrays["tetra4_wall"] = np.array([[1, 5, 6, 8]])
+        arrays["nodes"] = np.vstack((
+            arrays["nodes"][:8],
+            np.array([[.5, .5, 2.], [.5, 1.5, 1.]]),
+        ))
+        _, _, expected_triangles, expected_owners, _ = mixed_interior_faces(arrays)
+        arrays["tetra4_foundation"] = np.array([[1, 6, 2, 9]])
+
+        _, _, triangles, owners, _ = mixed_interior_faces(arrays)
+
+        np.testing.assert_array_equal(triangles, expected_triangles)
+        np.testing.assert_array_equal(owners, expected_owners)
+        self.assertNotIn("tetra4_riser", arrays)
+
+    def test_mixed_split_creates_quad_and_tri_joints(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = np.array([[0, 1, 2, 3, 4, 5, 6, 7]])
+        arrays["tetra4_wall"] = np.array([[1, 5, 6, 8], [1, 6, 2, 9]])
+        arrays["nodes"] = np.vstack((
+            arrays["nodes"][:8],
+            np.array([[.5, .5, 2.], [.5, 1.5, 1.]]),
+        ))
+        arrays["source_node_ids"] = np.arange(len(arrays["nodes"]))
+        quad, _, tri, _, _ = mixed_interior_faces(arrays)
+        split = native.split_for_joints(arrays, {
+            "quad": np.sort(quad, axis=1), "tri": np.sort(tri, axis=1),
+        })
+        self.assertEqual(split["quad_joints"].shape[1], 8)
+        self.assertEqual(split["tri_joints"].shape[1], 6)
+        native.integrate_joint_faces(split)
+        np.testing.assert_array_equal(
+            split["arrays"]["hexa8_joints"], split["quad_joints"])
+        np.testing.assert_array_equal(
+            split["arrays"]["penta6_joints"], split["tri_joints"])
+        quad_points = split["arrays"]["nodes"][split["quad_joints"][:, :4]]
+        twice_area = np.linalg.norm(np.sum(
+            np.cross(quad_points, np.roll(quad_points, -1, axis=1)), axis=1
+        ), axis=1)
+        self.assertTrue(np.all(twice_area > 0.0))
+
+    def test_mixed_split_remaps_loaded_face_to_its_exterior_component(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
+        arrays["tetra4_wall"] = np.array([[1, 5, 6, 8], [1, 6, 2, 9]])
+        arrays["nodes"] = np.vstack((
+            arrays["nodes"][:8],
+            np.array([[.5, .5, 2.], [.5, 1.5, 1.]]),
+        ))
+        arrays["source_node_ids"] = np.arange(len(arrays["nodes"]))
+        arrays["quad4_upstream"] = np.array([[0, 1, 5, 4]])
+        quad, _, tri, _, _ = mixed_interior_faces(arrays)
+
+        split = native.split_for_joints(arrays, {"quad": quad, "tri": tri})
+
+        loaded = split["arrays"]["quad4_upstream"][0]
+        crackable_blocks = [
+            split["arrays"][key]
+            for key in ("hexa8_wall", "tetra4_wall")
+        ]
+        owners = sum(
+            np.isin(loaded, cell).all()
+            for block in crackable_blocks
+            for cell in block
+        )
+        self.assertEqual(owners, 1)
+
     def test_quad_interior_inventory_uses_two_native_hex_owners(self):
         arrays = two_hexes()
         # Coincident nodes are welded for topology identity in the source contract.
@@ -41,6 +125,10 @@ class NativeHexa8Tests(unittest.TestCase):
         faces, owners = interior_wall_faces(arrays["hexa8_wall"])
         self.assertEqual(faces.shape, (1, 4))
         np.testing.assert_array_equal(owners, [[0, 1]])
+        points = arrays["nodes"][faces[0]]
+        normal = np.cross(points[1] - points[0], points[2] - points[0])
+        normal += np.cross(points[2] - points[0], points[3] - points[0])
+        self.assertGreater(np.linalg.norm(normal), 0.)
 
     def test_screening_consumes_native_cell_tensors_without_p1_recovery(self):
         arrays = two_hexes()
@@ -57,12 +145,16 @@ class NativeHexa8Tests(unittest.TestCase):
         arrays = two_hexes()
         arrays["hexa8_wall"][1] = [1, 9, 10, 2, 5, 13, 14, 6]
         faces, _ = interior_wall_faces(arrays["hexa8_wall"])
-        split = native.split_for_joints(arrays, faces)
+        split = native.split_for_joints(arrays, np.sort(faces, axis=1))
         self.assertEqual(split["joints"].shape, (1, 8))
         native.integrate_joint_faces(split)
         np.testing.assert_array_equal(split["arrays"]["hexa8_joints"], split["joints"])
         np.testing.assert_array_equal(split["arrays"]["joint_parent_faces"], [0])
         self.assertEqual(split["arrays"]["nodes"].shape[0], 20)
+        quad = split["arrays"]["nodes"][split["joints"][0, :4]]
+        area = np.cross(quad[1] - quad[0], quad[2] - quad[0])
+        area += np.cross(quad[2] - quad[0], quad[3] - quad[0])
+        self.assertGreater(np.linalg.norm(area), 0.)
 
     def test_continuation_refuses_to_recover_hex_stress_from_displacement(self):
         arrays = two_hexes()

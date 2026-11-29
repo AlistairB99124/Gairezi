@@ -82,7 +82,28 @@ def activation_runtime() -> str:
             if final_level:
                 status['continuation_stop_reason'] = 'iteration_limit'
         else:
-            continuation_active |= eligible
+            round_stress = (
+                native_crackable_tensors(
+                    RESU.getField('SIEF_ELGA', RESU.getLastIndex()),
+                    list(MAIL.getCells('WALL')),
+                    list(MAIL.getCells('WALL_TETRA')))
+                if continuation_arrays.get('mixed_joints') else
+                native_wall_tensors(
+                    RESU.getField('SIEF_ELGA', RESU.getLastIndex()),
+                    list(MAIL.getCells('WALL')))
+                if 'hexa8_wall' in continuation_arrays else
+                wall_cell_stress(
+                    continuation_arrays['nodes'],
+                    continuation_arrays['tetra4_concrete'],
+                    displacement, continuation_settings['youngs_modulus_pa'],
+                    continuation_settings['poissons_ratio'])
+            )
+            selected = activation_batch(
+                eligible, continuation_arrays['continuation_face_owners'],
+                round_stress, continuation_settings['maximum_rounds'],
+                activation_batch_size)
+            continuation_active |= selected
+            row['newly_activated_faces'] = int(selected.sum())
             DEPTHS.insert(target_index + 1, accepted_depth)
             TARGET_LEVELS.insert(target_index + 1, 0)
         status['water_depth_targets_m'] = DEPTHS
@@ -133,14 +154,18 @@ crack_water = (CrackWater(reservoir_arrays, reference_z + accepted_depth,
                          reservoir_loading['gradient_pa_per_m'],
                          hydraulic_settings['opening_tolerance_m']) if hydraulic_settings else None)
 HYDRAULIC_OPENING_LIMIT = continuation_settings['opening_limit_m']
+JOINT_PARENTS = np.asarray(reservoir_arrays['joint_parent_faces'], dtype=np.int64)
 
 def hydraulic_open_faces(result):
     if result is None:
-        return np.zeros(len(reservoir_arrays['penta6_joints']), dtype=bool)
+        return np.zeros(int(JOINT_PARENTS.max(initial=-1)) + 1, dtype=bool)
     field = result.getField('VARI_ELGA', result.getLastIndex())
     damage = joint_component(field, 'V3')
     jump = joint_component(field, 'V7')
-    return ((damage >= 1. - 1e-9) & (jump > HYDRAULIC_OPENING_LIMIT)).reshape(-1, 3).any(axis=1)
+    patch_open = (damage >= 1. - 1e-9) & (jump > HYDRAULIC_OPENING_LIMIT)
+    opened = np.zeros(int(JOINT_PARENTS.max(initial=-1)) + 1, dtype=bool)
+    np.logical_or.at(opened, JOINT_PARENTS, patch_open)
+    return opened
 
 def reservoir_excit(initial_forces, final_forces, initial_instant, final_instant):
     concepts = []
@@ -211,12 +236,26 @@ try:
     if np.any(preload_damage > 1.e-9) or np.any(np.abs(preload_jump) > 1.e-12):
         raise RuntimeError('Closed-bank preload unexpectedly damaged or opened a facet')
     preload_displacement = nodal_displacement(RESU.getField('DEPL', preload_last))
-    preload_assessment, eligible = assess_round(
-        continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
-        continuation_arrays['concrete_body_ids'] == 1, preload_displacement,
-        continuation_arrays['continuation_face_owners'], continuation_active,
-        continuation_settings['target_pa'], continuation_settings['youngs_modulus_pa'],
-        continuation_settings['poissons_ratio'])
+    preload_native_stress = (
+        native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),
+                            list(MAIL.getCells('WALL')))
+        if 'hexa8_wall' in continuation_arrays else None)
+    if continuation_arrays.get('mixed_joints'):
+        preload_native_stress = native_crackable_tensors(
+            RESU.getField('SIEF_ELGA', preload_last),
+            list(MAIL.getCells('WALL')),
+            list(MAIL.getCells('WALL_TETRA')))
+        preload_assessment, eligible = assess_mixed_round(
+            continuation_arrays, preload_displacement,
+            continuation_arrays['continuation_face_owners'], continuation_active,
+            continuation_settings['target_pa'], preload_native_stress)
+    else:
+        preload_assessment, eligible = assess_round(
+            continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
+            continuation_arrays['concrete_body_ids'] == 1, preload_displacement,
+            continuation_arrays['continuation_face_owners'], continuation_active,
+            continuation_settings['target_pa'], continuation_settings['youngs_modulus_pa'],
+            continuation_settings['poissons_ratio'], preload_native_stress)
     warnings = ['Intact preload assumes no earlier cracking; omitted fracture history is not simulated.']
     if preload_assessment['maximum_principal_tensile_stress_pa'] >= reservoir_strength:
         warnings.append('Preload wall tension reaches material strength; earlier cracking may have occurred.')
@@ -225,7 +264,10 @@ try:
         if writer:
             folder.mkdir(exist_ok=False)
             np.savez(folder / 'accepted_state.npz', displacement_m=preload_displacement,
-                     damage_state_gauss=preload_damage, dissipated_energy_gauss=preload_dissipation)
+                     damage_state_gauss=preload_damage, dissipated_energy_gauss=preload_dissipation,
+                     wall_cell_stress_pa=(
+                         preload_native_stress
+                         if preload_native_stress is not None else np.empty((0, 3, 3))))
     DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
     IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=0.,
               NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
@@ -238,10 +280,25 @@ try:
             with open(folder / 'manifest.json', 'w', encoding='utf-8') as stream:
                 json.dump(status['preload'], stream, indent=2)
     if reservoir_selection_enabled:
-        continuation_active |= eligible
+        activation_batch_size = max(1, int(np.ceil(
+            eligible.sum() / max(1, continuation_settings['maximum_rounds']))))
+        selection_stress = (
+            preload_native_stress
+            if preload_native_stress is not None else
+            wall_cell_stress(
+                continuation_arrays['nodes'],
+                continuation_arrays['tetra4_concrete'],
+                preload_displacement,
+                continuation_settings['youngs_modulus_pa'],
+                continuation_settings['poissons_ratio'])
+        )
+        continuation_active |= activation_batch(
+            eligible, continuation_arrays['continuation_face_owners'],
+            selection_stress, continuation_settings['maximum_rounds'])
+        status['initial_activation_faces'] = int(continuation_active.sum())
     status['phase'] = 'cracking'
     save()
-except (CA.AsterError, RuntimeError, OSError, MemoryError) as error:
+except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError) as error:
     detail = str(error).strip() or type(error).__name__
     status['preload'].update(status='failed', message=detail, finished_at=time.time())
     stop_for_resource_failure(error)
@@ -318,7 +375,7 @@ SOLVE = '''
                                 np.savez(stream, load_factor=np.array([r['load_factor'] for r in hydraulic_history]),
                                          water_depth_m=np.array([r['water_depth_m'] for r in hydraulic_history]),
                                          wet_faces=np.asarray(hydraulic_masks))
-                            os.replace(path + '.tmp', path)
+                            archive_replace(path + '.tmp', path)
                     status['hydraulic_steps'] = hydraulic_history
                 RESU = trial
                 DETRUIRE(CONCEPT=_F(NOM=previous))

@@ -14,6 +14,33 @@ from pathlib import Path
 
 
 class HydraulicTests(unittest.TestCase):
+    def test_reservoir_pressure_accepts_native_quad4_upstream_surface(self):
+        from Aster.reservoir_loading import ReservoirPressure
+        arrays = {
+            "nodes": np.array([
+                [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+                [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
+                [4., 0., 0.], [5., 0., 0.], [4., 1., 0.], [4., 0., -1.],
+            ]),
+            "source_node_ids": np.arange(1, 13),
+            "hexa8_wall": np.array([list(range(8))]),
+            "hexa8_foundation": np.empty((0, 8), dtype=np.int64),
+            "hexa8_bedrock": np.empty((0, 8), dtype=np.int64),
+            "tetra4_bedrock": np.array([[8, 9, 10, 11]]),
+            "quad4_upstream": np.array([[0, 3, 7, 4]]),
+            "quad4_downstream": np.array([[1, 5, 6, 2]]),
+            "quad4_crest": np.array([[4, 5, 6, 7]]),
+            "tri3_upstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_downstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_crest": np.empty((0, 3), dtype=np.int64),
+        }
+        pressure = ReservoirPressure(arrays, 100.)
+        lower = pressure.forces(1., ("tri3_upstream",))
+        higher = pressure.forces(3., ("tri3_upstream",))
+        self.assertGreater(np.linalg.norm(higher.sum(axis=0)), np.linalg.norm(lower.sum(axis=0)))
+        self.assertGreater(higher[:, 0].sum(), 0.)
+        np.testing.assert_allclose(higher[:, 1:], 0., atol=1e-12)
+
     def test_reservoir_pressure_moves_waterline_and_integrates_resultants(self):
         from Aster.reservoir_loading import ReservoirPressure
         arrays = column_fixture()
