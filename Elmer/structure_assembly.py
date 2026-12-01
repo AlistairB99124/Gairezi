@@ -123,7 +123,7 @@ def write_combined_solver_input(mesh, path: Path) -> None:
     upstream_surface = getattr(mesh.loads, "upstream_surface_z_m", mesh.loads.overflow_head_m)
     foundation_elevation = min(z_m for _, _, z_m in mesh.nodes)
     tailwater_elevation = foundation_elevation + tailwater_head
-    water_pressure_gradient = water_density * abs(mesh.loads.gravity_z_m_s2)
+    water_pressure_gradient = pressure_gradient
     overflow_surcharge = water_pressure_gradient * max(upstream_surface, 0.0)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'''! Single wall body seated on the bedrock; foundation springs from geometry.bedrock.support.

@@ -11,6 +11,7 @@ import time
 import math
 
 from Aster import automatic_cohesive, automatic_preparation
+from Aster import gravity_only_screening
 from Elmer.model_config import residual_target_tensile_stress_pa
 
 OUTPUT_ROOT = "aster_crack_submodel"
@@ -47,14 +48,25 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
     write_json(run_dir / "manifest.json", manifest)
     try:
         screening_dir = run_dir / "screening"
-        print("[1/3] Screening the accepted Code_Aster baseline for tensile wall facets ...", flush=True)
+        print("[1/4] Screening the accepted Code_Aster baseline for tensile wall facets ...", flush=True)
         screening = automatic_preparation.run(
             config, model, baseline, screening_dir, job_id=job_id,
             relative_tolerance=relative_tolerance, candidate_scope="all_overstressed")
-        print("[2/3] Preparing a fixed bank of interior wall cohesive interfaces ...", flush=True)
+        gravity_baseline_dir = run_dir / "gravity_only_elastic_screening"
+        print("[2/4] Building the gravity-only <= 1 Pa candidate inventory ...", flush=True)
+        gravity_only_screening.run(
+            baseline.resolve(), gravity_baseline_dir, time_limit_s=time_limit_s, runtime="wsl")
+        gravity_screening_dir = run_dir / "screening_gravity_only"
+        automatic_preparation.run(
+            config, model, gravity_baseline_dir, gravity_screening_dir, job_id=job_id,
+            relative_tolerance=relative_tolerance, candidate_scope="all_overstressed",
+            selection_threshold_pa=1.0)
+        screening = automatic_preparation.merge_screenings(
+            screening_dir, gravity_screening_dir)
+        print("[3/4] Preparing a fixed bank of interior wall cohesive interfaces ...", flush=True)
         zero_tension_tolerance_pa = residual_target_tensile_stress_pa(submitted)
         growth_warning = None
-        print("[2/3] Preparing cohesive round 1 ...", flush=True)
+        print("[3/4] Preparing cohesive round 1 ...", flush=True)
         candidates_dir = run_dir / "prepared_candidates_1"
         preparation = automatic_preparation.run(
             config, model, baseline, candidates_dir, job_id=job_id,
@@ -64,10 +76,21 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         manifest["candidate_faces"] = int(preparation["candidate_faces"])
         manifest["adaptive_round"] = 1
         write_json(run_dir / "manifest.json", manifest)
-        print("[3/3] Solving the load ramp and history-preserving activation rounds ...", flush=True)
+        print("[4/4] Solving cracked baseline, preload and history-preserving increments ...", flush=True)
         round_started = time.monotonic()
         report = automatic_cohesive.run(
             baseline.resolve(), candidates_dir.resolve(), final_round_dir.resolve(), time_limit_s)
+        cracked_baseline = report.get("cracked_baseline") or {}
+        if (
+            cracked_baseline.get("status") != "completed"
+            or not math.isfinite(
+                cracked_baseline.get("maximum_principal_tensile_stress_pa")
+            )
+            or cracked_baseline["maximum_principal_tensile_stress_pa"] > 1.0
+        ):
+            raise RuntimeError(
+                "Gravity cracked baseline did not reach the 1 Pa tensile target"
+            )
         growth_rows = report.get("growth_source_rows", [])
         full_load = math.isclose(report.get("reached_load_factor", 0.0), 1.0, rel_tol=0.0, abs_tol=1e-12)
         if report.get("loading_mode") == "reservoir_filling":
@@ -114,6 +137,7 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         else:
             stop_reason = "assessment_complete"
         report["adaptive_rounds_completed"] = manifest["adaptive_round"]
+        manifest["cracked_baseline"] = cracked_baseline
         report["iterations"] = iterations
         report["baseline_assessment"] = screening.get("residual_tension_assessment")
         report["stop_reason"] = stop_reason
@@ -153,7 +177,10 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         write_json(run_dir / REPORT_NAME, report)
         manifest["preload"] = report.get("preload")
         if (report.get("preload") or {}).get("status") == "failed":
-            raise RuntimeError("Intact preload failed: " + report["preload"].get("message", "see solver log"))
+            raise RuntimeError(
+                "Cracked-state preload failed: "
+                + report["preload"].get("message", "see solver log")
+            )
         if report.get("resource_failure") is not None:
             manifest["resource_failure"] = report["resource_failure"]
             raise RuntimeError("Code_Aster resource limit: " + report["resource_failure"]["message"])

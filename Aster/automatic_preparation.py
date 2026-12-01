@@ -29,6 +29,49 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def merge_screenings(design: Path, gravity: Path) -> dict:
+    design_path = design / "screening.json"
+    gravity_path = gravity / "screening.json"
+    design_result = json.loads(design_path.read_text(encoding="utf-8"))
+    gravity_result = json.loads(gravity_path.read_text(encoding="utf-8"))
+    design_rows = np.asarray(
+        design_result.get("selection", {}).get("selected_source_rows", ()),
+        dtype=np.int64,
+    )
+    gravity_rows = np.asarray(
+        gravity_result.get("selection", {}).get("selected_source_rows", ()),
+        dtype=np.int64,
+    )
+    selected = np.union1d(design_rows, gravity_rows)
+    design_result["selection"] = {
+        **design_result.get("selection", {}),
+        "rule": (
+            "union of configured design-load wall candidates and gravity-only "
+            "cells above 1 Pa principal tensile stress"
+        ),
+        "selected_source_rows": selected.tolist(),
+        "selected_cells": int(len(selected)),
+        "design_load_selected_cells": int(len(design_rows)),
+        "gravity_only_selected_cells": int(len(gravity_rows)),
+    }
+    design_result["gravity_only_screening"] = {
+        "threshold_pa": 1.0,
+        "selected_source_rows": gravity_rows.tolist(),
+        "selected_cells": int(len(gravity_rows)),
+        "maximum_principal_tensile_stress_pa":
+            gravity_result["maximum_principal_tensile_stress_pa"],
+        "peak_location_m": gravity_result["peak_location_m"],
+    }
+    write_json(design_path, design_result)
+    manifest_path = design / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["screening_sha256"] = file_hash(design_path)
+    manifest["gravity_screening_manifest"] = str((gravity / "manifest.json").resolve())
+    manifest["gravity_screening_sha256"] = file_hash(gravity_path)
+    write_json(manifest_path, manifest)
+    return design_result
+
+
 def baseline_inventory(baseline: Path, configuration: Path, model: Path):
     config = json.loads(configuration.read_text(encoding="utf-8"))
     manifest = json.loads((baseline / "mesh_manifest.json").read_text(encoding="utf-8"))
@@ -77,7 +120,13 @@ def baseline_inventory(baseline: Path, configuration: Path, model: Path):
 
 def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
         job_id: str, relative_tolerance: float, screening: Path | None = None,
-        candidate_scope: str = "configured", continuation: bool = False) -> dict:
+        candidate_scope: str = "configured", continuation: bool = False,
+        selection_threshold_pa: float | None = None) -> dict:
+    if (
+        selection_threshold_pa is not None
+        and (not np.isfinite(selection_threshold_pa) or selection_threshold_pa < 0)
+    ):
+        raise ValueError("Selection threshold must be finite and nonnegative")
     if not job_id.strip():
         raise ValueError("An explicit source job ID is required")
     output.mkdir(parents=True, exist_ok=False)
@@ -98,7 +147,7 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
             return _run_mixed_native(
                 configuration, baseline, output, manifest, config, job_id,
                 relative_tolerance, candidate_scope, continuation, hashes,
-                screening,
+                screening, selection_threshold_pa,
             )
         concrete = config["material"]["concrete"]
         target = residual_target_tensile_stress_pa(config)
@@ -370,6 +419,7 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
                         "adaptive_rounds", 1)),
                     "target_pa": residual_target_tensile_stress_pa(config),
+                    "cracked_baseline_target_pa": 1.0,
                     "initial_active_faces": int(continuation_arrays["continuation_active_faces"].sum()),
                     "fixed_bank_cell_rings": 1,
                     "scope": "initially overstressed wall cells plus one vertex-neighbour halo",
@@ -432,7 +482,7 @@ def _run_mixed_native(
     configuration: Path, baseline: Path, output: Path, manifest: dict,
     config: dict, job_id: str, relative_tolerance: float,
     candidate_scope: str, continuation: bool, hashes: dict,
-    screening: Path | None,
+    screening: Path | None, selection_threshold_pa: float | None,
 ) -> dict:
     from Aster.mixed_topology import mixed_native_screening, split_mixed_wall_faces
 
@@ -465,7 +515,11 @@ def _run_mixed_native(
             or displacement.shape != coordinates.shape):
         raise ValueError("Mixed wall stress, rows and displacement do not match")
     concrete = config["material"]["concrete"]
-    target = residual_target_tensile_stress_pa(config)
+    target = (
+        float(selection_threshold_pa)
+        if selection_threshold_pa is not None
+        else residual_target_tensile_stress_pa(config)
+    )
     result = mixed_native_screening(
         arrays, stress, rows, float(concrete["tensile_strength_pa"]),
         relative_tolerance=relative_tolerance,
@@ -596,6 +650,7 @@ def _run_mixed_native(
             "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
                 "adaptive_rounds", 1)),
             "target_pa": target,
+            "cracked_baseline_target_pa": 1.0,
             "initial_active_faces": int(active_faces.sum()),
             "fixed_bank_cell_rings": 1 if continuation else 0,
             "scope": "overstressed wall cells plus one vertex-neighbour halo",

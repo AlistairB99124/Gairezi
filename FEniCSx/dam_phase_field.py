@@ -114,7 +114,7 @@ def solve(
     gravity = ufl.as_vector((0.0, 0.0, density * loads.gravity_z_m_s2))
     z = ufl.SpatialCoordinate(domain)[2]
     normal = ufl.FacetNormal(domain)
-    pressure_gradient = loads.water_density_kg_m3 * abs(loads.gravity_z_m_s2)
+    pressure_gradient = loads.water_pressure_gradient_pa_per_m
     minimum_elevation = (structure.concrete_minimum_z if three_body else
                          float(domain.comm.allreduce(domain.geometry.x[:, 2].min(), op=MPI.MIN)))
     tailwater_elevation = minimum_elevation + loads.tailwater_head_m

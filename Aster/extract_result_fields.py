@@ -132,6 +132,7 @@ def export_stress_vtu(
 
 
 def extract(result_med_path: Path, out_path: Path) -> dict:
+    print("Extracting mesh and nodal result fields...", flush=True)
     mesh_names = ml.GetMeshNames(str(result_med_path))
     if not mesh_names:
         raise RuntimeError(f"{result_med_path} contains no mesh")
@@ -139,6 +140,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
 
     depl = ml.ReadFieldNode(str(result_med_path), mesh_name, 0, RESULT_NAME_PREFIX + "DEPL", 1, 1)
     sigm = ml.ReadFieldNode(str(result_med_path), mesh_name, 0, RESULT_NAME_PREFIX + "SIGM_NOEU", 1, 1)
+    print("Restricting result fields to concrete groups...", flush=True)
     mesh_arrays_path = result_med_path.parent.parent / "three_body_mesh_arrays.npz"
     if mesh_arrays_path.is_file():
         with np.load(mesh_arrays_path) as arrays:
@@ -192,7 +194,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
             med_mesh.getGroupArr(0, "FOUNDATION").toNumPyArray(), dtype=np.int64
         )
         cell_ids = np.concatenate((
-            wall_cell_ids, wall_tetra_cell_ids, foundation_cell_ids
+            wall_cell_ids, wall_tetra_cell_ids, foundation_cell_ids,
         ))
         geometry_ids = np.concatenate((
             np.ones(len(wall_cell_ids), dtype=np.int64),
@@ -220,6 +222,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
     # have coincident nodes with different stresses.
     depl = depl[cell_ids.tolist()]
     sigm = sigm[cell_ids.tolist()]
+    print("Checking concrete result topology...", flush=True)
     points = np.array(depl.getMesh().getCoords().toNumPyArray(), dtype=np.float64)
     displacement = np.array(depl.getArray().toNumPyArray(), dtype=np.float64)
     sigm_points = np.array(sigm.getMesh().getCoords().toNumPyArray(), dtype=np.float64)
@@ -236,9 +239,8 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
             f"displacement={displacement.shape}, stress={stress.shape}",
         )
 
-    result_vtu_path = export_stress_vtu(
-        sigm, out_path.parent / "result_stress.vtu", geometry_ids,
-    )
+    result_vtu_path = out_path.parent / "result_stress.vtu"
+    print("Mapping extracted concrete topology to source arrays...", flush=True)
     extra = {}
     if mesh_arrays_path.is_file():
         with np.load(mesh_arrays_path) as arrays:
@@ -253,49 +255,58 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                         np.asarray(packed[start + 1:end], dtype=np.int64)
                         for start, end in zip(offsets[:-1], offsets[1:])
                     ]
-                    catalog = []
+                    catalog_blocks = []
                     for category, key, body in (
                         ("wall_hex", "hexa8_wall", 1),
                         ("wall_tet", "tetra4_wall", 1),
                         ("foundation_hex", "hexa8_foundation", 3),
                         ("foundation_tet", "tetra4_foundation", 3),
                     ):
-                        for local, cell in enumerate(
-                            np.asarray(arrays.get(
-                                key, np.empty((0, 8 if "hex" in key else 4),
-                                               dtype=np.int64)
-                            ), dtype=np.int64)
-                        ):
-                            catalog.append((
-                                category, local, body,
-                                np.asarray(cell, dtype=np.int64),
-                            ))
-                    coordinate_lookup = {}
-                    for entry in catalog:
-                        key = tuple(sorted(tuple(
-                            np.round(point, 8)
-                        ) for point in arrays["nodes"][entry[3]]))
-                        coordinate_lookup.setdefault(key, []).append(entry)
+                        source = np.asarray(arrays.get(
+                            key, np.empty((0, 8 if "hex" in key else 4),
+                                           dtype=np.int64)
+                        ), dtype=np.int64)
+                        catalog_blocks.append((category, body, source))
+
+                    def coordinate_sets(node_sets: np.ndarray) -> np.ndarray:
+                        values = np.ascontiguousarray(
+                            np.round(node_sets, 8), dtype=np.float64
+                        )
+                        keys = values.view(
+                            np.dtype((np.void, values.dtype.itemsize * 3))
+                        ).reshape(values.shape[:2])
+                        return np.sort(keys, axis=1)
+
                     matched = []
-                    for actual in result_cells:
-                        key = tuple(sorted(tuple(
-                            np.round(point, 8)
-                        ) for point in points[actual]))
-                        candidates = coordinate_lookup.get(key, ())
-                        if len(candidates) != 1:
+                    offset = 0
+                    for category, body, source in catalog_blocks:
+                        if not len(source):
+                            continue
+                        end = offset + len(source)
+                        actual = np.asarray(result_cells[offset:end], dtype=np.int64)
+                        if actual.shape != source.shape:
                             raise RuntimeError(
-                                "Mixed concrete result cell cannot be matched "
-                                "uniquely to exported source topology"
+                                "Mixed concrete result cell block differs "
+                                f"from {category} source topology"
                             )
-                        matched.append(candidates[0])
-                    if len(matched) != len(catalog):
-                        raise RuntimeError(
-                            "Mixed concrete result cell inventory differs from source"
+                        if not np.array_equal(
+                            coordinate_sets(points[actual]),
+                            coordinate_sets(np.asarray(arrays["nodes"])[source]),
+                        ):
+                            raise RuntimeError(
+                                "Mixed concrete result cell block cannot be "
+                                f"matched to {category} source topology"
+                            )
+                        matched.extend(
+                            (category, local, body, cell)
+                            for local, cell in enumerate(source)
                         )
-                    if len({(entry[0], entry[1]) for entry in matched}) != len(matched):
+                        offset = end
+                    if offset != len(result_cells):
                         raise RuntimeError(
-                            "Mixed concrete result contains duplicate source cells"
+                            "Mixed concrete result contains unexpected cells"
                         )
+                    print(f"Matched {len(matched)} concrete cells.", flush=True)
                     source_cells = [entry[3] for entry in matched]
                     cell_bodies = np.asarray([entry[2] for entry in matched], dtype=np.int64)
                     if (len(result_cells) != len(source_cells)
@@ -314,33 +325,83 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                     raise RuntimeError("Concrete result topology differs from exported source")
                 mapped = np.full(len(points), -1, dtype=np.int64)
                 if native_wall:
-                    for actual, expected in zip(result_cells, source_cells):
-                        expected_array = np.asarray(expected, dtype=np.int64)
-                        mapped[actual] = arrays["source_node_ids"][expected_array]
+                    offset = 0
+                    for _, _, source in catalog_blocks:
+                        if not len(source):
+                            continue
+                        end = offset + len(source)
+                        actual = np.asarray(
+                            result_cells[offset:end], dtype=np.int64
+                        )
+                        np.testing.assert_allclose(
+                            points[actual],
+                            np.asarray(arrays["nodes"])[source],
+                            rtol=0.,
+                            atol=1e-9,
+                        )
+                        mapped[actual] = np.asarray(
+                            arrays["source_node_ids"]
+                        )[source]
+                        offset = end
                 else:
                     mapped[cells.ravel()] = arrays["source_node_ids"][source_cells].ravel()
-                if native_wall and any(
-                    not np.array_equal(mapped[actual],
-                                       arrays["source_node_ids"][np.asarray(expected)])
-                    for actual, expected in zip(result_cells, source_cells)
-                ):
-                    raise RuntimeError("Result node identity is inconsistent")
                 if not native_wall and not np.array_equal(
                     mapped[cells], arrays["source_node_ids"][source_cells]
                 ):
                     raise RuntimeError("Result node identity is inconsistent")
-                if native_wall:
-                    for actual, expected in zip(result_cells, source_cells):
-                        np.testing.assert_allclose(
-                            points[actual], arrays["nodes"][np.asarray(expected)],
-                            rtol=0., atol=1e-9,
-                        )
-                else:
+                if not native_wall:
                     np.testing.assert_allclose(
                         points[cells], arrays["nodes"][source_cells], rtol=0., atol=1e-9)
+                if native_wall:
+                    extra["vtu_hexa8"] = np.asarray(
+                        [actual for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 8],
+                        dtype=np.int64,
+                    ).reshape(-1, 8)
+                    extra["vtu_hexa8_geometry_ids"] = np.asarray(
+                        [entry[2] for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 8],
+                        dtype=np.int64,
+                    )
+                    extra["vtu_tetra4"] = np.asarray(
+                        [actual for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 4],
+                        dtype=np.int64,
+                    ).reshape(-1, 4)
+                    extra["vtu_tetra4_geometry_ids"] = np.asarray(
+                        [entry[2] for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 4],
+                        dtype=np.int64,
+                    )
+                else:
+                    extra["vtu_tetra4"] = np.asarray(cells, dtype=np.int64)
+                    extra["vtu_tetra4_geometry_ids"] = np.asarray(
+                        cell_bodies, dtype=np.int64
+                    )
                 extra["source_node_ids"] = mapped
+                contact = np.asarray(
+                    arrays.get("tri3_wall_foundation_contact",
+                               np.empty((0, 3), dtype=np.int64)),
+                    dtype=np.int64,
+                )
+                if len(contact):
+                    coordinate_index = {
+                        tuple(np.round(point, 8)): index
+                        for index, point in enumerate(points)
+                    }
+                    extra["vtu_contact"] = np.asarray([
+                        [coordinate_index[tuple(np.round(
+                            arrays["nodes"][node_id], 8
+                        ))] for node_id in triangle]
+                        for triangle in contact
+                    ], dtype=np.int64)
+                    extra["vtu_contact_geometry_ids"] = np.full(
+                        len(contact), 17, dtype=np.int64
+                    )
+                print("Mapped concrete source node identities.", flush=True)
+                concrete_bodies = (1, 3)
                 for body in (
-                    (1, 3)
+                    concrete_bodies
                     if native_wall or native_hexa_foundation
                     else (1,) if mode == "elastic_layer"
                     else (1, 3)
@@ -351,18 +412,14 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                             node for cell, owner in zip(result_cells, cell_bodies)
                             if owner == body for node in cell
                         ]
-                        mask[np.unique(node_ids)] = True
+                        if node_ids:
+                            mask[np.unique(np.asarray(
+                                node_ids, dtype=np.int64
+                            ))] = True
                     else:
                         mask[np.unique(cells[cell_bodies == body])] = True
                     extra[f"body_{body}_mask"] = mask
                 if native_wall:
-                    def cell_tensor(cell):
-                            six = stress[cell].mean(axis=0)
-                            return np.array((
-                                (six[0], six[3], six[4]),
-                                (six[3], six[1], six[5]),
-                                (six[4], six[5], six[2]),
-                            ))
                     sizes = {
                         "wall_hex": len(arrays["hexa8_wall"]),
                         "wall_tet": len(arrays.get("tetra4_wall", ())),
@@ -371,9 +428,17 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                         name: np.empty((count, 3, 3), dtype=float)
                         for name, count in sizes.items()
                     }
-                    for cell, entry in zip(result_cells, matched):
-                        if entry[0] in tensors:
-                            tensors[entry[0]][entry[1]] = cell_tensor(cell)
+                    for name, count in sizes.items():
+                        if not count:
+                            continue
+                        start = 0 if name == "wall_hex" else sizes["wall_hex"]
+                        block = np.asarray(
+                            result_cells[start:start + count], dtype=np.int64
+                        )
+                        six = stress[block].mean(axis=1)
+                        tensors[name][:, 0, :] = six[:, [0, 3, 4]]
+                        tensors[name][:, 1, :] = six[:, [3, 1, 5]]
+                        tensors[name][:, 2, :] = six[:, [4, 5, 2]]
                     extra["wall_cell_stress_pa"] = tensors["wall_hex"]
                     extra["wall_tetra_cell_stress_pa"] = tensors["wall_tet"]
                     extra["crackable_cell_stress_pa"] = np.concatenate((
@@ -393,6 +458,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
         reporting_scope=scope,
         **extra,
     )
+    print("Extraction complete.", flush=True)
     return {
         "mesh_name": mesh_name,
         "node_count": int(len(points)),

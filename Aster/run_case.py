@@ -305,11 +305,13 @@ def extract_result_fields(launcher_path: str, result_med_path: Path, run_dir: Pa
         check=False,
     )
     vtu_path = run_dir / "result_stress.vtu"
-    if completed.returncode != 0 or not out_path.is_file() or not vtu_path.is_file():
+    if completed.returncode != 0 or not out_path.is_file():
         raise RuntimeError(
             f"result field extraction failed (code {completed.returncode}):\n"
             f"stdout: {completed.stdout}\nstderr: {completed.stderr}"
         )
+    from Aster.export_extracted_result_vtu import export as export_result_vtu
+    export_result_vtu(out_path, vtu_path)
     return out_path
 
 
@@ -618,8 +620,10 @@ def run_wsl_case(case_path: Path, output_dir: Path, mesh_dir: Path, arrays_filen
         (run_dir / "extraction.log").write_text(extracted.stdout + extracted.stderr, encoding="utf-8")
         if extracted.returncode in (124, 137):
             raise subprocess.TimeoutExpired(extracted.args, RESULT_EXTRACT_TIMEOUT_S)
-        if extracted.returncode != 0 or not fields_path.is_file() or not (run_dir / "result_stress.vtu").is_file():
+        if extracted.returncode != 0 or not fields_path.is_file():
             raise RuntimeError("WSL Aster field extraction failed; see run/extraction.log")
+        from Aster.export_extracted_result_vtu import export as export_result_vtu
+        export_result_vtu(fields_path, run_dir / "result_stress.vtu")
         manifest.update(status="completed", result_med_path=str(result_med.resolve()),
                         result_fields_path=str(fields_path.resolve()),
                         result_vtu_path=str((run_dir / "result_stress.vtu").resolve()))

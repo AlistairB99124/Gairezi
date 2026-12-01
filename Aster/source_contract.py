@@ -66,7 +66,9 @@ def audit_source_materials(source_mesh: Path) -> dict:
     if reduced:
         diagnostic = json.loads((model / "diagnostic.json").read_text(encoding="utf-8"))
         solver_ids = diagnostic["solver_body_ids"]
-        if solver_ids.get("wall") != 1 or set(solver_ids) - {"wall", "foundation", "mortar_fill"}:
+        if solver_ids.get("wall") != 1 or set(solver_ids) - {
+            "wall", "foundation", "mortar_fill"
+        }:
             raise ValueError("Invalid reduced concrete solver body mapping")
         mortar = "mortar_fill" in solver_ids
         if mortar and (solver_ids.get("foundation") != 2 or solver_ids["mortar_fill"] != 3
@@ -119,7 +121,7 @@ def saved_pressures(blocks: dict[int, str]) -> tuple[dict, float]:
         if match is None or float(match[2]) != float(match[3]):
             raise ValueError(f"Unsupported saved hydrostatic law for {name}")
         gradient, surface = float(match[1]), float(match[2])
-        if not np.isfinite([gradient, surface]).all() or gradient <= 0.:
+        if not np.isfinite([gradient, surface]).all() or gradient < 0.:
             raise ValueError(f"Invalid saved hydrostatic law for {name}")
         pressures[name] = {"gradient_pa_per_m": gradient, "surface_z_m": surface}
     crest = next((b for b in blocks.values() if 'Name = "CrestOverflowSurcharge"' in b), None)

@@ -31,7 +31,7 @@ def render(comm: str, loading: dict, strength_pa: float, selection_enabled: bool
         f"reservoir_loading = {loading!r}\n"
         f"reservoir_strength = {strength_pa!r}\n"
         f"reservoir_selection_enabled = {selection_enabled!r}\n"
-        + INITIALISE + PRELOAD + SOLVE + collection + activation_runtime()
+        + INITIALISE + CRACKED_BASELINE + PRELOAD + SOLVE + collection + activation_runtime()
         + "\n    target_index += 1\n\n"
     ) + comm[end:]
     # Only the new mode removes proportional multipliers. Supports/ties stay unchanged.
@@ -131,8 +131,6 @@ tail_entries = force_entries(pressure.forces(
     reservoir_loading['tailwater_surface_z_m'], ('tri3_downstream',)))
 tail_load = (AFFE_CHAR_MECA(MODELE=MODELE, FORCE_NODALE=tuple(_F(**e) for e in tail_entries))
              if tail_entries else None)
-if tail_load is not None:
-    BASE_EXCIT += (_F(CHARGE=tail_load),)
 continuation_active[:] = False
 history['water_depth_m'] = []
 history['water_surface_z_m'] = []
@@ -142,6 +140,11 @@ status['preload'] = dict(status='pending', loading_mode='reservoir_filling',
                         water_depth_m=accepted_depth, water_surface_z_m=reference_z + accepted_depth,
                         crest_surcharge_pa=reservoir_loading['gradient_pa_per_m'] * max(
                             reference_z + accepted_depth - reservoir_loading['crest_z_m'], 0.))
+status['cracked_baseline'] = dict(
+    status='pending', load_scope='gravity_only', target_tensile_stress_pa=1.0)
+cracked_baseline_target_pa = float(
+    continuation_settings.get('cracked_baseline_target_pa',
+                              continuation_settings['target_pa']))
 RESU = None
 reached = 0.
 target = 1.
@@ -204,37 +207,178 @@ def release_loads(concepts):
 '''
 
 
+CRACKED_BASELINE = '''
+status['phase'] = 'cracked_baseline'
+status['cracked_baseline'].update(status='running', started_at=time.time())
+save()
+try:
+    gravity_ramp = DEFI_FONCTION(
+        NOM_PARA='INST', VALE=(-2., 0., -1., 1.), PROL_DROITE='CONSTANT')
+    closed = activation_load()
+    gravity_charges = [globals()[name] for name in ('GRAVITE', 'CONDENSED_GRAVITY')
+                       if name in globals()]
+    gravity_excit = tuple(
+        _F(**dict(entry, FONC_MULT=gravity_ramp))
+        if entry['CHARGE'] in gravity_charges else entry
+        for entry in closed)
+    RESU = STAT_NON_LINE(**reservoir_options(gravity_excit, -2., -1.))
+    cracked_instant = -1.
+    cracked_round = 0
+    cracked_rows = []
+    accepted_damage_gauss = None
+    accepted_dissipation_gauss = None
+    while True:
+        cracked_last = RESU.getLastIndex()
+        cracked_displacement = nodal_displacement(RESU.getField('DEPL', cracked_last))
+        cracked_vari = RESU.getField('VARI_ELGA', cracked_last)
+        cracked_damage = joint_gauss(cracked_vari, 'V3')[0]
+        cracked_dissipation = joint_gauss(cracked_vari, 'V5')[0]
+        cracked_stress = (
+            native_crackable_tensors(
+                RESU.getField('SIEF_ELGA', cracked_last),
+                list(MAIL.getCells('WALL')),
+                list(MAIL.getCells('WALL_TETRA')))
+            if continuation_arrays.get('mixed_joints')
+            else native_wall_tensors(
+                RESU.getField('SIEF_ELGA', cracked_last),
+                list(MAIL.getCells('WALL')))
+            if 'hexa8_wall' in continuation_arrays else
+            None
+        )
+        if continuation_arrays.get('mixed_joints'):
+            cracked_assessment, eligible = assess_mixed_round(
+                continuation_arrays, cracked_displacement,
+                continuation_arrays['continuation_face_owners'],
+                continuation_active, cracked_baseline_target_pa, cracked_stress)
+        else:
+            cracked_assessment, eligible = assess_round(
+                continuation_arrays['nodes'], continuation_arrays['tetra4_concrete'],
+                continuation_arrays['concrete_body_ids'] == 1, cracked_displacement,
+                continuation_arrays['continuation_face_owners'], continuation_active,
+                cracked_baseline_target_pa, continuation_settings['youngs_modulus_pa'],
+                continuation_settings['poissons_ratio'], cracked_stress)
+        row = {
+            'iteration': cracked_round + 1,
+            'active_faces': int(continuation_active.sum()),
+            'new_eligible_faces': int(eligible.sum()),
+            'maximum_principal_tensile_stress_pa':
+                cracked_assessment['maximum_principal_tensile_stress_pa'],
+            'accepted': True,
+        }
+        cracked_rows.append(row)
+        if (accepted_damage_gauss is not None and (
+                np.any(cracked_damage < accepted_damage_gauss - 1.e-9)
+                or np.any(cracked_dissipation < accepted_dissipation_gauss - 1.e-9))):
+            raise RuntimeError(
+                'Gravity cracked-baseline history decreased at a retained integration point')
+        accepted_damage_gauss = cracked_damage.copy()
+        accepted_dissipation_gauss = cracked_dissipation.copy()
+        if cracked_assessment['maximum_principal_tensile_stress_pa'] <= cracked_baseline_target_pa:
+            break
+        if cracked_round >= continuation_settings['maximum_rounds']:
+            raise RuntimeError(
+                'Gravity cracked baseline exceeded its activation round limit '
+                f'with {int(eligible.sum())} eligible faces remaining')
+        if not eligible.any():
+            raise RuntimeError(
+                'Gravity cracked baseline has no eligible fixed-bank facet, '
+                f'but wall tension remains {cracked_assessment["maximum_principal_tensile_stress_pa"]:.6g} Pa')
+        selected = eligible.copy()
+        continuation_active |= selected
+        previous = RESU
+        next_instant = cracked_instant + 1.
+        trial = STAT_NON_LINE(**reservoir_options(
+            activation_load(), cracked_instant, next_instant, previous))
+        RESU = trial
+        DETRUIRE(CONCEPT=_F(NOM=previous))
+        cracked_instant = next_instant
+        cracked_round += 1
+    cracked_folder = Path(STEPS_PATH).parent / 'cracked_baseline'
+    cracked_jump = joint_gauss(cracked_vari, 'V7')[0]
+    with root_archive_write() as writer:
+        if writer:
+            cracked_folder.mkdir(exist_ok=False)
+            np.savez(
+                cracked_folder / 'accepted_state.npz',
+                displacement_m=cracked_displacement,
+                active_faces=continuation_active,
+                damage_state_gauss=cracked_damage,
+                dissipated_energy_gauss=cracked_dissipation,
+                normal_jump_gauss=cracked_jump,
+                wall_cell_stress_pa=(
+                    cracked_stress if cracked_stress is not None
+                    else np.empty((0, 3, 3))))
+    DEFI_FICHIER(ACTION='ASSOCIER', UNITE=92,
+                 FICHIER=str(cracked_folder / 'accepted_result.med'))
+    IMPR_RESU(FORMAT='MED', UNITE=92, RESU=_F(
+        RESULTAT=RESU, INST=cracked_instant,
+        NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
+    DEFI_FICHIER(ACTION='LIBERER', UNITE=92)
+    cracked_report = dict(
+        status='completed', load_scope='gravity_only',
+        target_tensile_stress_pa=cracked_baseline_target_pa,
+        maximum_principal_tensile_stress_pa=
+            cracked_assessment['maximum_principal_tensile_stress_pa'],
+        active_faces=int(continuation_active.sum()),
+        solver_instant=cracked_instant, result_directory=str(cracked_folder),
+        finished_at=time.time(), rounds=cracked_rows)
+    status['cracked_baseline'] = cracked_report
+    with root_archive_write() as writer:
+        if writer:
+            with open(cracked_folder / 'manifest.json', 'w', encoding='utf-8') as stream:
+                json.dump(cracked_report, stream, indent=2)
+    release_loads([gravity_ramp])
+    if tail_load is not None:
+        BASE_EXCIT += (_F(CHARGE=tail_load),)
+    save()
+except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError) as error:
+    detail = str(error).strip() or type(error).__name__
+    status['cracked_baseline'].update(
+        status='failed', message=detail, finished_at=time.time())
+    stop_for_resource_failure(error)
+    save({'status': 'failed', 'message': 'Gravity cracked baseline failed: ' + detail})
+'''
+
+
 PRELOAD = '''
+if status['status'] != 'running':
+    raise RuntimeError(status.get('message') or 'Cracked baseline was not accepted')
 status['phase'] = 'preload'
 status['preload'].update(status='running', started_at=time.time())
 save()
 try:
-    weight_ramp = DEFI_FONCTION(NOM_PARA='INST', VALE=(-2., 0., -1., 1.),
-                               PROL_DROITE='CONSTANT')
-    closed = activation_load()
-    weight_charges = [globals()[name] for name in ('GRAVITE', 'CONDENSED_GRAVITY')
-                      if name in globals()]
-    if tail_load is not None:
-        weight_charges.append(tail_load)
-    weight_excit = tuple(_F(**dict(entry, FONC_MULT=weight_ramp))
-                         if entry['CHARGE'] in weight_charges else entry
-                         for entry in closed)
-    weight = STAT_NON_LINE(**reservoir_options(weight_excit, -2., -1.))
-    release_loads([weight_ramp])
     starting_forces = pressure.forces(reference_z + accepted_depth,
                                      ('tri3_upstream', 'tri3_crest'))
     preload_excit, preload_loads = reservoir_excit(
-        np.zeros_like(starting_forces), starting_forces, -1., 0.)
-    RESU = STAT_NON_LINE(**reservoir_options(preload_excit, -1., 0., weight))
-    DETRUIRE(CONCEPT=_F(NOM=weight))
+        np.zeros_like(starting_forces), starting_forces,
+        cracked_instant, cracked_instant + 1.)
+    previous = RESU
+    RESU = STAT_NON_LINE(**reservoir_options(
+        preload_excit, cracked_instant, cracked_instant + 1., previous))
+    DETRUIRE(CONCEPT=_F(NOM=previous))
     release_loads(preload_loads)
     preload_last = RESU.getLastIndex()
     preload_vari = RESU.getField('VARI_ELGA', preload_last)
     preload_damage = joint_gauss(preload_vari, 'V3')[0]
     preload_dissipation = joint_gauss(preload_vari, 'V5')[0]
     preload_jump = joint_gauss(preload_vari, 'V7')[0]
-    if np.any(preload_damage > 1.e-9) or np.any(np.abs(preload_jump) > 1.e-12):
-        raise RuntimeError('Closed-bank preload unexpectedly damaged or opened a facet')
+    if len(preload_damage) == len(JOINT_PARENTS):
+        dormant_gauss = ~continuation_active[JOINT_PARENTS]
+    elif len(preload_damage) % len(JOINT_PARENTS) == 0:
+        dormant_gauss = np.repeat(
+            ~continuation_active[JOINT_PARENTS],
+            len(preload_damage) // len(JOINT_PARENTS))
+    else:
+        raise RuntimeError(
+            'Preload cohesive Gauss points do not map to candidate parent faces')
+    if (np.any(preload_damage[dormant_gauss] > 1.e-9)
+            or np.any(np.abs(preload_jump[dormant_gauss]) > 1.e-12)):
+        raise RuntimeError(
+            'Preload unexpectedly activated or opened a previously dormant facet')
+    if (np.any(preload_damage < cracked_damage - 1.e-9)
+            or np.any(preload_dissipation < cracked_dissipation - 1.e-9)):
+        raise RuntimeError(
+            'Cracked-state preload decreased accepted cohesive history')
     preload_displacement = nodal_displacement(RESU.getField('DEPL', preload_last))
     preload_native_stress = (
         native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),
@@ -256,23 +400,29 @@ try:
             continuation_arrays['continuation_face_owners'], continuation_active,
             continuation_settings['target_pa'], continuation_settings['youngs_modulus_pa'],
             continuation_settings['poissons_ratio'], preload_native_stress)
-    warnings = ['Intact preload assumes no earlier cracking; omitted fracture history is not simulated.']
+    warnings = []
     if preload_assessment['maximum_principal_tensile_stress_pa'] >= reservoir_strength:
-        warnings.append('Preload wall tension reaches material strength; earlier cracking may have occurred.')
+        warnings.append(
+            'Preloaded cracked wall still reaches material strength; '
+            'new facets will be evaluated only during incremental cracking.')
     folder = Path(STEPS_PATH).parent / 'preload'
     with root_archive_write() as writer:
         if writer:
             folder.mkdir(exist_ok=False)
             np.savez(folder / 'accepted_state.npz', displacement_m=preload_displacement,
+                     active_faces=continuation_active,
                      damage_state_gauss=preload_damage, dissipated_energy_gauss=preload_dissipation,
+                     normal_jump_gauss=preload_jump,
                      wall_cell_stress_pa=(
                          preload_native_stress
                          if preload_native_stress is not None else np.empty((0, 3, 3))))
     DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
-    IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=0.,
+    IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(
+              RESULTAT=RESU, INST=cracked_instant + 1.,
               NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
     DEFI_FICHIER(ACTION='LIBERER', UNITE=91)
-    status['preload'].update(status='completed', solver_instant=0., finished_at=time.time(),
+    status['preload'].update(status='completed', solver_instant=cracked_instant + 1.,
+                             parent='cracked_baseline', finished_at=time.time(),
                              residual_tension_assessment=preload_assessment, warnings=warnings,
                              maximum_damage=float(preload_damage.max()), result_directory=str(folder))
     with root_archive_write() as writer:
@@ -292,17 +442,22 @@ try:
                 continuation_settings['youngs_modulus_pa'],
                 continuation_settings['poissons_ratio'])
         )
-        continuation_active |= activation_batch(
-            eligible, continuation_arrays['continuation_face_owners'],
-            selection_stress, continuation_settings['maximum_rounds'])
+        eligible_at_preload = eligible.copy()
         status['initial_activation_faces'] = int(continuation_active.sum())
+        status['preload_new_eligible_faces'] = int(eligible_at_preload.sum())
+        status['preload_eligible_faces'] = np.flatnonzero(
+            eligible_at_preload).astype(int).tolist()
+        warnings.append(
+            f'Preload left {int(eligible_at_preload.sum())} dormant faces eligible; '
+            'activation is deferred to incremental cracking.')
     status['phase'] = 'cracking'
+    reached = cracked_instant + 1.
     save()
 except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError) as error:
     detail = str(error).strip() or type(error).__name__
     status['preload'].update(status='failed', message=detail, finished_at=time.time())
     stop_for_resource_failure(error)
-    save({'status': 'failed', 'message': 'Intact preload failed: ' + detail})
+    save({'status': 'failed', 'message': 'Cracked-state preload failed: ' + detail})
 
 target_index = 0
 level_round = 0

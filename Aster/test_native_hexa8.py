@@ -36,6 +36,44 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_orphan_outer_support_nodes_are_not_written_as_negative_med_ids(self):
+        from Aster.build_three_body_mesh_arrays import _retained_support
+
+        dense = np.array([0, 1, -1, 2], dtype=np.int64)
+        nodes = np.array([0, 2, 3], dtype=np.int64)
+        matrices = np.arange(27, dtype=float).reshape(3, 3, 3)
+
+        retained_nodes, retained_matrices = _retained_support(
+            dense, nodes, matrices
+        )
+
+        np.testing.assert_array_equal(retained_nodes, [0, 2])
+        np.testing.assert_array_equal(
+            retained_matrices, matrices[[0, 2]]
+        )
+
+    def test_weak_bedrock_pruning_removes_free_pin_nodes_but_keeps_protected_tips(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _prune_weakly_supported_free_nodes,
+        )
+        bedrock = np.array([
+            [0, 1, 2, 3],
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [5, 6, 8, 9],
+        ], dtype=np.int64)
+        concrete = np.empty((0, 1), dtype=np.int64)
+        protected = np.zeros(10, dtype=bool)
+        protected[[5, 6, 7, 8, 9]] = True
+
+        kept, dropped, retained = _prune_weakly_supported_free_nodes(
+            bedrock, concrete, protected, min_support=3, node_count=10
+        )
+
+        np.testing.assert_array_equal(kept, bedrock[2:])
+        np.testing.assert_array_equal(retained, [False, False, True, True])
+        self.assertEqual(dropped, 2)
+
     def test_mixed_wall_inventory_has_quad_and_tri_interfaces(self):
         arrays = two_hexes()
         arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
@@ -65,6 +103,20 @@ class NativeHexa8Tests(unittest.TestCase):
         np.testing.assert_array_equal(triangles, expected_triangles)
         np.testing.assert_array_equal(owners, expected_owners)
         self.assertNotIn("tetra4_riser", arrays)
+
+    def test_foundation_is_not_a_crackable_wall_cell(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
+        arrays["tetra4_foundation"] = np.array([[1, 5, 6, 8]])
+        arrays["nodes"] = np.vstack((
+            arrays["nodes"][:8],
+            np.array([[.5, .5, 2.]]),
+        ))
+
+        _, _, triangles, owners, _ = mixed_interior_faces(arrays)
+
+        self.assertEqual(triangles.shape, (0, 3))
+        self.assertEqual(owners.shape, (0, 2))
 
     def test_mixed_split_creates_quad_and_tri_joints(self):
         arrays = two_hexes()

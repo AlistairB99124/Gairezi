@@ -276,22 +276,32 @@ def hydrostatic_crack_pressure(config: dict, seed_face: str, z: float) -> dict:
     """
     loads = config["loads"]
     bed = min(float(row["height"]) for row in config["geometry"]["bedrock"]["contours"])
-    gradient = float(loads["water_density"]) * abs(float(loads["gravity"]))
+    gradient = (
+        float(loads["water_density"]) * abs(float(loads["gravity"]))
+        if loads.get("apply_hydraulic", True) else 0.0
+    )
     if seed_face == "upstream":
         surface = bed + float(loads["water_height"]) + float(loads["overflow_head"])
     elif seed_face == "downstream":
         surface = bed + float(loads["tailwater_head"])
     else:
         raise ValueError(f"Unknown crack seed face {seed_face!r}")
-    if not all(math.isfinite(value) for value in (gradient, surface, z)) or gradient <= 0:
+    apply_hydraulic = loads.get("apply_hydraulic", True)
+    if not all(math.isfinite(value) for value in (gradient, surface, z)) or (
+        apply_hydraulic and gradient <= 0
+    ):
         raise ValueError("Crack water pressure needs finite water density, gravity and levels")
     return {
         "pressure_pa": gradient * max(surface - z, 0.0),
         "water_surface_z_m": surface,
         "pressure_gradient_pa_per_m": gradient,
         "seed_face": seed_face,
-        "model": (f"hydrostatic {seed_face} water at the crack elevation, uniform over the "
-                  "seeded crack and ramped with the external water loads"),
+        "model": (
+            "hydraulic loading disabled; no crack-water pressure"
+            if not apply_hydraulic else
+            f"hydrostatic {seed_face} water at the crack elevation, uniform over the "
+            "seeded crack and ramped with the external water loads"
+        ),
     }
 
 

@@ -400,6 +400,36 @@ class SplitSpringTests(unittest.TestCase):
         self.assertEqual(len(arrays["nodes"]), 8)
         self.assertEqual(arrays["hexa8_foundation"].max(), 7)
 
+    def test_native_foundation_survives_bedrock_compaction(self):
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., -1.], [1., 0., -1.],
+                [1., 1., -1.], [0., 1., -1.],
+                [0., 0., 0.], [1., 0., 0.],
+                [1., 1., 0.], [0., 1., 0.],
+                [0., 0., -2.], [0., 0., 1.],
+            ]),
+            "hexa8_wall": np.empty((0, 8), dtype=np.int64),
+            "tetra4_foundation": np.asarray([[0, 1, 2, 3]], dtype=np.int64),
+            "tetra4_bedrock": np.asarray([[0, 1, 2, 8]], dtype=np.int64),
+            "source_cell_rows": np.asarray([10, 11, 12], dtype=np.int64),
+            "support_nodes": np.asarray([8], dtype=np.int64),
+            "support_matrices_n_per_m": np.eye(3)[None] * 99.,
+            "tri3_rock_bottom": np.asarray([[0, 1, 2]], dtype=np.int64),
+            "tri3_rock_sides": np.empty((0, 3), dtype=np.int64),
+            "poi1_rock_bottom_nodes": np.asarray([0, 1, 2], dtype=np.int64),
+        }
+
+        ac.limit_cracking_bedrock(
+            arrays, 0., {"x": 2., "y": 3., "z": 4.}
+        )
+
+        self.assertEqual(len(arrays["tetra4_foundation"]), 1)
+        self.assertGreaterEqual(arrays["tetra4_foundation"].max(), 0)
+        self.assertLess(
+            arrays["tetra4_foundation"].max(), len(arrays["nodes"])
+        )
+
     def test_limit_cracking_bedrock_supports_the_cut_surface(self):
         points = np.array([
             [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., -1.],
@@ -635,6 +665,30 @@ class CaseTests(unittest.TestCase):
         comm = ac.render_cohesive_comm(base, joint, [.5, 1.], Path("s.npz"), Path("s.json"))
         self.assertIn("_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm)
         compile(comm, "reduced.comm", "exec")
+
+    def test_cohesive_patch_accepts_foundation_concrete_assignment(self):
+        base = (ROOT / "Aster" / "cases" /
+                "01_three_body_baseline.comm").read_text(encoding="utf-8")
+        base = base.replace(
+            "_F(GROUP_MA='CONCRETE', MATER=CONCRETE_MAT)",
+            "_F(GROUP_MA=('WALL', 'FOUNDATION'), "
+            "MATER=CONCRETE_MAT)",
+        )
+        joint = {
+            "tensile_strength_pa": 8e5,
+            "fracture_energy_j_m2": 200.,
+            "pena_adherence": 1e-4,
+            "concrete_youngs_modulus_pa": 3e10,
+            "concrete_poissons_ratio": .2,
+        }
+
+        comm = ac.render_cohesive_comm(
+            base, joint, [.5, 1.], Path("s.npz"), Path("s.json")
+        )
+
+        self.assertIn(
+            "_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm
+        )
 
     def test_load_factors_follow_fenicsx(self):
         self.assertEqual(ac.load_factors({"load_factor": 1.0}), [0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
@@ -1335,7 +1389,12 @@ class AsterFixtureRun(unittest.TestCase):
             target=1e12, initial_active=False, reservoir_depths=[1.5, 2., 2.5, 3.])
         self.assertEqual(status["status"], "completed", status)
         self.assertEqual(status["preload"]["water_depth_m"], 1.5)
-        self.assertEqual(status["preload"]["maximum_damage"], 0.)
+        self.assertGreaterEqual(status["preload"]["maximum_damage"], 0.)
+        self.assertEqual(status["preload"]["parent"], "cracked_baseline")
+        self.assertEqual(status["cracked_baseline"]["status"], "completed")
+        self.assertLessEqual(
+            status["cracked_baseline"]["maximum_principal_tensile_stress_pa"],
+            1e12)
         report = ac.postprocess(root, root / "candidates", status)
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["reached_water_depth_m"], 3.)

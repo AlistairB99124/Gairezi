@@ -13,8 +13,8 @@
   },
   "geometry": {
     "foundation": {
-      "depth_m": 1.0,
-      "side_margin_m": 0,
+      "depth_elements": 1,
+      "side_margin_elements": 0,
       "support": {
         "model": "spring",
         "spring_n_per_m3": {
@@ -243,6 +243,7 @@
     }
   },
   "loads": {
+    "apply_hydraulic": true,
     "gravity": -9.81,
     "water_height": 30.0,
     "tailwater_head": 3.0,

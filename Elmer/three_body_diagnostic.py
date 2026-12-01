@@ -346,13 +346,12 @@ def prepare(
             "foundation_wedge_tetrahedra": foundation_wedge_tetra4_cells,
             "generated_hexa8_refinement_nodes": 0,
         }
-        if foundation.hexahedra is None or len(foundation.hexahedra) == 0:
-            raise ValueError("Production foundation must provide conforming HEXA8 cells")
+        if foundation.tetrahedra is None or len(foundation.tetrahedra) == 0:
+            raise ValueError("Production foundation must provide conforming TETRA4 cells")
         print(
-            f"      Native foundation preserved: "
-            f"{len(foundation.hexahedra):,} one-layer HEXA8 core cells; "
-            f"{foundation.report['construction_tetrahedra']:,} lower-wedge "
-            f"TETRA4 cells; "
+            f"      Foundation generated: "
+            f"{foundation.report['construction_tetrahedra']:,} TETRA4 cells "
+            f"across {foundation.report.get('foundation_courses_in_z', 1)} depth courses; "
             f"{foundation.report['off_wedge_bedrock_tetrahedra']:,} "
             "off-wedge cells reassigned to bedrock",
             flush=True,
@@ -817,7 +816,7 @@ def prepare(
                 geometry.get("locked_contact_oblique_faces", 0)
             ),
             "solver_cell_types": {
-                "wall": "HEXA8", "foundation": "HEXA8", "bedrock": "TETRA4",
+                "wall": "HEXA8", "foundation": "TETRA4", "bedrock": "TETRA4",
             },
         }
     else:

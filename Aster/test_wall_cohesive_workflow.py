@@ -73,9 +73,16 @@ class AdaptiveGrowthTests(unittest.TestCase):
                 "paraview": {"directory": str(output)},
                 "growth_source_rows": [],
                 "maximum_principal_tensile_stress_pa": 0.,
+                "cracked_baseline": {
+                    "status": "completed",
+                    "maximum_principal_tensile_stress_pa": .5,
+                },
             }, **result}
 
-        with patch.object(workflow.automatic_preparation, "run", side_effect=prepare), \
+        with patch.object(workflow.gravity_only_screening, "run"), \
+                patch.object(workflow.automatic_preparation, "merge_screenings",
+                             return_value={}), \
+                patch.object(workflow.automatic_preparation, "run", side_effect=prepare), \
                 patch.object(workflow.automatic_cohesive, "run", side_effect=solve) as native:
             manifest = workflow.run(config=config, model=model, baseline=root / "baseline",
                                     output=root / "output", job_id="fixture", time_limit_s=30)

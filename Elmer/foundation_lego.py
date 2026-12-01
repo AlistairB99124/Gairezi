@@ -9,7 +9,7 @@ import numpy as np
 from .foundation_trench import FoundationMesh
 from .graded_bedrock import audit_tetrahedral_boundary
 from .regions.model_groups import FOUNDATION_REGION_ID
-from .regions.tetrahedral import _CELL_FACES, split_face
+from .regions.tetrahedral import _CELL_FACES, split_cell, split_face
 
 _HEX_TETRAHEDRA = (
     (0, 1, 2, 6), (0, 2, 3, 6), (0, 4, 5, 6),
@@ -17,20 +17,44 @@ _HEX_TETRAHEDRA = (
 )
 
 
+def foundation_course_counts(settings: dict, size: float) -> tuple[int, int]:
+    """Resolve count controls, retaining metre-based job compatibility."""
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError("Wall element size must be finite and positive")
+    legacy_requested_depth = float(settings.get("depth_m", 0.))
+    legacy_requested_margin = float(settings.get("side_margin_m", 0.))
+    foundation_courses = int(settings.get(
+        "depth_elements",
+        max(1, math.floor(legacy_requested_depth / size + 1e-12)),
+    ))
+    margin_courses = int(settings.get(
+        "side_margin_elements",
+        max(0, round(legacy_requested_margin / size)),
+    ))
+    return foundation_courses, margin_courses
+
+
 def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
     from .model_config import wall_thickness_steps
 
     geometry = config["geometry"]
     settings, wall = geometry["foundation"], geometry["wall"]
-    requested_depth = float(settings["depth_m"])
-    requested_margin = float(settings["side_margin_m"])
+    legacy_requested_depth = float(settings.get("depth_m", 0.))
+    legacy_requested_margin = float(settings.get("side_margin_m", 0.))
     size = float(
         concrete.element_size_target_m
         if concrete.element_size_target_m is not None
         else geometry.get("_wall_lattice_size_m", geometry["global_element_size_m"])
     )
-    depth = max(size, round(requested_depth / size) * size)
-    margin = math.ceil((requested_margin - 1e-9) / size) * size
+    foundation_courses, margin_courses = foundation_course_counts(settings, size)
+    depth = foundation_courses * size
+    margin = margin_courses * size
+    requested_depth = (
+        depth if "depth_elements" in settings else legacy_requested_depth
+    )
+    requested_margin = (
+        margin if "side_margin_elements" in settings else legacy_requested_margin
+    )
     upstream = float(wall["upstream_radius_m"])
     width = max(value for _, value in wall_thickness_steps(wall)) + 2 * margin
     inner, outer = upstream + margin - width, upstream + margin
@@ -212,16 +236,19 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
     hexes: list[tuple[int, ...]] = []
     for column, top in enumerate(interval_tops):
         for radial in range(len(radii) - 1):
-            hexes.append((
-                grid(angles[column], radii[radial], top - depth),
-                grid(angles[column + 1], radii[radial], top - depth),
-                grid(angles[column + 1], radii[radial + 1], top - depth),
-                grid(angles[column], radii[radial + 1], top - depth),
-                grid(angles[column], radii[radial], top),
-                grid(angles[column + 1], radii[radial], top),
-                grid(angles[column + 1], radii[radial + 1], top),
-                grid(angles[column], radii[radial + 1], top),
-            ))
+            for course in range(foundation_courses):
+                lower_z = top - depth + course * size
+                upper_z = lower_z + size
+                hexes.append((
+                    grid(angles[column], radii[radial], lower_z),
+                    grid(angles[column + 1], radii[radial], lower_z),
+                    grid(angles[column + 1], radii[radial + 1], lower_z),
+                    grid(angles[column], radii[radial + 1], lower_z),
+                    grid(angles[column], radii[radial], upper_z),
+                    grid(angles[column + 1], radii[radial], upper_z),
+                    grid(angles[column + 1], radii[radial + 1], upper_z),
+                    grid(angles[column], radii[radial + 1], upper_z),
+                ))
 
     overlap_hexes: list[tuple[int, ...]] = []
     for boundary, (left_top, right_top) in enumerate(
@@ -234,30 +261,40 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         overlap_column = boundary - 1 if left_top < right_top else boundary
         if overlap_column >= len(interval_tops):
             raise ValueError("LEGO riser overlap extends beyond the wall end")
-        if high - low > depth + 1e-7:
+        fill_courses = max(1, math.ceil((high - low) / size - 1e-12))
+        if high - low > fill_courses * size + 1e-7:
             raise ValueError(
-                "LEGO riser rise exceeds one wall element course: "
-                f"rise={high - low}, element_size={depth}"
+                "LEGO riser fill could not be quantized to wall courses: "
+                f"rise={high - low}, element_size={size}"
             )
         for radial in range(len(radii) - 1):
-            overlap_hexes.append((
-                grid(angles[overlap_column], radii[radial], low),
-                grid(angles[overlap_column + 1], radii[radial], low),
-                grid(angles[overlap_column + 1], radii[radial + 1], low),
-                grid(angles[overlap_column], radii[radial + 1], low),
-                grid(angles[overlap_column], radii[radial], high),
-                grid(angles[overlap_column + 1], radii[radial], high),
-                grid(angles[overlap_column + 1], radii[radial + 1], high),
-                grid(angles[overlap_column], radii[radial + 1], high),
-            ))
+            for course in range(fill_courses):
+                lower_z = low + course * size
+                upper_z = min(lower_z + size, high)
+                if upper_z - lower_z <= 1e-9:
+                    continue
+                overlap_hexes.append((
+                    grid(angles[overlap_column], radii[radial], lower_z),
+                    grid(angles[overlap_column + 1], radii[radial], lower_z),
+                    grid(angles[overlap_column + 1], radii[radial + 1], lower_z),
+                    grid(angles[overlap_column], radii[radial + 1], lower_z),
+                    grid(angles[overlap_column], radii[radial], upper_z),
+                    grid(angles[overlap_column + 1], radii[radial], upper_z),
+                    grid(angles[overlap_column + 1], radii[radial + 1], upper_z),
+                    grid(angles[overlap_column], radii[radial + 1], upper_z),
+                ))
 
     hexes.extend(overlap_hexes)
     point_array = np.asarray(points, dtype=float)
-    tetrahedra = np.empty((0, 4), dtype=np.int64)
+    tetrahedra = np.asarray([
+        tetrahedron
+        for cell in hexes
+        for tetrahedron in split_cell(point_array.tolist(), 5, tuple(cell))
+    ], dtype=np.int64).reshape(-1, 4)
     owner_count: Counter[tuple[int, ...]] = Counter()
     oriented: dict[tuple[int, ...], tuple[int, ...]] = {}
     cell_faces: list[list[tuple[int, ...]]] = []
-    mixed_cells = [(5, tuple(cell)) for cell in hexes]
+    mixed_cells = [(4, tuple(cell)) for cell in tetrahedra]
     for element_type, cell in mixed_cells:
         faces = []
         cell_center = point_array[list(cell)].mean(axis=0)
@@ -455,15 +492,8 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         )
     ] if terrain_risers else []
 
-    hexahedra = np.asarray(hexes, dtype=np.int64)
+    hexahedra = np.empty((0, 8), dtype=np.int64)
     volume = 0.
-    for pattern in _HEX_TETRAHEDRA:
-        tetra = point_array[hexahedra[:, pattern]]
-        volume += float(np.abs(np.einsum(
-            "ij,ij->i",
-            np.cross(tetra[:, 1] - tetra[:, 0], tetra[:, 2] - tetra[:, 0]),
-            tetra[:, 3] - tetra[:, 0],
-        )).sum() / 6.)
     if len(tetrahedra):
         xyz = point_array[tetrahedra]
         volume += float(np.abs(np.linalg.det(
@@ -507,18 +537,21 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         "requested_depth_m": requested_depth,
         "quantized_depth_m": depth,
         "side_margin_m": margin,
+        "side_margin_elements": margin_courses,
         "requested_side_margin_m": requested_margin,
         "quantized_side_margin_m": margin,
         "width_m": width,
         "radial_limits_m": [inner, outer],
         "seat_definition": "lego_interval_course",
-        "depth_definition": "one vertical HEXA8 element at exact configured depth",
-        "construction_cell_type": "hexahedron",
-        "construction_hexahedra": len(hexes),
-        "construction_tetrahedra": 0,
+        "depth_definition": "integer wall-element courses below the stepped wall seat",
+        "construction_cell_type": "tetrahedron",
+        "construction_hexahedra": 0,
+        "construction_tetrahedra": len(tetrahedra),
+        "foundation_courses_in_z": foundation_courses,
+        "riser_fill_tetrahedra": len(overlap_hexes) * 6,
         "off_wedge_bedrock_tetrahedra": 0,
-        "solver_cell_type": "hexahedron",
-        "solver_hexahedra": len(hexahedra),
+        "solver_cell_type": "tetrahedron",
+        "solver_hexahedra": 0,
         "interfaces": {
             "wall_foundation_faces": len(wall_faces),
             "foundation_bedrock_faces": len(contact),
@@ -541,7 +574,7 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
             for top, bottom in zip(interval_tops, interval_bottoms)
         ),
         "junction_overlap_m": 0.0,
-        "core_cells_in_z": 1,
+        "core_cells_in_z": foundation_courses,
         "lower_wedge_tetrahedra": 0,
         "lower_wedge_slope_angles_deg": [],
         "upper_wedge_slope_angles_deg": [],
@@ -583,9 +616,10 @@ def build_lego_foundation(config: dict, concrete) -> FoundationMesh:
         point_array, tetrahedra, np.asarray(roof, dtype=np.int64),
         np.asarray(wall_faces, dtype=np.int64),
         np.asarray(contact, dtype=np.int64), report,
-        np.asarray(hexes, dtype=np.int64),
+        np.empty((0, 8), dtype=np.int64),
         np.asarray(roof, dtype=np.int64),
         np.asarray(terrain_risers, dtype=np.int64),
         lego_lattice,
         np.asarray(top_wall_faces, dtype=np.int64).reshape(-1, 3),
+        np.full(len(tetrahedra), FOUNDATION_REGION_ID, dtype=np.int64),
     )

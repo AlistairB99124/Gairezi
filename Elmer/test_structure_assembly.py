@@ -100,12 +100,19 @@ class BondedTopologyTests(unittest.TestCase):
 class ReservoirLevelTests(unittest.TestCase):
     """Upstream water surface = deepest seat (z = -height_m) + water_height + overflow_head."""
 
-    def generated_sif(self, water_height, overflow_head, tailwater_head=0.0):
+    def generated_sif(
+        self, water_height, overflow_head, tailwater_head=0.0,
+        apply_hydraulic=True, expected_minimum=-29.0,
+    ):
         payload = json.loads(assembly.CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        self.assertEqual(min(row["height"] for row in payload["geometry"]["bedrock"]["contours"]), -29.0)
+        self.assertEqual(
+            min(row["height"] for row in payload["geometry"]["bedrock"]["contours"]),
+            expected_minimum,
+        )
         payload["loads"].update(
             water_height=water_height, overflow_head=overflow_head, tailwater_head=tailwater_head,
             overflow_water_level=water_height + overflow_head,
+            apply_hydraulic=apply_hydraulic,
         )
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
@@ -139,6 +146,19 @@ class ReservoirLevelTests(unittest.TestCase):
         self.assertEqual(loads.upstream_surface_z_m, -29.0)
         for z in (-29, -10, 0):
             self.assertEqual(upstream(z), 0)
+        self.assertEqual(crest, 0.0)
+
+    def test_disabled_hydraulic_load_applies_only_gravity(self):
+        loads, upstream, crest = self.generated_sif(
+            30.0, 3.0, tailwater_head=3.0, apply_hydraulic=False,
+            expected_minimum=-30.0,
+        )
+        self.assertFalse(loads.apply_hydraulic)
+        self.assertEqual(loads.gravity_z_m_s2, -9.81)
+        self.assertEqual(loads.water_pressure_gradient_pa_per_m, 0.0)
+        self.assertEqual(loads.peak_water_pressure_pa, 0.0)
+        for z in (-29, -10, 0, 3):
+            self.assertEqual(upstream(z), 0.0)
         self.assertEqual(crest, 0.0)
 
 

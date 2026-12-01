@@ -421,7 +421,7 @@ def run_network_on_structure(structure, screening, *, gf_j_m2, tensile_strength_
                                           float(damaged_properties["cohesive_fracture_energy_j_m2"]))
                    if damaged_properties is not None else None)
     loads = structure.loads
-    unit_weight = float(loads.water_density_kg_m3) * abs(float(loads.gravity_z_m_s2))
+    unit_weight = float(loads.water_pressure_gradient_pa_per_m)
     inlets = upstream_inlet_edges(original)
     attempts = []
     for attempt in range(maximum_region_expansions + 1):
@@ -911,7 +911,7 @@ def prepare_and_run(configuration: Path, model_directory: Path, screening_output
                     summary["opening_assessment"] = opening_assessment(
                         result, LinearModeICohesiveLaw(*weakest_block), comparison)
                     surface = _write_state(output, result, prepared, float(loads.upstream_surface_z_m),
-                                           float(loads.water_density_kg_m3) * abs(float(loads.gravity_z_m_s2)),
+                                           float(loads.water_pressure_gradient_pa_per_m),
                                            intact, cracked)
                     summary["state"] = "cohesive_state.npz"
                     summary["surface"] = surface

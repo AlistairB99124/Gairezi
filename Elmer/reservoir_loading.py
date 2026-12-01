@@ -100,7 +100,13 @@ def reservoir_loading(config: Mapping[str, object],
     # The minimum surveyed elevation lies inside the wall extent used by load_contours.
     reference = min(_number(_object(row, "geometry.bedrock.contours"), "height",
                             "geometry.bedrock.contours") for row in contours)
-    gradient = _number(loads, "water_density", "loads") * abs(_number(loads, "gravity", "loads"))
+    apply_hydraulic = loads.get("apply_hydraulic", True)
+    if type(apply_hydraulic) is not bool:
+        raise ReservoirLoadingError("loads.apply_hydraulic", "must be a boolean")
+    gradient = (
+        _number(loads, "water_density", "loads") * abs(_number(loads, "gravity", "loads"))
+        if apply_hydraulic else 0.0
+    )
     result = ReservoirLoading(reference, final, start, increment, gradient,
                               reference + _number(loads, "tailwater_head", "loads"))
     if start < final and round(start + increment, 10) <= start:

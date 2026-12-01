@@ -927,10 +927,20 @@ def limit_cracking_bedrock(
             ]))
         else:
             foundation_nodes = np.empty(0, dtype=np.int64)
+        concrete_count = sum(
+            len(np.asarray(arrays.get(key, ())))
+            for key in (
+                "hexa8_wall",
+                "tetra4_wall",
+                "hexa8_foundation",
+                "tetra4_foundation",
+            )
+        )
     else:
         concrete = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
         bodies = np.asarray(arrays["concrete_body_ids"], dtype=np.int64)
         foundation_nodes = np.unique(concrete[bodies == 3])
+        concrete_count = len(concrete)
     if len(foundation_nodes) == 0:
         raise CorroborationError("Local bedrock cracking scope requires a concrete foundation")
     if float(radius_m) == 0:
@@ -1059,7 +1069,6 @@ def limit_cracking_bedrock(
         for node in face:
             matrices[int(node)] = matrices.get(int(node), np.zeros((3, 3))) + addition
 
-    concrete_count = len(concrete)
     source_rows = np.asarray(arrays["source_cell_rows"], dtype=np.int64)
     bedrock_start = len(source_rows) - len(source_bedrock)
     arrays["source_cell_rows"] = np.concatenate((source_rows[:bedrock_start],
@@ -1095,7 +1104,8 @@ def limit_cracking_bedrock(
 def _compact_array_nodes(arrays: dict) -> np.ndarray:
     volume_keys = (
         "hexa8_wall", "tetra4_wall", "tetra4_concrete",
-        "hexa8_foundation", "tetra4_foundation", "hexa8_bedrock", "tetra4_bedrock",
+        "hexa8_foundation", "tetra4_foundation",
+        "hexa8_bedrock", "tetra4_bedrock",
     )
     retained = [
         np.asarray(arrays[key], dtype=np.int64).ravel()
@@ -1114,7 +1124,8 @@ def _compact_array_nodes(arrays: dict) -> np.ndarray:
     remap[used] = np.arange(len(used))
     connectivity_keys = (
         "hexa8_wall", "tetra4_wall", "tetra4_concrete",
-        "hexa8_foundation", "tetra4_foundation", "hexa8_bedrock", "tetra4_bedrock",
+        "hexa8_foundation", "tetra4_foundation",
+        "hexa8_bedrock", "tetra4_bedrock",
         "tri3_upstream", "tri3_downstream", "tri3_crest",
         "tri3_rock_bottom", "tri3_rock_sides", "quad4_upstream",
         "quad4_downstream", "quad4_crest", "quad4_rock_bottom",
@@ -3347,6 +3358,10 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         "solve_message": status.get("message"),
         "resource_failure": status.get("resource_failure"),
         "process_failure": status.get("process_failure"),
+        "cracked_baseline": (
+            dict(status["cracked_baseline"],
+                 result_directory=str((run_dir / "cracked_baseline").resolve()))
+            if status.get("cracked_baseline") is not None else None),
         "preload": (dict(status["preload"], result_directory=str((run_dir / "preload").resolve()))
                     if status.get("preload") is not None else None),
         "solver_scratch": status.get("solver_scratch"),

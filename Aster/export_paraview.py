@@ -60,7 +60,6 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         body_ids.append(np.full(len(foundation_tet), 3, dtype=np.int32))
         body_labels.append(("foundation_wedge", len(foundation_tet)))
         named_bodies["foundation_wedge"] = ("tetra", foundation_tet, 3)
-
     bedrock_hex = np.asarray(arrays.get(
         "hexa8_bedrock", np.empty((0, 8), dtype=np.int64)
     ), dtype=np.int64)

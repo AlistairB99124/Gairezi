@@ -76,6 +76,44 @@ class ModelConfigTests(unittest.TestCase):
         del controls["loading_mode"]
         self.assert_invalid_at(self.payload, "fracture_debug.aster.loading_mode")
 
+    def test_apply_hydraulic_defaults_to_true_and_accepts_a_boolean(self):
+        self.payload["loads"].pop("apply_hydraulic", None)
+        validate_config(self.payload)
+        self.assertNotIn("apply_hydraulic", self.payload["loads"])
+        self.payload["loads"]["apply_hydraulic"] = False
+        validate_config(self.payload)
+        self.payload["loads"]["apply_hydraulic"] = 0
+        self.assert_invalid_at(self.payload, "loads.apply_hydraulic")
+
+    def test_gravity_only_reservoir_loading_has_zero_hydraulic_pressure(self):
+        from Elmer.regions.combined_structure import load_environment
+        from Elmer.reservoir_loading import reservoir_loading
+
+        self.payload["loads"]["apply_hydraulic"] = False
+        self.payload["fracture_debug"]["aster"].update(
+            loading_mode="reservoir_filling",
+            water_depth_start_m=27.0,
+            water_depth_increment_m=0.5,
+        )
+        source = {
+            "upstream_water_surface_z_m": 3.0,
+            "water_pressure_gradient_pa_per_m": 0.0,
+            "tailwater_elevation_m": -27.0,
+            "overflow_surcharge_pa": 0.0,
+        }
+        loading = reservoir_loading(self.payload, source)
+        self.assertIsNotNone(loading)
+        self.assertEqual(loading.gradient_pa_per_m, 0.0)
+        self.assertEqual(loading.crest_pressure(33.0), 0.0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(self.payload), encoding="utf-8")
+            loads = load_environment(path)
+        self.assertFalse(loads.apply_hydraulic)
+        self.assertEqual(loads.gravity_z_m_s2, -9.81)
+        self.assertEqual(loads.water_pressure_gradient_pa_per_m, 0.0)
+        self.assertEqual(loads.peak_water_pressure_pa, 0.0)
+
     def test_reservoir_capacity_and_source_pressure_provenance(self):
         from Elmer.reservoir_loading import ReservoirLoadingError, reservoir_loading
         self.payload["fracture_debug"]["aster"].update(
@@ -125,6 +163,26 @@ class ModelConfigTests(unittest.TestCase):
         self.payload["geometry"]["global_element_size_m"] = 0.75
         self.payload["geometry"]["local_element_size_m"] = 0.25
         validate_config(self.payload)
+
+    def test_foundation_geometry_uses_integer_element_counts_with_legacy_fallback(self):
+        foundation = self.payload["geometry"]["foundation"]
+        self.assertEqual(foundation["depth_elements"], 1)
+        self.assertEqual(foundation["side_margin_elements"], 0)
+        for key, values in (
+            ("depth_elements", (0, -1, 1.5, True, None, "1", 21)),
+            ("side_margin_elements", (-1, .5, True, None, "0", 21)),
+        ):
+            for value in values:
+                candidate = copy.deepcopy(self.payload)
+                candidate["geometry"]["foundation"][key] = value
+                with self.subTest(key=key, value=value):
+                    self.assert_invalid_at(candidate, "geometry.foundation." + key)
+        legacy = copy.deepcopy(self.payload)
+        legacy_foundation = legacy["geometry"]["foundation"]
+        legacy_foundation.pop("depth_elements")
+        legacy_foundation.pop("side_margin_elements")
+        legacy_foundation.update(depth_m=.8, side_margin_m=.5)
+        validate_config(legacy)
 
     def test_wall_hexa8_target_is_an_optional_integer_of_at_least_1000(self):
         from Elmer.mesh_sizing import wall_element_target, wall_tetrahedral_target

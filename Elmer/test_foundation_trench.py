@@ -352,13 +352,70 @@ class FoundationTopologyTests(unittest.TestCase):
         cls.directory.cleanup()
 
     def test_separate_concrete_foundation_body(self):
-        self.assertEqual(self.report["solver_body_ids"], {"wall": 1, "bedrock": 2, "foundation": 3})
+        self.assertEqual(
+            self.report["solver_body_ids"],
+            {"wall": 1, "bedrock": 2, "foundation": 3},
+        )
         self.assertEqual(self.report["foundation"]["material"], "concrete")
         text = (self.output / "dam_model.sif").read_text()
         self.assertIn('Name = "FoundationBody"', text)
         self.assertIn("Linear System Preconditioning = ILU2\n",text)
         self.assertEqual(self.report["linear_solver"]["preconditioner"],"ILU2")
-        self.assertIn('Body 3\n    Name = "FoundationBody"\n    Equation = 1\n    Material = 1\n    Body Force = 1', text)
+        self.assertIn(
+            'Body 3\n    Name = "FoundationBody"\n    Equation = 1\n'
+            '    Material = 1\n    Body Force = 1',
+            text,
+        )
+
+    def test_foundation_is_tetrahedral_and_owns_riser_fill(self):
+        self.assertEqual(
+            self.report["solver_body_ids"],
+            {"wall": 1, "bedrock": 2, "foundation": 3},
+        )
+        self.assertEqual(self.report["foundation"]["foundation_courses_in_z"], 1)
+        self.assertEqual(self.report["foundation"]["solver_cell_type"], "tetrahedron")
+        self.assertEqual(
+            self.report["conforming_interface_audit"]["solver_cell_types"],
+            {
+                "wall": "HEXA8",
+                "foundation": "TETRA4",
+                "bedrock": "TETRA4",
+            },
+        )
+        self.assertGreater(self.report["foundation"]["riser_fill_tetrahedra"], 0)
+        tetra_regions = self.mesh.cell_data_dict["gmsh:physical"]["tetra"]
+        self.assertTrue(np.any(tetra_regions == 3))
+        if "hexahedron" in self.mesh.cell_data_dict["gmsh:physical"]:
+            hexa_regions = self.mesh.cell_data_dict["gmsh:physical"]["hexahedron"]
+            self.assertNotIn(3, hexa_regions)
+
+    def test_margin_and_riser_fill_are_one_geometry_three_body(self):
+        self.assertEqual(self.report["foundation"]["side_margin_elements"], 1)
+        self.assertGreater(self.report["foundation"]["riser_fill_tetrahedra"], 0)
+        tetra_regions = self.mesh.cell_data_dict["gmsh:physical"]["tetra"]
+        self.assertTrue(np.all(np.isin(tetra_regions, [2, 3])))
+        self.assertIn(
+            3,
+            self.report["solver_body_ids"].values(),
+        )
+        self.assertNotIn("postfoundation", self.report["solver_body_ids"])
+            self.assertNotIn(3, hexa_regions)
+
+    def test_foundation_count_conversion_uses_floor_for_depth(self):
+        from Elmer.foundation_lego import foundation_course_counts
+        self.assertEqual(foundation_course_counts({"depth_m": .8, "side_margin_m": 0}, .5), (1, 0))
+        self.assertEqual(foundation_course_counts({"depth_m": 1., "side_margin_m": 0}, .4), (2, 0))
+        self.assertEqual(foundation_course_counts({"depth_m": .1, "side_margin_m": 0}, .5), (1, 0))
+        self.assertEqual(
+            foundation_course_counts(
+                {"depth_elements": 3, "side_margin_elements": 2,
+                 "depth_m": 1., "side_margin_m": 1.},
+                .5,
+            ),
+            (3, 2),
+        )
+
+    def test_wall_spring_contract(self):
         self.assertEqual(self.report["wall_connection"], "spring_jointed_blocks")
         self.assertEqual(self.report["wall_bedrock_connection"], "not_in_contact")
 

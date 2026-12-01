@@ -25,7 +25,7 @@ def water_load_parameters(imported, structure):
     """Existing hydrostatic heads/constant top pressure, without reinterpretation."""
     domain = imported.domain
     loads = structure.loads
-    water_gradient = loads.water_density_kg_m3 * abs(loads.gravity_z_m_s2)
+    water_gradient = loads.water_pressure_gradient_pa_per_m
     tailwater_elevation = (
         structure.concrete_minimum_z if is_three_body(structure)
         else float(domain.comm.allreduce(domain.geometry.x[:, 2].min(), op=MPI.MIN))

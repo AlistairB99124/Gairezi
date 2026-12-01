@@ -639,7 +639,14 @@ class _ConfigValidator:
                                    "geometry.target_wall_tetrahedral_elements", MINIMUM_WALL_TETRAHEDRAL_TARGET)
             if "foundation" in geometry:
                 path = "geometry.foundation"
-                foundation = self.object(geometry["foundation"], path, {"depth_m", "side_margin_m", "support"})
+                foundation = self.object(
+                    geometry["foundation"], path,
+                    {"support"},
+                    {
+                        "depth_m", "side_margin_m",
+                        "depth_elements", "side_margin_elements",
+                    },
+                )
                 if foundation is not None and "support" in foundation:
                     support_path = f"{path}.support"
                     interface = self.object(foundation["support"], support_path, {"model"}, {"spring_n_per_m3"})
@@ -655,6 +662,8 @@ class _ConfigValidator:
                         elif "spring_n_per_m3" in interface:
                             self.issue(f"{support_path}.spring_n_per_m3", "is only valid for spring support")
                 for key in ("depth_m", "side_margin_m"):
+                    if key not in foundation:
+                        continue
                     value = self.field_number(
                         foundation,
                         key,
@@ -664,6 +673,27 @@ class _ConfigValidator:
                     )
                     if value is not None and value > 5.:
                         self.issue(f"{path}.{key}", "must not exceed 5 m")
+                for key in ("depth_elements", "side_margin_elements"):
+                    if key not in foundation:
+                        continue
+                    self.debug_integer(foundation[key], f"{path}.{key}", 1 if key == "depth_elements" else 0)
+                    if (
+                        not isinstance(foundation[key], bool)
+                        and isinstance(foundation[key], (int, float))
+                        and math.isfinite(foundation[key])
+                        and foundation[key] > 20
+                    ):
+                        self.issue(f"{path}.{key}", "must not exceed 20 elements")
+                if (
+                    "depth_elements" not in foundation
+                    and "depth_m" not in foundation
+                ):
+                    self.issue(path, "requires depth_elements or legacy depth_m")
+                if (
+                    "side_margin_elements" not in foundation
+                    and "side_margin_m" not in foundation
+                ):
+                    self.issue(path, "requires side_margin_elements or legacy side_margin_m")
                 bedrock_value = geometry.get("bedrock")
                 support = bedrock_value.get("support") if isinstance(bedrock_value, Mapping) else None
                 if not isinstance(support, Mapping):
@@ -786,9 +816,16 @@ class _ConfigValidator:
         if material is not None and "mortar" in material:
             self.validate_mortar(material["mortar"], root)
 
-        loads = self.object(root.get("loads"), "loads", CONFIG_KEYS["loads"])
+        loads = self.object(
+            root.get("loads"), "loads", CONFIG_KEYS["loads"], {"apply_hydraulic"}
+        )
         load_numbers: dict[str, float | None] = {}
         if loads is not None:
+            if (
+                "apply_hydraulic" in loads
+                and type(loads["apply_hydraulic"]) is not bool
+            ):
+                self.issue("loads.apply_hydraulic", "must be a boolean")
             for key in sorted(CONFIG_KEYS["loads"]):
                 load_numbers[key] = self.field_number(
                     loads,

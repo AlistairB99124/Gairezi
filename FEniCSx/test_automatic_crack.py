@@ -94,6 +94,16 @@ class UserLocatedCrackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hydrostatic_crack_pressure(CONFIG, "crest", -15.0)
 
+    def test_disabled_hydraulics_has_zero_crack_water_pressure(self):
+        from automatic_crack import hydrostatic_crack_pressure
+        config = copy.deepcopy(CONFIG)
+        config["loads"]["apply_hydraulic"] = False
+        for face in ("upstream", "downstream"):
+            pressure = hydrostatic_crack_pressure(config, face, -15.0)
+            self.assertEqual(pressure["pressure_pa"], 0.0)
+            self.assertEqual(pressure["pressure_gradient_pa_per_m"], 0.0)
+            self.assertIn("disabled", pressure["model"])
+
     def test_seed_depth_is_a_fixed_3_m_from_the_upstream_face_on_every_wall_step(self):
         for steps in ([], [{"top_z_m": -10.0, "radial_width_m": 4.5}, {"top_z_m": -20.0, "radial_width_m": 5.0}],
                       [{"top_z_m": -20.0, "radial_width_m": 6.0}]):

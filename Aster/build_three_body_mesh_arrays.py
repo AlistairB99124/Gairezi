@@ -497,7 +497,7 @@ def _drop_sliver_tetrahedra(coords: np.ndarray, cells: np.ndarray, quality_thres
 def _prune_weakly_supported_free_nodes(
     bedrock_cells: np.ndarray, concrete_cells: np.ndarray, protected_mask: np.ndarray,
     min_support: int, node_count: int,
-) -> tuple[np.ndarray, int]:
+) -> tuple[np.ndarray, int, np.ndarray]:
     """Iteratively drop bedrock tetrahedra that are the sole/near-sole
     support of a free (non-boundary, non-concrete) node. See
     ``MIN_FREE_NODE_SUPPORT``'s docstring for why this is needed. Converges
@@ -506,6 +506,7 @@ def _prune_weakly_supported_free_nodes(
     concrete_mask = np.zeros(node_count, dtype=bool)
     concrete_mask[np.unique(concrete_cells.ravel())] = True
     total_dropped = 0
+    retained = np.ones(len(bedrock_cells), dtype=bool)
     while True:
         counts = np.zeros(node_count, dtype=np.int64)
         for col in range(4):
@@ -513,10 +514,27 @@ def _prune_weakly_supported_free_nodes(
         free = (counts > 0) & ~concrete_mask & ~protected_mask
         weak_nodes = free & (counts < min_support)
         if not weak_nodes.any():
-            return bedrock_cells, total_dropped
+            return bedrock_cells, total_dropped, retained
         touches_weak = np.any(weak_nodes[bedrock_cells], axis=1)
         total_dropped += int(touches_weak.sum())
+        live_indices = np.flatnonzero(retained)
+        retained[live_indices[touches_weak]] = False
         bedrock_cells = bedrock_cells[~touches_weak]
+
+
+def _retained_support(
+    dense: np.ndarray, source_nodes: np.ndarray, source_matrices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Drop only orphan support records whose source node owns no volume cell."""
+    mapped = np.asarray(dense[source_nodes], dtype=np.int64)
+    matrices = np.asarray(source_matrices, dtype=float)
+    if len(matrices) != len(source_nodes):
+        raise MeshExportError("Outer-support node/matrix lengths differ")
+    valid = mapped >= 0
+    retained_nodes, retained_matrices = mapped[valid], matrices[valid]
+    if not len(retained_nodes):
+        raise MeshExportError("No retained nodes remain for outer rock support")
+    return retained_nodes, retained_matrices
 
 
 def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
@@ -538,17 +556,32 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         raise MeshExportError(
             "Native mesh requires HEXA8 wall and foundation HEXA8/TETRA4 cells"
         )
+    wall_rows = hex_rows[hex_tags == WALL_VOLUME_TAG]
     diagnostic_path = source_mesh.parent / "diagnostic.json"
     if not diagnostic_path.is_file():
         raise MeshExportError("Native mixed export requires source diagnostic.json")
     diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
-    from Elmer.model_config import bedrock_analysis_mode
     source_config_path = source_mesh.parent / "config.json"
     if not source_config_path.is_file():
         raise MeshExportError("Native mixed export requires source config.json")
+    from Elmer.model_config import bedrock_analysis_mode
     analysis_mode = bedrock_analysis_mode(json.loads(
         source_config_path.read_text(encoding="utf-8")
     ))
+    rock_bottom_tag: int | None = None
+    rock_side_tags: tuple[int, ...] = ()
+    if analysis_mode == "full_volume":
+        boundary_id_map = diagnostic.get("boundary_id_map", {})
+        try:
+            rock_bottom_tag = int(boundary_id_map["10"])
+            rock_side_tags = tuple(
+                int(boundary_id_map[str(tag)]) for tag in (13, 14, 15, 16)
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise MeshExportError(
+                "Full-volume source diagnostic lacks a complete rock "
+                "outer-boundary tag map"
+            ) from error
     if analysis_mode == "full_volume":
         if bool(len(hex_bedrock)) == bool(len(tet_bedrock)):
             raise MeshExportError(
@@ -632,14 +665,10 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     )).reshape(-1, 1)
     protected_mask = np.zeros(len(coords), dtype=bool)
     protected_mask[np.unique(concrete_for_support)] = True
-    protected_mask[np.unique(tris[np.isin(
-        tri_tags,
-        (ROCK_BOTTOM_FACE_TAG, *ROCK_SIDE_FACE_TAGS),
-    )])] = True
-    protected_mask[np.unique(quads[np.isin(
-        quad_tags,
-        (ROCK_BOTTOM_FACE_TAG, *ROCK_SIDE_FACE_TAGS),
-    )])] = True
+    if rock_bottom_tag is not None:
+        outer_tags = (rock_bottom_tag, *rock_side_tags)
+        protected_mask[np.unique(tris[np.isin(tri_tags, outer_tags)])] = True
+        protected_mask[np.unique(quads[np.isin(quad_tags, outer_tags)])] = True
     trench_bedrock_dropped = 0
     for _ in range(12):
         trench_cells = _bedrock_cells_in_foundation_trench(
@@ -704,7 +733,21 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             tet_bedrock = tet_bedrock[~remove]
             tet_bedrock_rows = tet_bedrock_rows[~remove]
             protected_bedrock_cells = protected_bedrock_cells[~remove]
-    weak_bedrock_dropped = 0
+    concrete_cells = np.concatenate((
+        wall.ravel(), tet_wall.ravel(), hex_foundation.ravel(),
+        tet_foundation.ravel(),
+    )).reshape(-1, 1)
+    tet_bedrock, weak_bedrock_dropped, retained_bedrock = (
+        _prune_weakly_supported_free_nodes(
+            tet_bedrock,
+            concrete_cells,
+            protected_mask,
+            MIN_FREE_NODE_SUPPORT,
+            len(coords),
+        )
+    )
+    tet_bedrock_rows = tet_bedrock_rows[retained_bedrock]
+    protected_bedrock_cells = protected_bedrock_cells[retained_bedrock]
     buried_bedrock = _foundation_contains_bedrock_centroids(
         coords,
         hex_foundation,
@@ -769,10 +812,15 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     ):
         for name, selected in (
             (names[0], tags == UPSTREAM_FACE_TAG), (names[1], tags == DOWNSTREAM_FACE_TAG),
-            (names[2], tags == CREST_FACE_TAG), (names[3], tags == ROCK_BOTTOM_FACE_TAG),
-            (names[4], np.isin(tags, ROCK_SIDE_FACE_TAGS)),
+            (names[2], tags == CREST_FACE_TAG),
+            (names[3], tags == rock_bottom_tag
+             if rock_bottom_tag is not None else np.zeros(len(tags), dtype=bool)),
+            (names[4], np.isin(tags, rock_side_tags)),
         ):
             face_rows[name] = values[selected] if len(values) else np.empty((0, width), dtype=np.int64)
+    for name, faces in face_rows.items():
+        if len(faces):
+            face_rows[name] = faces[np.all(faces >= 0, axis=1)]
 
     from Aster.source_contract import source_springs
     if len(quads):
@@ -931,6 +979,10 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     foundation_bedrock_treads = np.ptp(
         foundation_bedrock_points[:, :, 2], axis=1
     ) <= 1e-8
+    wall_contact_overlay = dense_joint_slave
+    support_nodes, support_matrices = _retained_support(
+        dense, contract["support_nodes"], contract["support_matrices"],
+    )
     arrays = {
         "nodes": nodes,
         "hexa8_wall": wall,
@@ -949,11 +1001,11 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "interface_names": np.asarray(contract["interfaces"]),
         "joint_slave_tri3": dense[contract["joint_slave_tri3"]],
         "joint_master_tri3": dense[contract["joint_master_tri3"]],
-        "tri3_wall_foundation_contact": dense_joint_slave,
+        "tri3_wall_foundation_contact": wall_contact_overlay,
         "tri3_foundation_bedrock_contact": foundation_rock_contact,
         "joint_coefficients_n_per_m3": contract["joint_coefficients_n_per_m3"],
-        "support_nodes": dense[contract["support_nodes"]],
-        "support_matrices_n_per_m": contract["support_matrices"],
+        "support_nodes": support_nodes,
+        "support_matrices_n_per_m": support_matrices,
         "source_cell_rows": np.concatenate((
             hex_rows[hex_tags == WALL_VOLUME_TAG],
             tet_wall_rows,

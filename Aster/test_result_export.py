@@ -15,6 +15,39 @@ except ModuleNotFoundError as error:
 
 
 class WholeModelTopologyTests(unittest.TestCase):
+    def test_extracted_vtu_preserves_wall_hex_and_foundation_tet(self):
+        from Aster.export_extracted_result_vtu import export
+
+        points = np.asarray([
+            [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+            [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
+            [.5, .5, -1.],
+        ])
+        wall = np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]], dtype=np.int64)
+        foundation = np.asarray([
+            [0, 1, 3, 8], [1, 2, 3, 8],
+        ], dtype=np.int64)
+        with tempfile.TemporaryDirectory() as directory:
+            fields_path = Path(directory) / "fields.npz"
+            np.savez(
+                fields_path,
+                points_m=points,
+                displacement_m=np.zeros_like(points),
+                stress_pa=np.zeros((len(points), 6)),
+                vtu_hexa8=wall,
+                vtu_hexa8_geometry_ids=np.asarray([1]),
+                vtu_tetra4=foundation,
+                vtu_tetra4_geometry_ids=np.asarray([3, 3]),
+                vtu_contact=np.empty((0, 3), dtype=np.int64),
+                vtu_contact_geometry_ids=np.empty(0, dtype=np.int64),
+            )
+            target = export(fields_path)
+            mesh = __import__("meshio").read(target)
+            np.testing.assert_array_equal(mesh.cells_dict["hexahedron"], wall)
+            np.testing.assert_array_equal(mesh.cells_dict["tetra"], foundation)
+            self.assertEqual(mesh.cells_dict["hexahedron"].shape[1], 8)
+            self.assertEqual(mesh.cells_dict["tetra"].shape[1], 4)
+
     def test_native_crack_export_accepts_unrecovered_foundation_stress(self):
         from Aster.export_paraview import export_mesh
         arrays = {

@@ -320,6 +320,23 @@ class SourceContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             saved_pressures(blocks)
 
+    def test_saved_pressures_accept_gravity_only_zero_hydrostatic_laws(self):
+        blocks = {
+            1: 'Name = "UpstreamHydrostaticPressure"\nNormal Force = Variable Coordinate 3\n'
+               'Real MATC "-0 * (3 - tx) * (tx < 3)"',
+            2: 'Name = "DownstreamTailwater"\nNormal Force = Variable Coordinate 3\n'
+               'Real MATC "-0 * (-27 - tx) * (tx < -27)"',
+            3: 'Name = "CrestOverflowSurcharge"\nNormal Force = Real -0',
+        }
+        pressures, crest = saved_pressures(blocks)
+        self.assertEqual(
+            pressures["UpstreamHydrostaticPressure"]["gradient_pa_per_m"], 0.0
+        )
+        self.assertEqual(
+            pressures["DownstreamTailwater"]["gradient_pa_per_m"], 0.0
+        )
+        self.assertEqual(crest, 0.0)
+
     def test_affine_strain_energy_and_rigid_rotation(self):
         points = np.array([[.2, .1, .4], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
         cells = np.array([[0, 1, 2, 3]])

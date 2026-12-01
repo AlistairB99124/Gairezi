@@ -50,6 +50,7 @@ class MaterialProperties:
 @dataclass(frozen=True)
 class EnvironmentalLoads:
     gravity_z_m_s2: float
+    apply_hydraulic: bool
     maximum_water_height_m: float
     peak_water_pressure_pa: float
     water_density_kg_m3: float
@@ -60,6 +61,8 @@ class EnvironmentalLoads:
 
     @property
     def water_pressure_gradient_pa_per_m(self) -> float:
+        if not self.apply_hydraulic:
+            return 0.0
         return self.water_density_kg_m3 * abs(self.gravity_z_m_s2)
 
     @property
@@ -122,9 +125,13 @@ def load_environment(path: Path) -> EnvironmentalLoads:
     bed_elevation_m = min(point.bedrock_z_m for point in load_contours(path))
     loads = EnvironmentalLoads(
         gravity_z_m_s2=float(values["gravity"]),
+        apply_hydraulic=bool(values.get("apply_hydraulic", True)),
         maximum_water_height_m=float(values["water_height"]),
-        peak_water_pressure_pa=float(values["water_density"]) * abs(float(values["gravity"])) * (
-            float(values["water_height"]) + float(values["overflow_head"])
+        peak_water_pressure_pa=(
+            float(values["water_density"]) * abs(float(values["gravity"])) * (
+                float(values["water_height"]) + float(values["overflow_head"])
+            )
+            if values.get("apply_hydraulic", True) else 0.0
         ),
         water_density_kg_m3=float(values["water_density"]),
         tailwater_head_m=float(values["tailwater_head"]),
@@ -569,6 +576,7 @@ def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
         },
         "loads": {
             "gravity_z_m_s2": mesh.loads.gravity_z_m_s2,
+            "apply_hydraulic": mesh.loads.apply_hydraulic,
             "maximum_water_height_m": mesh.loads.maximum_water_height_m,
             "peak_water_pressure_pa": mesh.loads.peak_water_pressure_pa,
         },
