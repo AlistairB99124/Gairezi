@@ -12,7 +12,10 @@ import math
 
 from Aster import automatic_cohesive, automatic_preparation
 from Aster import gravity_only_screening
-from Elmer.model_config import residual_target_tensile_stress_pa
+from Elmer.model_config import (
+    cracked_baseline_target_tensile_stress_pa,
+    residual_target_tensile_stress_pa,
+)
 
 OUTPUT_ROOT = "aster_crack_submodel"
 REPORT_NAME = "crack_report.json"
@@ -31,6 +34,7 @@ def write_json(path: Path, payload: dict) -> None:
 def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         time_limit_s: int | None, relative_tolerance: float = 1e-3) -> dict:
     submitted = json.loads(config.read_text(encoding="utf-8"))
+    cracked_target_pa = cracked_baseline_target_tensile_stress_pa(submitted)
     started = time.monotonic()
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = output.resolve() / OUTPUT_ROOT / timestamp
@@ -53,16 +57,20 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             config, model, baseline, screening_dir, job_id=job_id,
             relative_tolerance=relative_tolerance, candidate_scope="all_overstressed")
         gravity_baseline_dir = run_dir / "gravity_only_elastic_screening"
-        print("[2/4] Building the gravity-only <= 1 Pa candidate inventory ...", flush=True)
+        print(
+            f"[2/4] Building the gravity-only <= {cracked_target_pa:g} Pa "
+            "candidate inventory ...",
+            flush=True,
+        )
         gravity_only_screening.run(
             baseline.resolve(), gravity_baseline_dir, time_limit_s=time_limit_s, runtime="wsl")
         gravity_screening_dir = run_dir / "screening_gravity_only"
         automatic_preparation.run(
             config, model, gravity_baseline_dir, gravity_screening_dir, job_id=job_id,
             relative_tolerance=relative_tolerance, candidate_scope="all_overstressed",
-            selection_threshold_pa=1.0)
+            selection_threshold_pa=cracked_target_pa)
         screening = automatic_preparation.merge_screenings(
-            screening_dir, gravity_screening_dir)
+            screening_dir, gravity_screening_dir, cracked_target_pa)
         print("[3/4] Preparing a fixed bank of interior wall cohesive interfaces ...", flush=True)
         zero_tension_tolerance_pa = residual_target_tensile_stress_pa(submitted)
         growth_warning = None
@@ -86,10 +94,12 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             or not math.isfinite(
                 cracked_baseline.get("maximum_principal_tensile_stress_pa")
             )
-            or cracked_baseline["maximum_principal_tensile_stress_pa"] > 1.0
+            or cracked_baseline["maximum_principal_tensile_stress_pa"]
+            > cracked_target_pa
         ):
             raise RuntimeError(
-                "Gravity cracked baseline did not reach the 1 Pa tensile target"
+                f"Gravity cracked baseline did not reach the "
+                f"{cracked_target_pa:g} Pa tensile target"
             )
         growth_rows = report.get("growth_source_rows", [])
         full_load = math.isclose(report.get("reached_load_factor", 0.0), 1.0, rel_tol=0.0, abs_tol=1e-12)

@@ -34,6 +34,7 @@ CONFIG_KEYS = {
 OPTIONAL_CONFIG_KEYS = {
     "crack_simulations", "cracking", "fracture_debug", "damage_selection", "bedrock_analysis",
     "custom", "residual_target_tensile_stress_pa",
+    "cracked_baseline_target_tensile_stress_pa",
 }
 # The free-form "custom" section is written by the app's backend-defined Custom tab
 # (Lamb.API custom_fields.json). Solvers ignore it; it is carried for provenance.
@@ -620,6 +621,10 @@ class _ConfigValidator:
         if "residual_target_tensile_stress_pa" in root:
             self.number(root["residual_target_tensile_stress_pa"],
                         "residual_target_tensile_stress_pa", nonnegative=True)
+        if "cracked_baseline_target_tensile_stress_pa" in root:
+            self.number(root["cracked_baseline_target_tensile_stress_pa"],
+                        "cracked_baseline_target_tensile_stress_pa",
+                        nonnegative=True)
 
         if "custom" in root:
             self.validate_custom(root["custom"])
@@ -1255,6 +1260,20 @@ def residual_target_tensile_stress_pa(config: Mapping[str, object]) -> float:
             or not math.isfinite(value) or value < 0):
         raise ValueError("residual_target_tensile_stress_pa must be finite and nonnegative")
     return float(value)
+
+
+def cracked_baseline_target_tensile_stress_pa(config: Mapping[str, object]) -> float:
+    value = config.get("cracked_baseline_target_tensile_stress_pa", 500000.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            "cracked_baseline_target_tensile_stress_pa must be finite and nonnegative"
+        )
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(
+            "cracked_baseline_target_tensile_stress_pa must be finite and nonnegative"
+        )
+    return result
 
 
 def wall_thickness_steps(wall: Mapping[str, object]) -> list[tuple[float, float]]:

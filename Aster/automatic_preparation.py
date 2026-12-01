@@ -12,7 +12,10 @@ from pathlib import Path
 import numpy as np
 
 from Aster.automatic_cohesive import file_hash
-from Elmer.model_config import residual_target_tensile_stress_pa
+from Elmer.model_config import (
+    cracked_baseline_target_tensile_stress_pa,
+    residual_target_tensile_stress_pa,
+)
 from FEniCSx.automatic_cracking import candidate_region, region_cell_stresses, region_candidate_faces
 from FEniCSx.automatic_cracking import maximum_overload_factor
 from FEniCSx.automatic_screening import (COMPLETED, config_digest, crack_base, crack_thickness,
@@ -29,7 +32,9 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def merge_screenings(design: Path, gravity: Path) -> dict:
+def merge_screenings(
+    design: Path, gravity: Path, cracked_baseline_target_pa: float = 500000.0
+) -> dict:
     design_path = design / "screening.json"
     gravity_path = gravity / "screening.json"
     design_result = json.loads(design_path.read_text(encoding="utf-8"))
@@ -47,7 +52,7 @@ def merge_screenings(design: Path, gravity: Path) -> dict:
         **design_result.get("selection", {}),
         "rule": (
             "union of configured design-load wall candidates and gravity-only "
-            "cells above 1 Pa principal tensile stress"
+            f"cells above {cracked_baseline_target_pa:g} Pa principal tensile stress"
         ),
         "selected_source_rows": selected.tolist(),
         "selected_cells": int(len(selected)),
@@ -55,7 +60,7 @@ def merge_screenings(design: Path, gravity: Path) -> dict:
         "gravity_only_selected_cells": int(len(gravity_rows)),
     }
     design_result["gravity_only_screening"] = {
-        "threshold_pa": 1.0,
+        "threshold_pa": cracked_baseline_target_pa,
         "selected_source_rows": gravity_rows.tolist(),
         "selected_cells": int(len(gravity_rows)),
         "maximum_principal_tensile_stress_pa":
@@ -419,7 +424,8 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
                         "adaptive_rounds", 1)),
                     "target_pa": residual_target_tensile_stress_pa(config),
-                    "cracked_baseline_target_pa": 1.0,
+                    "cracked_baseline_target_pa":
+                        cracked_baseline_target_tensile_stress_pa(config),
                     "initial_active_faces": int(continuation_arrays["continuation_active_faces"].sum()),
                     "fixed_bank_cell_rings": 1,
                     "scope": "initially overstressed wall cells plus one vertex-neighbour halo",
@@ -650,7 +656,8 @@ def _run_mixed_native(
             "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
                 "adaptive_rounds", 1)),
             "target_pa": target,
-            "cracked_baseline_target_pa": 1.0,
+            "cracked_baseline_target_pa":
+                cracked_baseline_target_tensile_stress_pa(config),
             "initial_active_faces": int(active_faces.sum()),
             "fixed_bank_cell_rings": 1 if continuation else 0,
             "scope": "overstressed wall cells plus one vertex-neighbour halo",

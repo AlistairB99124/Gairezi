@@ -140,11 +140,12 @@ status['preload'] = dict(status='pending', loading_mode='reservoir_filling',
                         water_depth_m=accepted_depth, water_surface_z_m=reference_z + accepted_depth,
                         crest_surcharge_pa=reservoir_loading['gradient_pa_per_m'] * max(
                             reference_z + accepted_depth - reservoir_loading['crest_z_m'], 0.))
-status['cracked_baseline'] = dict(
-    status='pending', load_scope='gravity_only', target_tensile_stress_pa=1.0)
 cracked_baseline_target_pa = float(
     continuation_settings.get('cracked_baseline_target_pa',
                               continuation_settings['target_pa']))
+status['cracked_baseline'] = dict(
+    status='pending', load_scope='gravity_only',
+    target_tensile_stress_pa=cracked_baseline_target_pa)
 RESU = None
 reached = 0.
 target = 1.

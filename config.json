@@ -1,5 +1,6 @@
 {
   "residual_target_tensile_stress_pa": 500000.0,
+  "cracked_baseline_target_tensile_stress_pa": 500000.0,
   "bedrock_analysis": {
     "mode": "full_volume",
     "wall_only_body": false,
