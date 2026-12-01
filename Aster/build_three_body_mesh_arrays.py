@@ -1085,13 +1085,13 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "wall_foundation_contact_tread_faces": int(
             wall_foundation_treads.sum()
         ),
-        "wall_foundation_contact_riser_faces": int(
+        "wall_foundation_contact_sloped_faces": int(
             (~wall_foundation_treads).sum()
         ),
         "foundation_bedrock_contact_tread_faces": int(
             foundation_bedrock_treads.sum()
         ),
-        "foundation_bedrock_contact_riser_faces": int(
+        "foundation_bedrock_contact_sloped_faces": int(
             (~foundation_bedrock_treads).sum()
         ),
         "wall_foundation_spring_total_area_m2": float(contract["areas"].sum()),

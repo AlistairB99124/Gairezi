@@ -163,15 +163,20 @@ launcher still requires a numeric CPU budget: unbounded jobs use
 fallback. This is not a guarantee of convergence. Restart the API after updating
 this launcher; existing archived results are not nonlinear restart checkpoints.
 
-New wall-cracking runs prepare a fixed bank of interior wall facets. Initially
-unselected facets are held closed by independent constraints. After full load,
-updated wall-cell principal stresses select additional facets; their constraints
+New wall-cracking runs prepare a fixed bank of critical interior wall facets.
+Initially unselected facets are held closed by independent constraints. After
+the gravity-only cracked baseline and preload, updated wall-cell principal
+stresses select additional facets; their constraints
 are released and a fresh `STAT_NON_LINE` trial starts from the accepted native
 `EVOL_NOLI`. The mesh and cohesive integration points never change, so damage
 and dissipated energy are retained, with Gauss-point irreversibility checks.
 Foundation and bedrock are not crack candidates.
+The wall is mixed by default: the central span remains HEXA8 while the first
+and last `geometry.wall.end_tetrahedral_band_m` (10 m by default) split the
+same smooth wall lattice into conforming TETRA4. This changes element type,
+not body/material. Set the length to zero to retain an all-HEXA8 wall.
 
-### Reservoir filling and intact preload
+### Gravity-only cracked baseline, reservoir filling and cracked preload
 
 New defaults explicitly select `fracture_debug.aster.loading_mode =
 "reservoir_filling"` with `water_depth_start_m = 27` and
@@ -182,8 +187,14 @@ only above the crest. Connected open cracks use the current reservoir head,
 without an additional proportional multiplier. Neither full-load elastic
 baseline is changed.
 
-For the current surveyed wall-seat datum -30 m, the sequence is an intact
-27 m equilibrium, first release at that same depth, then 27.5, 28, ..., 33 m.
+The first nonlinear stage applies self-weight only and activates the critical
+facet bank until wall principal tension is at or below
+`cracked_baseline_target_tensile_stress_pa` (500000 Pa by default, or 0.5 MPa).
+This accepted native damaged state is then loaded to the configured starting
+reservoir depth without activating any new facet. For the current surveyed
+wall-seat datum -30 m, the sequence is therefore gravity cracked equilibrium,
+preloaded cracked equilibrium at 27 m, then incremental cracking through
+27.5, 28, ..., 33 m.
 Depth 28 m is 2 m below crest; 30 m reaches crest and 33 m includes the full
 3 m surcharge. Solver instants are independent numerical labels, not metres
 or elapsed physical time. Reports store accepted depths separately.
@@ -199,8 +210,9 @@ Under **Configuration > Loads > Code_Aster cracking load steps**, starting
 depth spans zero to wall height plus surcharge with 1 m slider steps. The
 separate water-rise slider uses metres with 0.5 m steps; numeric editors
 preserve finer/off-grid file values until deliberately changed.
-Start zero still obtains full dead-load equilibrium; starting at full depth
-performs same-depth preload/release and subsequent activation only.
+Start zero skips only the external-load preload; it retains the completed
+gravity-only cracked baseline. Starting at full depth applies that load to the
+cracked state before subsequent activation only.
 
 Facet screening and activation occur at every accepted water level on the
 fixed bank, preserving native V3/V5 history. `adaptive_rounds` is the limit
@@ -208,8 +220,10 @@ per level. Reaching that cap at an intermediate depth advances with persistent
 unresolved-activation warnings and `activation_history_complete = false`;
 an unresolved final activation cap remains partial. Failed rising intervals
 can be bisected in actual depth, but same-depth releases cannot.
-Preload always discloses omitted earlier cracking and warns when its tension
-reaches material strength. These are quasi-static numerical checks, not creep,
+Preload preserves the gravity-established crack history and records dormant
+facets that became eligible; those facets are not activated until incremental
+cracking. It warns when tension reaches material strength. These are
+quasi-static numerical checks, not creep,
 material calibration, guaranteed convergence, or engineering validation.
 Small native tests cover moving-waterline equilibrium, surcharge and constant
 tailwater parity, retained damage/energy, failed-rise subdivision, preload failure
@@ -222,19 +236,18 @@ No existing job snapshot is changed.
 
 Absent `loading_mode`, or explicit `"proportional"`, preserves the old meaning.
 `fracture_debug.aster.load_factor_start` accepts 0 through 1. Its legacy default is
-0, which skips preload and preserves the existing loading sequence (first wet
-target 0.01). A positive value first establishes an explicitly intact equilibrium
-with every bank facet held closed on the prepared cohesive mesh. Initial
-candidates are then released and equilibrated **at the same physical load**,
+0, which skips external-load preload and continues from the gravity cracked
+baseline at the existing first wet target 0.01. A positive value applies that
+load to the already cracked native state with newly eligible facets still held
+closed, then advances the incremental sequence,
 before `load_increment` steps advance to exactly 1. Both operations share the
 same native process and `EVOL_NOLI`; neither existing full-load elastic baseline
 is changed. Load factor scales proportional gravity, reservoir/surcharge and
 other loads, not reservoir height alone.
 
-This deliberately omits fracture history below the selected start. Screening
-warns, but allows the run, if preload wall tension reaches material strength.
-It is not an automatic crack-initiation detector or a guarantee of convergence.
-Start 1 performs intact preload and first release at full design load; subsequent
+Screening warns, but allows the run, if preload wall tension reaches material
+strength. It is not an automatic crack-initiation detector or a guarantee of
+convergence. Start 1 preloads the cracked state at full design load; subsequent
 activation rounds keep that load constant. Failed first release retains preload
 evidence without claiming a successful cracking solution.
 
@@ -244,8 +257,10 @@ fracture settings** if the controls are disabled. The increment slider spans 0.0
 through 1 with 0.005 steps; finer/off-grid positive file values are preserved
 until the slider is moved. Zero increment is invalid. The checked-in increment
 is separate from the new metre-based default. Larger increments can make nonlinear convergence harder.
-The pipeline separately displays intact preload, including skipped status at
-start 0, warnings and evidence under `solve_round_1/run/preload`. Preload cannot
+The pipeline separately displays the gravity-only cracked baseline and the
+preloaded cracked baseline, including skipped external preload at start 0,
+warnings and evidence under `solve_round_1/run/cracked_baseline` and
+`solve_round_1/run/preload`. These phases cannot
 be independently restarted: rerunning cracking recreates both stages.
 Progress polling does not impose a timeout on user jobs. Restart the local API
 and rebuild/relaunch WPF before testing these changes.
@@ -1569,22 +1584,18 @@ These simplifications are expected to affect compressive stress distribution and
 - `Elmer/ENGINEERING_SUMMARY.md` for current conclusions and recorded next moves.
 
 
-### Chamfered foundation seat: geometry verified, solve blocked
+### Smooth wall courses and conforming foundation
 
-When `geometry.foundation` is present, every station top is now the minimum of
-its two incident former staircase column treads (one incident tread at a wall
-end). The wall/foundation split interpolates straight between these station
-tops. The 0.5 m global size is now a starting suggestion, not a fixed course
-spacing. With a foundation, the wall mesh selects a course spacing compatible
-with the thickness steps, estimates a coarser target from the generated
-tetrahedral count, and rebuilds until the wall body is at or below
-`geometry.target_wall_elements`
-tetrahedra. Other bodies are not included in this limit. The current
-configuration (150,000) produces a wall target spacing of 0.833333 m and 141,846 wall
-tetrahedra. The FEniCSx run manifest records the suggestion, effective target
-size and achieved count. No wedge crosses a wall joint: each belongs to the
-block below its higher endpoint. Without a foundation, the thickness steps
-remain independent of the global course grid.
+When `geometry.foundation` is present, wall rows follow the smooth surveyed
+seat using a common vertical course spacing. A row is capped at crest without
+adding interpolated stations, so higher rows contain fewer station intervals
+and terminate in jagged, station-aligned crest teeth. A configured radial
+thickness step snaps to the nearest active row contour; its joint therefore
+follows the wall lattice rather than a horizontal z plane. The wall remains
+central HEXA8 with conforming TETRA4 only in the configured end bands, and the
+foundation follows the exact seat as native HEXA8. Generated diagnostics
+record the effective course spacing plus the requested and snapped step
+contours.
 
 The cut wedges transfer **62.188918 m3** from foundation to wall, independently
 checked against the wall prism-cell volumes. The exposed margins follow the

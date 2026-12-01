@@ -723,7 +723,10 @@ class _ConfigValidator:
                 geometry.get("wall"),
                 "geometry.wall",
                 RADIUS_KEYS | {"height_m"},
-                {"thickness_steps", "joint_support", "step_end_taper_ratio"},
+                {
+                    "thickness_steps", "joint_support", "step_end_taper_ratio",
+                    "end_tetrahedral_band_m",
+                },
             )
             bedrock = self.object(
                 geometry.get("bedrock"),
@@ -787,6 +790,13 @@ class _ConfigValidator:
                         "geometry.wall.step_end_taper_ratio",
                         "requires geometry.foundation",
                     )
+            if wall is not None and "end_tetrahedral_band_m" in wall:
+                self.field_number(
+                    wall,
+                    "end_tetrahedral_band_m",
+                    "geometry.wall",
+                    nonnegative=True,
+                )
             if wall is not None:
                 self.field_number(wall, "height_m", "geometry.wall")
                 if "height_m" in wall:
@@ -1272,6 +1282,20 @@ def cracked_baseline_target_tensile_stress_pa(config: Mapping[str, object]) -> f
     if not math.isfinite(result) or result < 0.0:
         raise ValueError(
             "cracked_baseline_target_tensile_stress_pa must be finite and nonnegative"
+        )
+    return result
+
+
+def wall_end_tetrahedral_band_m(wall: Mapping[str, object]) -> float:
+    value = wall.get("end_tetrahedral_band_m", 10.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            "geometry.wall.end_tetrahedral_band_m must be a finite nonnegative number"
+        )
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(
+            "geometry.wall.end_tetrahedral_band_m must be a finite nonnegative number"
         )
     return result
 

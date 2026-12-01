@@ -230,16 +230,29 @@ class BondedFoundationTopologyTests(unittest.TestCase):
             output = root / "model"
             report = prepare(root, output, joints="spring", integrated=True)
             mesh = meshio.read(output / "three_body.msh")
-            tetra = mesh.cells_dict["tetra"]
-            regions = mesh.cell_data_dict["gmsh:physical"]["tetra"]
-            used = {body: set(tetra[regions == body].ravel()) for body in (1, 2, 3)}
+            blocks = [
+                (kind, cells, mesh.cell_data_dict["gmsh:physical"][kind])
+                for kind, cells in mesh.cells_dict.items()
+                if kind in ("tetra", "hexahedron")
+            ]
+            used = {body: set() for body in (1, 2, 3)}
+            for _, cells, regions in blocks:
+                for body in used:
+                    used[body].update(cells[regions == body].ravel())
             self.assertFalse(used[1] & used[3])
             self.assertFalse(used[1] & used[2])
             self.assertTrue(used[2] & used[3])
             faces = {}
             for body in (2, 3):
-                counts = Counter(tuple(sorted(cell[list(pattern)]))
-                                 for cell in tetra[regions == body] for pattern in _CELL_FACES[4])
+                counts = Counter(
+                    tuple(sorted(triangle))
+                    for kind, cells, regions in blocks
+                    for cell in cells[regions == body]
+                    for pattern in _CELL_FACES[
+                        5 if kind == "hexahedron" else 4
+                    ]
+                    for triangle in split_face(tuple(cell[list(pattern)]))
+                )
                 faces[body] = {face for face, count in counts.items() if count == 1}
             shared = faces[2] & faces[3]
             self.assertEqual(len(shared), report["wall_rock_seat_triangles"])
@@ -327,6 +340,122 @@ class BondedFoundationTopologyTests(unittest.TestCase):
             )
 
 
+class SmoothHexaFoundationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from Elmer.bedrock_preview import survey_coordinates
+        from Elmer.foundation_trench import build_foundation
+        from Elmer.mesh_sizing import config_for_wall_element_size
+        from Elmer.regions.combined_structure import build_combined_structure
+
+        cls.config = load_config(ROOT / "config.json")
+        cls.wall = build_combined_structure(ROOT, split_wall_joints=True)
+        cls.wall.nodes = [
+            tuple(point) for point in survey_coordinates(
+                np.asarray(cls.wall.nodes),
+                cls.config["geometry"]["wall"]["centerline_radius_m"],
+                80.0,
+            )
+        ]
+        cls.mesh_config = config_for_wall_element_size(
+            cls.config, cls.wall.element_size_target_m
+        )
+        cls.foundation = build_foundation(cls.mesh_config, cls.wall)
+
+    def test_mixed_wall_and_hexa_foundation_share_one_smooth_seat(self):
+        self.assertTrue(self.wall.smooth_seat)
+        kinds = {element_type for element_type, _ in self.wall.cells}
+        self.assertTrue({4, 5}.issubset(kinds))
+        self.assertEqual(self.foundation.report["solver_cell_type"], "hexahedron")
+        self.assertGreater(len(self.foundation.hexahedra), 0)
+        self.assertEqual(len(self.foundation.tetrahedra), 0)
+        self.assertEqual(
+            self.foundation.report["seat_definition"],
+            "smooth_station_profile",
+        )
+        self.assertEqual(self.foundation.report["riser_fill_tetrahedra"], 0)
+        self.assertEqual(
+            self.foundation.report["wall_seat_node_snap"]["unmatched_nodes"],
+            0,
+        )
+        wall_seat = {
+            tuple(np.round(self.wall.nodes[node], 8))
+            for face in self.wall.foundation_faces or ()
+            for node in face
+        }
+        foundation_seat = {
+            tuple(np.round(self.foundation.points[node], 8))
+            for node in np.unique(self.foundation.wall_faces)
+        }
+        self.assertEqual(wall_seat, foundation_seat)
+        seat = np.asarray(self.foundation.points)[
+            np.asarray(self.foundation.wall_faces, dtype=np.int64)
+        ]
+        normals = np.cross(seat[:, 1] - seat[:, 0], seat[:, 2] - seat[:, 0])
+        vertical_components = np.abs(normals[:, 2]) / np.linalg.norm(
+            normals, axis=1
+        )
+        self.assertGreater(
+            vertical_components.min(),
+            0.5,
+            "wall/foundation interface contains a riser-like vertical face",
+        )
+        wall_points = np.asarray(self.wall.nodes)
+        for element_type, cell in self.wall.cells:
+            xyz = wall_points[np.asarray(cell)]
+            determinant = (
+                np.dot(
+                    xyz[1] - xyz[0],
+                    np.cross(xyz[3] - xyz[0], xyz[4] - xyz[0]),
+                )
+                if element_type == 5 else
+                np.dot(
+                    xyz[1] - xyz[0],
+                    np.cross(xyz[2] - xyz[0], xyz[3] - xyz[0]),
+                )
+            )
+            self.assertGreater(abs(determinant), 1e-9)
+
+    def test_foundation_courses_have_positive_nonzero_hex_volume(self):
+        points = np.asarray(self.foundation.points)
+        for cell in self.foundation.hexahedra:
+            xyz = points[np.asarray(cell)]
+            volume = abs(np.dot(
+                xyz[1] - xyz[0],
+                np.cross(xyz[3] - xyz[0], xyz[4] - xyz[0]),
+            ))
+            self.assertGreater(volume, 1e-9)
+
+    def test_margin_and_multiple_depth_courses_remain_hexahedral(self):
+        from Elmer.bedrock_preview import survey_coordinates
+        from Elmer.foundation_trench import build_foundation
+        from Elmer.mesh_sizing import config_for_wall_element_size
+        from Elmer.regions.combined_structure import build_combined_structure
+
+        config = copy.deepcopy(self.config)
+        config["geometry"]["foundation"]["depth_elements"] = 2
+        config["geometry"]["foundation"]["side_margin_elements"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(config))
+            wall = build_combined_structure(root, split_wall_joints=True)
+            wall.nodes = [
+                tuple(point) for point in survey_coordinates(
+                    np.asarray(wall.nodes),
+                    config["geometry"]["wall"]["centerline_radius_m"],
+                    80.0,
+                )
+            ]
+            foundation = build_foundation(
+                config_for_wall_element_size(config, wall.element_size_target_m),
+                wall,
+            )
+        self.assertEqual(foundation.report["foundation_courses_in_z"], 2)
+        self.assertEqual(foundation.report["side_margin_elements"], 1)
+        self.assertEqual(len(foundation.tetrahedra), 0)
+        self.assertGreater(len(foundation.hexahedra), len(self.foundation.hexahedra))
+
+
 class FoundationTopologyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -367,39 +496,73 @@ class FoundationTopologyTests(unittest.TestCase):
             text,
         )
 
-    def test_foundation_is_tetrahedral_and_owns_riser_fill(self):
+    def test_foundation_is_hexahedral_for_radial_steps(self):
         self.assertEqual(
             self.report["solver_body_ids"],
             {"wall": 1, "bedrock": 2, "foundation": 3},
         )
         self.assertEqual(self.report["foundation"]["foundation_courses_in_z"], 1)
-        self.assertEqual(self.report["foundation"]["solver_cell_type"], "tetrahedron")
+        self.assertEqual(self.report["foundation"]["solver_cell_type"], "hexahedron")
         self.assertEqual(
             self.report["conforming_interface_audit"]["solver_cell_types"],
             {
-                "wall": "HEXA8",
-                "foundation": "TETRA4",
+                "wall": "MIXED_HEXA8_TETRA4",
+                "foundation": "HEXA8",
                 "bedrock": "TETRA4",
             },
         )
-        self.assertGreater(self.report["foundation"]["riser_fill_tetrahedra"], 0)
-        tetra_regions = self.mesh.cell_data_dict["gmsh:physical"]["tetra"]
-        self.assertTrue(np.any(tetra_regions == 3))
-        if "hexahedron" in self.mesh.cell_data_dict["gmsh:physical"]:
-            hexa_regions = self.mesh.cell_data_dict["gmsh:physical"]["hexahedron"]
-            self.assertNotIn(3, hexa_regions)
+        self.assertEqual(self.report["foundation"]["riser_fill_tetrahedra"], 0)
+        hexa_regions = self.mesh.cell_data_dict["gmsh:physical"]["hexahedron"]
+        self.assertIn(3, hexa_regions)
+        foundation = self.report["foundation"]
+        self.assertTrue(foundation["wall_seat_node_snap"]["matched_faces"] > 0)
+        self.assertEqual(
+            foundation["wall_seat_node_snap"]["unmatched_nodes"],
+            0,
+        )
 
-    def test_margin_and_riser_fill_are_one_geometry_three_body(self):
-        self.assertEqual(self.report["foundation"]["side_margin_elements"], 1)
-        self.assertGreater(self.report["foundation"]["riser_fill_tetrahedra"], 0)
+    def test_radial_step_foundation_is_one_geometry_three_body(self):
+        self.assertEqual(self.report["foundation"]["side_margin_elements"], 0)
+        self.assertEqual(self.report["foundation"]["riser_fill_tetrahedra"], 0)
         tetra_regions = self.mesh.cell_data_dict["gmsh:physical"]["tetra"]
-        self.assertTrue(np.all(np.isin(tetra_regions, [2, 3])))
+        self.assertIn(2, tetra_regions)
+        self.assertNotIn(3, tetra_regions)
         self.assertIn(
             3,
             self.report["solver_body_ids"].values(),
         )
         self.assertNotIn("postfoundation", self.report["solver_body_ids"])
-            self.assertNotIn(3, hexa_regions)
+
+    def test_aster_export_owns_every_radial_step_spring_endpoint(self):
+        from Aster.build_three_body_mesh_arrays import _read_gmsh_mixed_ascii
+        from Aster.source_contract import source_springs
+
+        coords, (hexa, hex_tags, _), (tetra, tet_tags, _), \
+            (triangles, tri_tags, _), (quads, quad_tags, _) = (
+                _read_gmsh_mixed_ascii(self.output / "three_body.msh")
+            )
+        spring_triangles = np.concatenate((
+            triangles,
+            quads[:, [0, 1, 2]],
+            quads[:, [0, 2, 3]],
+        ))
+        spring_tags = np.concatenate((
+            tri_tags, quad_tags, quad_tags,
+        ))
+        contract = source_springs(
+            self.output / "three_body.msh",
+            coords,
+            spring_triangles,
+            spring_tags,
+        )
+        retained = set(np.concatenate((hexa.ravel(), tetra.ravel())).tolist())
+        selected = np.asarray([
+            name.startswith("wall_foundation/")
+            for name in contract["interfaces"]
+        ], dtype=bool)
+        springs = np.asarray(contract["pairs"], dtype=np.int64)[selected]
+        self.assertGreater(len(springs), 0)
+        self.assertTrue(np.all(np.isin(springs, list(retained))))
 
     def test_foundation_count_conversion_uses_floor_for_depth(self):
         from Elmer.foundation_lego import foundation_course_counts
@@ -469,22 +632,14 @@ class FoundationTopologyTests(unittest.TestCase):
                     nodes.update(*(located[i] for i in found))
 
     def test_constant_dimensions_and_course_depth(self):
-        points = self.mesh.points[np.unique(self.tetra[self.regions == 3])]
-        wall_points = self.mesh.points[np.unique(self.tetra[self.regions == 1])]
+        hexa = self.mesh.cells_dict["hexahedron"]
+        hexa_regions = self.mesh.cell_data_dict["gmsh:physical"]["hexahedron"]
+        points = self.mesh.points[np.unique(hexa[hexa_regions == 3])]
         inner, outer = self.report["foundation"]["radial_limits_m"]
-        for z in (-5., -15., wall_points[:, 2].min()):
-            with self.subTest(thickness_band_z=z):
-                top = points[np.abs(points[:, 2] - z) < 1e-8]
-                radii = np.linalg.norm(top[:, :2], axis=1)
-                self.assertAlmostEqual(radii.min(), inner, delta=.001)
-                self.assertAlmostEqual(radii.max(), outer, delta=.001)
-        self.assertAlmostEqual(
-            points[:, 2].min(),
-            wall_points[:, 2].min() - self.report["foundation"]["minimum_vertical_thickness_m"],
-            places=6,
-        )
+        radii = np.linalg.norm(points[:, :2], axis=1)
+        self.assertAlmostEqual(radii.min(), inner, delta=.001)
+        self.assertAlmostEqual(radii.max(), outer, delta=.001)
         self.assertGreaterEqual(self.report["foundation"]["minimum_vertical_thickness_m"], .5)
-        self.assertGreaterEqual(self.report["foundation"]["minimum_riser_backing_m"], .5)
         self.assertEqual(self.report["foundation"]["construction_cell_type"], "hexahedron")
         effective_size = self.report["mesh_sizing"]["effective_wall_element_size_m"]
         self.assertAlmostEqual(self.report["foundation"]["element_size_m"], effective_size)
@@ -496,18 +651,22 @@ class FoundationTopologyTests(unittest.TestCase):
         config = load_config(ROOT / "config.json")
         # The class fixture pins the legacy stepped wall; mirror it here.
         config["geometry"]["wall"].update(copy.deepcopy(LEGACY_STEPPED_WALL))
+        side_margin = float(config["geometry"]["foundation"].get(
+            "side_margin_m",
+            config["geometry"]["foundation"].get("side_margin_elements", 0)
+            * config["geometry"]["global_element_size_m"],
+        ))
         expected_width = max(
             step["radial_width_m"]
             for step in config["geometry"]["wall"]["thickness_steps"]
-        ) + 2 * config["geometry"]["foundation"]["side_margin_m"]
+        ) + 2 * side_margin
         self.assertEqual(self.report["foundation"]["width_m"], expected_width)
         self.assertEqual(
             self.report["foundation"]["radial_limits_m"],
             [
                 config["geometry"]["wall"]["upstream_radius_m"]
-                + config["geometry"]["foundation"]["side_margin_m"] - expected_width,
-                config["geometry"]["wall"]["upstream_radius_m"]
-                + config["geometry"]["foundation"]["side_margin_m"],
+                + side_margin - expected_width,
+                config["geometry"]["wall"]["upstream_radius_m"] + side_margin,
             ],
         )
 

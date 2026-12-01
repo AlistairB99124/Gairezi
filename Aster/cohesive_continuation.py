@@ -370,7 +370,6 @@ PRELOAD_RUNTIME = '''
             'target_tensile_stress_pa': cracked_baseline_target_pa,
             'started_at': time.time()}
         save()
-        continuation_active[:] = False
         phase_round_limit = max(1, int(continuation_settings['maximum_rounds']))
         gravity_ramp = DEFI_FONCTION(
             NOM_PARA='INST',
@@ -439,8 +438,22 @@ PRELOAD_RUNTIME = '''
                 break
             if cracked_round >= phase_round_limit or not eligible.any():
                 raise RuntimeError(
-                    'Gravity cracked baseline cannot reach 1 Pa from its fixed bank')
-            continuation_active |= eligible
+                    'Gravity cracked baseline cannot reach its configured '
+                    f'{cracked_baseline_target_pa:g} Pa target from its fixed bank')
+            continuation_active |= activation_batch(
+                eligible,
+                continuation_arrays['continuation_face_owners'],
+                (
+                    cracked_stress if cracked_stress is not None else
+                    wall_cell_stress(
+                        continuation_arrays['nodes'],
+                        continuation_arrays['tetra4_concrete'],
+                        cracked_displacement,
+                        continuation_settings['youngs_modulus_pa'],
+                        continuation_settings['poissons_ratio'])
+                ),
+                max(1, phase_round_limit - cracked_round),
+            )
             previous = RESU
             next_instant = cracked_instant + 1.
             constant_gravity = tuple(

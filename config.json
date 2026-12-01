@@ -5,7 +5,7 @@
     "mode": "full_volume",
     "wall_only_body": false,
     "condense_foundation": false,
-    "cracking_bedrock_radius_m": 0.0,
+    "cracking_bedrock_radius_m": 20.0,
     "spring_n_per_m3": {
       "x": 1250000000.0,
       "y": 1250000000.0,
@@ -19,9 +19,9 @@
       "support": {
         "model": "spring",
         "spring_n_per_m3": {
-          "x": 12500000.0,
-          "y": 12500000.0,
-          "z": 500000.0
+          "x": 1250000000.0,
+          "y": 1250000000.0,
+          "z": 3000000000.0
         }
       }
     },
@@ -35,6 +35,7 @@
       "centerline_radius_m": 78,
       "downstream_radius_m": 76,
       "step_end_taper_ratio": 1,
+      "end_tetrahedral_band_m": 20.0,
       "joint_support": {
         "model": "spring",
         "spring_n_per_m3": {

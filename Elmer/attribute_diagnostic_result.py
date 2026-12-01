@@ -34,7 +34,7 @@ def attribute(output: Path, result: Path) -> None:
             row = next(stream).split()
             node = int(row[0])
             location = tuple(float(v) for v in row[1:])
-            coordinate_key = tuple(round(value, 6) for value in location)
+            coordinate_key = tuple(round(value, 9) for value in location)
             canonical = reference_nodes.setdefault(coordinate_key, node)
             nodes[node] = canonical
             if canonical == node:
@@ -51,7 +51,9 @@ def attribute(output: Path, result: Path) -> None:
             members = sorted(nodes[n] for n in row[3+row[2]:])
             key = struct.pack(f"<{len(members)}Q", *members)
             if key in bodies:
-                raise ValueError("Duplicate volume cell")
+                if abs(bodies[key]) != abs(row[3]):
+                    raise ValueError("Duplicate volume cell spans different bodies")
+                continue
             bodies[key] = row[3]
     del nodes
     tree = ET.parse(result)

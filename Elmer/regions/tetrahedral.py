@@ -44,7 +44,9 @@ def _signed_volume(nodes, tetrahedron) -> float:
     ) / 6.0
 
 
-def split_cell(nodes, element_type: int, cell: tuple[int, ...]) -> list[tuple[int, int, int, int]]:
+def split_cell(
+    nodes, element_type: int, cell: tuple[int, ...],
+) -> list[tuple[int, int, int, int]]:
     if element_type == GMSH_TETRAHEDRON:
         return [tuple(cell)]
     if element_type not in _CELL_FACES:

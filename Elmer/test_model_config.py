@@ -10,6 +10,7 @@ import unittest
 from Elmer.model_config import (
     CONFIG_PATH,
     ConfigurationValidationError,
+    cracked_baseline_target_tensile_stress_pa,
     load_config,
     residual_target_tensile_stress_pa,
     validate_config,
@@ -25,6 +26,23 @@ class ModelConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigurationValidationError) as context:
             validate_config(payload)
         self.assertIn(path, {issue.path for issue in context.exception.issues})
+
+    def test_cracked_baseline_target_defaults_to_half_an_mpa(self):
+        self.assertEqual(
+            cracked_baseline_target_tensile_stress_pa(self.payload),
+            500000.0,
+        )
+        without_target = copy.deepcopy(self.payload)
+        without_target.pop("cracked_baseline_target_tensile_stress_pa", None)
+        self.assertEqual(
+            cracked_baseline_target_tensile_stress_pa(without_target),
+            500000.0,
+        )
+        for invalid in (-1.0, True, None, "500000", float("inf")):
+            changed = copy.deepcopy(self.payload)
+            changed["cracked_baseline_target_tensile_stress_pa"] = invalid
+            with self.assertRaises(ValueError):
+                cracked_baseline_target_tensile_stress_pa(changed)
 
     def test_default_configuration_is_valid_from_file_and_object(self):
         from_file = load_config(CONFIG_PATH)
@@ -84,6 +102,22 @@ class ModelConfigTests(unittest.TestCase):
         validate_config(self.payload)
         self.payload["loads"]["apply_hydraulic"] = 0
         self.assert_invalid_at(self.payload, "loads.apply_hydraulic")
+
+    def test_end_tetrahedral_band_defaults_and_validates_nonnegative_length(self):
+        from Elmer.model_config import wall_end_tetrahedral_band_m
+
+        wall = self.payload["geometry"]["wall"]
+        wall.pop("end_tetrahedral_band_m", None)
+        self.assertEqual(wall_end_tetrahedral_band_m(wall), 10.0)
+        wall["end_tetrahedral_band_m"] = 0.0
+        validate_config(self.payload)
+        self.assertEqual(wall_end_tetrahedral_band_m(wall), 0.0)
+        for invalid in (-1.0, True, None, "10"):
+            changed = copy.deepcopy(self.payload)
+            changed["geometry"]["wall"]["end_tetrahedral_band_m"] = invalid
+            self.assert_invalid_at(
+                changed, "geometry.wall.end_tetrahedral_band_m"
+            )
 
     def test_gravity_only_reservoir_loading_has_zero_hydraulic_pressure(self):
         from Elmer.regions.combined_structure import load_environment

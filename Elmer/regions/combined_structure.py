@@ -107,6 +107,12 @@ class CombinedStructure:
     foundation_faces: list[tuple[int, ...]] | None = None
     wall_chainages_m: tuple[float, ...] = ()
     wall_base_levels_m: tuple[float, ...] = ()
+    smooth_seat: bool = False
+    end_tetrahedral_band_m: float = 0.0
+    end_tetrahedral_transition_chainages_m: tuple[float, float] | None = None
+    wall_course_spacing_m: float = 0.0
+    snapped_step_contour_indices: tuple[int, ...] = ()
+    snapped_step_elevation_ranges_m: tuple[tuple[float, float], ...] = ()
 
 
 def load_material(path: Path) -> MaterialProperties:
@@ -253,7 +259,11 @@ def build_combined_structure(
             face_key = tuple(sorted(global_face))
             owner_region_id = owner_by_face.get(face_key)
             if owner_region_id is None:
-                raise ValueError("Boundary face has no wall/riser owner cell")
+                raise ValueError(
+                    "Boundary face has no wall/riser owner cell: "
+                    f"boundary={boundary_id}, "
+                    f"coordinates={[nodes[node_id] for node_id in face_key]}"
+                )
             boundary_faces.setdefault(face_key, []).append(
                 (owner_region_id, boundary_id, oriented_face))
 
@@ -288,6 +298,16 @@ def build_combined_structure(
         foundation_faces=foundation_faces,
         wall_chainages_m=tuple(wall_mesh.chainages_m),
         wall_base_levels_m=tuple(wall_mesh.base_levels_m),
+        smooth_seat=wall_mesh.smooth_seat,
+        end_tetrahedral_band_m=wall_mesh.end_tetrahedral_band_m,
+        end_tetrahedral_transition_chainages_m=(
+            wall_mesh.end_tetrahedral_transition_chainages_m
+        ),
+        wall_course_spacing_m=wall_mesh.course_spacing_m,
+        snapped_step_contour_indices=wall_mesh.step_contour_indices,
+        snapped_step_elevation_ranges_m=(
+            wall_mesh.snapped_step_elevation_ranges_m
+        ),
     )
     return combined
 
@@ -464,7 +484,27 @@ def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
         for node_id in face
     }
     if duplicate_nodes - joint_nodes:
-        raise ValueError("Bonded structure contains duplicate coordinates; regenerate a conforming mesh")
+        examples = []
+        for coordinates, node_ids in coordinate_node_ids.items():
+            if len(node_ids) < 2 or any(
+                node_id in joint_nodes for node_id in node_ids
+            ):
+                continue
+            examples.append({
+                "coordinates": coordinates,
+                "node_ids": node_ids,
+                "cell_types": sorted({
+                    int(kind)
+                    for kind, cell in mesh.cells
+                    if any(node_id in cell for node_id in node_ids)
+                }),
+            })
+            if len(examples) == 8:
+                break
+        raise ValueError(
+            "Bonded structure contains duplicate coordinates; regenerate a "
+            f"conforming mesh: {examples}"
+        )
     joint_count = len(mesh.wall_joint_levels_m)
     if joint_nodes and not joint_count:
         raise ValueError("Wall joint faces present without configured joint levels")

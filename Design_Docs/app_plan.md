@@ -27,17 +27,29 @@ initial model size. Results are not engineering validated.
 Historical `ENDO_FISS_EXP`, FEniCSx, seeded and painted methods are development
 records, not the current production crack solver.
 
-Production wall and concrete foundation volumes are native HEXA8 cells. Far-field
-bedrock remains graded TETRA4 because the irregular stepped cavity cannot be
-recombined into conforming HEXA8 without multiplying the model by an order of
-magnitude. The wall, foundation and the near-seat bedrock foundation interface
-share one LEGO/stair-step course grid:
-each chainage column uses the highest whole course at or below the surveyed
-contour, with matching foundation columns/risers and exact near-rock contact
-faces. The production volume remains bounded: wall and foundation retain their
-native source HEXA8 counts, while bedrock uses the original graded TETRA4 mesh.
-Aster candidate
-facets are QUAD4 wall faces and native cohesive interfaces are HEXA8 joints.
+Production concrete remains one wall body with a mixed topology: the central
+wall is native HEXA8 and the first/last configured
+`geometry.wall.end_tetrahedral_band_m` (default 10 m) are conforming TETRA4
+created by deterministic splitting of the same smooth lattice. The transition
+shares exact TRI3 subdivisions of every former QUAD4. Foundation remains native
+HEXA8. Far-field bedrock remains graded TETRA4 so the irregular bounded rock
+domain does not
+multiply the concrete mesh by an order of magnitude. The wall seat is a
+shape-preserving C1 profile that passes exactly through every surveyed contour
+point. Wall rows are offset from that seat by a common course spacing and
+terminate station-by-station at the crest. Higher rows therefore become
+shorter and form jagged crest teeth; no new crest-intersection stations are
+interpolated. Thickness-step levels select the nearest active course contour,
+so a joint follows the wall lattice rather than a horizontal z plane. The
+foundation follows the same structured station, radius and course lattice, so
+its top nodes coincide with the wall seat and its depth courses are HEXA8. The
+smooth foundation exterior is triangulated once
+for the constrained TETRA4 bedrock cavity; diagonal-compatible contact faces
+are retained exactly. The production smooth concrete model contains no riser
+fill, vertical wall-seat steps, or foundation TETRA4. The transition introduces
+no separate body or material and does not add nodes.
+Aster candidates are QUAD4 facets in the HEXA8 centre and TRI3 facets in the
+TETRA4 ends, with native HEXA8/PENTA6 cohesive joints respectively.
 The legacy `geometry.target_wall_tetrahedral_elements` key remains readable on
 old files; new saves use `geometry.target_wall_elements` as a native-cell cap.
 
@@ -70,19 +82,30 @@ failure evidence and intermediate-cap warnings persist through API/history.
 Small native reference, moving-head, wet-history, release-failure and cap tests
 pass; full-dam convergence and crack-onset prediction remain unverified.
 
+Before preload, production Aster now establishes a gravity-only cracked
+baseline. A separate gravity elastic screen is unioned with the full-load
+facet-normal screen; the fixed bank contains only the resulting critical
+interior wall facets. The gravity nonlinear phase activates those facets at
+full self-weight until native wall principal tension is at or below
+`cracked_baseline_target_tensile_stress_pa`, default 500000 Pa (0.5 MPa).
+Accepted joint damage, opening and dissipation are retained in the same
+Code_Aster process.
+
 Legacy configurations with no explicit mode retain proportional loading.
 The optional `fracture_debug.aster.load_factor_start` (0 through 1, default 0)
-adds a separately displayed intact-preload stage after both unchanged full-load
-elastic baselines and fixed-bank preparation. All bank facets are closed during
-preload; initial candidates release at the same physical load, with the accepted
-native state retained in the same process. This intentionally skips earlier
-fracture history. Warn but allow when preload screening reaches material strength.
-A zero start skips the stage and retains existing first wet/dry targets.
-Start 1 holds full design load through first release and later activation rounds.
+adds the separately displayed preload stage after that accepted cracked
+baseline. Preload continues the native cracked state; facets outside the
+established crack bank remain closed and no new facet is activated during
+preload. Their eligibility is recorded for the following incremental cracking
+phase. Warn but allow when the preloaded cracked wall reaches material strength.
+A zero start skips only the external-load preload; it retains the already
+accepted gravity cracked baseline before the first incremental target.
+Start 1 applies full design load to the cracked state before later activation rounds.
 The increment slider is 0.005 through 1 in 0.005 steps; valid finer/off-grid file
 increments remain unchanged until edited. Default increment stays 0.005.
 Preload metadata, warnings, native timestamps and archives persist in job evidence.
-Failed/cancelled/interrupted preload prevents a successful cracking claim.
+Failure of either the gravity cracked baseline or the cracked-state preload
+prevents a successful cracking claim.
 Completed preload evidence survives later cracking failure; rerunning cracking
 recreates both, not a cross-process restart. Live worker polling has no user-job
 wall-clock limit. Historical jobs without preload metadata retain their pipeline.

@@ -39,12 +39,10 @@ def export_reporting_region(result: Path, *, timeout: int | None = None, wall_on
 def run_job(root: Path, output: Path, report_path: Path, *, partitions: int = 4,
             timeout: int | None = None) -> dict:
     """Canonical app worker: the API owns the isolated job directory and status."""
-    from .regions.combined_structure import audit_combined_structure, build_combined_structure
     config = _validate_run(root, partitions, timeout, prepare_only=False)
     if report_path.exists() or (output.exists() and any(output.iterdir())):
         raise ValueError("API job requires fresh output and report paths")
     print("Stage: meshing", flush=True)
-    geometry = audit_combined_structure(build_combined_structure(root, split_wall_joints=True))
     model_dir = output / "model"
     prepare(root, model_dir, joints="spring", integrated=True)
     diagnostic = json.loads((model_dir / "diagnostic.json").read_text(encoding="utf-8"))

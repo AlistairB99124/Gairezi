@@ -249,32 +249,76 @@ def source_springs(source_mesh: Path, coords: np.ndarray, faces: np.ndarray, tag
         name = name_match[1].removesuffix("_spring")
         slave_faces = faces[tags == target(block)]
         master_faces = faces[tags == target(blocks[int(mortar[1])])]
-        slave_area = nodal_areas(coords, slave_faces)
+        is_wall_joint = name.startswith("wall_joint_")
         master_ids = np.unique(master_faces)
-        master_tree = cKDTree(coords[master_ids])
         master_for_node: dict[int, int] = {}
-        for node in np.unique(np.concatenate((slave_faces, master_faces)).ravel()):
-            candidates = master_tree.query_ball_point(
-                coords[node], SOURCE_SNAP_TOLERANCE_M
-            )
-            if len(candidates) > 1:
-                raise ValueError(f"Ambiguous master coordinates on {name}")
-            if candidates:
-                master_for_node[int(node)] = int(master_ids[candidates[0]])
+        if is_wall_joint:
+            slave_ids = np.unique(slave_faces)
+            slave_tree = cKDTree(coords[slave_ids])
+            matched_slave_faces = []
+            matched_master_faces = []
+            for master_face in master_faces:
+                slave_face = []
+                for master_node in master_face:
+                    candidates = slave_tree.query_ball_point(
+                        coords[master_node], SOURCE_SNAP_TOLERANCE_M
+                    )
+                    if len(candidates) > 1:
+                        raise ValueError(
+                            f"Ambiguous slave coordinates on {name}"
+                        )
+                    if not candidates:
+                        slave_face = []
+                        break
+                    slave_node = int(slave_ids[candidates[0]])
+                    slave_face.append(slave_node)
+                    master_for_node[slave_node] = int(master_node)
+                if len(slave_face) == 3:
+                    matched_slave_faces.append(slave_face)
+                    matched_master_faces.append(master_face)
+            if not matched_master_faces:
+                raise ValueError(f"No matched two-sided spring surface on {name}")
+            slave_faces = np.asarray(matched_slave_faces, dtype=np.int64)
+            mapped = np.asarray(matched_master_faces, dtype=np.int64)
+        else:
+            master_tree = cKDTree(coords[master_ids])
+            for node in np.unique(slave_faces):
+                candidates = master_tree.query_ball_point(
+                    coords[node], SOURCE_SNAP_TOLERANCE_M
+                )
+                if len(candidates) > 1:
+                    raise ValueError(f"Ambiguous master coordinates on {name}")
+                if candidates:
+                    master_for_node[int(node)] = int(master_ids[candidates[0]])
         coefficients = np.array([real_value(block, f"Mortar BC Coefficient Displacement {i}") for i in (1, 2, 3)])
         if (coefficients <= 0).any():
             raise ValueError(f"Nonpositive interface stiffness on {name}")
-        if any(int(node) not in master_for_node
-               for node in np.unique(slave_faces)):
+        unmatched_slave_faces = np.asarray([
+            any(int(node) not in master_for_node for node in face)
+            for face in slave_faces
+        ], dtype=bool)
+        if np.any(unmatched_slave_faces) and not is_wall_joint:
             raise ValueError(f"Nonmatching two-sided spring surface {name}")
+        if is_wall_joint and np.any(unmatched_slave_faces):
+            slave_faces = slave_faces[~unmatched_slave_faces]
+            if not len(slave_faces):
+                raise ValueError(f"No matched two-sided spring surface on {name}")
+        slave_area = nodal_areas(coords, slave_faces)
         master_topology = {tuple(sorted(face)) for face in master_faces.tolist()}
-        mapped = np.asarray([[master_for_node[int(node)]
-                              for node in face] for face in slave_faces], dtype=np.int64)
+        if not is_wall_joint:
+            mapped = np.asarray([[master_for_node[int(node)]
+                                  for node in face] for face in slave_faces],
+                                dtype=np.int64)
         mapped_topology = {tuple(sorted(face)) for face in mapped.tolist()}
+        topology_matches = (
+            mapped_topology <= master_topology
+            if is_wall_joint
+            else mapped_topology == master_topology
+        )
         if (
-            mapped_topology != master_topology
-            or len(mapped) != len(master_faces)
-            or set(mapped.ravel()) != set(master_ids.tolist())
+            not topology_matches
+            or (not is_wall_joint and len(mapped) != len(master_faces))
+            or (not is_wall_joint and set(mapped.ravel()) != set(master_ids.tolist()))
         ):
             raise ValueError(f"Source interface triangulations do not match on {name}")
         joint_slave.extend(slave_faces)

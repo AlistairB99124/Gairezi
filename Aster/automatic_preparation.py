@@ -48,6 +48,20 @@ def merge_screenings(
         dtype=np.int64,
     )
     selected = np.union1d(design_rows, gravity_rows)
+    critical_quads = {
+        tuple(sorted(map(int, face)))
+        for face in (
+            design_result.get("selection", {}).get("critical_quads", ())
+            + gravity_result.get("selection", {}).get("critical_quads", ())
+        )
+    }
+    critical_triangles = {
+        tuple(sorted(map(int, face)))
+        for face in (
+            design_result.get("selection", {}).get("critical_triangles", ())
+            + gravity_result.get("selection", {}).get("critical_triangles", ())
+        )
+    }
     design_result["selection"] = {
         **design_result.get("selection", {}),
         "rule": (
@@ -58,6 +72,10 @@ def merge_screenings(
         "selected_cells": int(len(selected)),
         "design_load_selected_cells": int(len(design_rows)),
         "gravity_only_selected_cells": int(len(gravity_rows)),
+        "critical_quads": [list(face) for face in sorted(critical_quads)],
+        "critical_triangles": [
+            list(face) for face in sorted(critical_triangles)
+        ],
     }
     design_result["gravity_only_screening"] = {
         "threshold_pa": cracked_baseline_target_pa,
@@ -155,7 +173,11 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 screening, selection_threshold_pa,
             )
         concrete = config["material"]["concrete"]
-        target = residual_target_tensile_stress_pa(config)
+        target = (
+            float(selection_threshold_pa)
+            if selection_threshold_pa is not None
+            else residual_target_tensile_stress_pa(config)
+        )
         native_wall = cells.ndim == 2 and cells.shape[1] == 8
         native_stress = None
         if native_wall:
@@ -179,7 +201,8 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 from Aster.mixed_topology import native_screening
                 screen = native_screening(
                     {"nodes": coordinates, "hexa8_wall": cells}, native_stress, rows,
-                    float(concrete["tensile_strength_pa"]),
+                    target if candidate_scope == "all_overstressed"
+                    else float(concrete["tensile_strength_pa"]),
                     relative_tolerance=relative_tolerance,
                     max_damage_count=(max_damage_count(config)
                                       if candidate_scope == "configured" else None))
@@ -217,7 +240,11 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 "maximum_wall_displacement_m": float(np.linalg.norm(displacement[wall_nodes], axis=1).max()),
                 "scope": "all wall P1 cells; accepted elastic baseline at design load",
             }
-            if candidate_scope == "all_overstressed" and "residual_target_tensile_stress_pa" in config:
+            if (
+                candidate_scope == "all_overstressed"
+                and not native_wall
+                and "residual_target_tensile_stress_pa" in config
+            ):
                 selected_rows = residual_rows if selection_enabled(config) else np.empty(0, dtype=np.int64)
                 result["selection"] = {
                     "rule": "wall-cell maximum principal tensile stress strictly exceeds the residual target",
@@ -271,9 +298,13 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 selected_rows = np.empty(0, dtype=np.int64)
             elif candidate_scope == "all_overstressed":
                 selected_rows = np.asarray(
+                    result["selection"]["selected_source_rows"]
+                    if native_wall else
                     result["residual_tension_assessment"]["source_rows_above_threshold"]
-                    if "residual_target_tensile_stress_pa" in config else result["overstressed_source_rows"],
-                    dtype=np.int64)
+                    if "residual_target_tensile_stress_pa" in config
+                    else result["overstressed_source_rows"],
+                    dtype=np.int64,
+                )
             elif candidate_scope == "configured":
                 selected_rows = np.asarray(result["selection"]["selected_source_rows"], dtype=np.int64)
             overload_factor = maximum_overload_factor(config)
@@ -309,6 +340,9 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 from Aster.mixed_topology import candidate_region as native_candidate_region
                 membership = native_candidate_region(cells, selected, rings)
                 faces = native_candidate_faces(cells, membership)
+                critical_quads = result["selection"].get("critical_quads")
+                if candidate_scope == "all_overstressed" and critical_quads:
+                    faces = np.asarray(critical_quads, dtype=np.int64).reshape(-1, 4)
             else:
                 membership = candidate_region(cells, regions, selected, rings)
                 faces = region_candidate_faces(cells, regions, membership)
@@ -316,12 +350,7 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
             if continuation:
                 if candidate_scope != "all_overstressed":
                     raise ValueError("Fixed-mesh continuation requires wall-only production selection")
-                if native_wall:
-                    bank = native_candidate_region(cells, selected, 1)
-                    faces = native_candidate_faces(cells, bank)
-                else:
-                    bank = candidate_region(cells, regions, selected, 1)
-                    faces = region_candidate_faces(cells, regions, bank)
+                faces = initial_faces
             while len(faces) > 20000 and rings > 0:
                 rings -= 1
                 membership = (native_candidate_region(cells, selected, rings) if native_wall
@@ -427,8 +456,8 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     "cracked_baseline_target_pa":
                         cracked_baseline_target_tensile_stress_pa(config),
                     "initial_active_faces": int(continuation_arrays["continuation_active_faces"].sum()),
-                    "fixed_bank_cell_rings": 1,
-                    "scope": "initially overstressed wall cells plus one vertex-neighbour halo",
+                    "fixed_bank_cell_rings": 0,
+                    "scope": "facets owned by currently overstressed wall cells",
                 }
             result["solver_controls"] = {
                 key: value for key, value in ((config.get("fracture_debug") or {}).get("aster") or {}).items()
@@ -490,7 +519,12 @@ def _run_mixed_native(
     candidate_scope: str, continuation: bool, hashes: dict,
     screening: Path | None, selection_threshold_pa: float | None,
 ) -> dict:
-    from Aster.mixed_topology import mixed_native_screening, split_mixed_wall_faces
+    from Aster.mixed_topology import (
+        MixedNativeSplit,
+        mixed_interior_faces,
+        mixed_native_screening,
+        split_mixed_wall_faces,
+    )
 
     with np.load(baseline / "three_body_mesh_arrays.npz",
                  allow_pickle=False) as stored:
@@ -537,17 +571,6 @@ def _run_mixed_native(
               if not key.startswith("_")}
     screening_dir = None
     if screening is None:
-        if candidate_scope == "all_overstressed" and "residual_target_tensile_stress_pa" in config:
-            selected_rows = np.asarray(
-                rows[np.linalg.eigvalsh(stress)[:, -1] > target], dtype=np.int64
-            )
-            result["selection"] = {
-                "rule": "wall cell maximum principal tensile stress exceeds residual target",
-                "enabled": selection_enabled(config),
-                "selected_source_rows": selected_rows.tolist(),
-                "selected_cells": int(len(selected_rows)),
-                "threshold_pa": target,
-            }
         screening_dir = output
         result.update(
             source_job_id=job_id,
@@ -562,6 +585,13 @@ def _run_mixed_native(
             configuration_sha256=file_hash(configuration),
         )
         write_json(output / "screening.json", result)
+        manifest.update(
+            status=COMPLETED,
+            screening_sha256=file_hash(output / "screening.json"),
+        )
+        manifest["phase"] = None
+        write_json(output / "manifest.json", manifest)
+        return result
     else:
         screening_dir = screening
         accepted = json.loads((screening / "manifest.json").read_text(encoding="utf-8"))
@@ -582,8 +612,41 @@ def _run_mixed_native(
     if any(int(row) not in lookup for row in selected_rows):
         raise ValueError("Mixed screening selected a source row absent from wall")
     selected = np.asarray([lookup[int(row)] for row in selected_rows], dtype=np.int64)
+    critical_quads = result["selection"].get("critical_quads", ())
+    critical_triangles = result["selection"].get("critical_triangles", ())
     initial = split_mixed_wall_faces(arrays, selected, 0)
-    split = split_mixed_wall_faces(arrays, selected, 1 if continuation else 0)
+    if candidate_scope == "all_overstressed" and (
+        critical_quads or critical_triangles
+    ):
+        quads = np.asarray(critical_quads, dtype=np.int64).reshape(-1, 4)
+        triangles = np.asarray(critical_triangles, dtype=np.int64).reshape(-1, 3)
+        all_quads, all_quad_owners, all_triangles, all_triangle_owners, _ = (
+            mixed_interior_faces(arrays)
+        )
+        quad_lookup = {
+            tuple(sorted(face)): owner
+            for face, owner in zip(all_quads, all_quad_owners)
+        }
+        triangle_lookup = {
+            tuple(sorted(face)): owner
+            for face, owner in zip(all_triangles, all_triangle_owners)
+        }
+        split = MixedNativeSplit(
+            coordinates_m=np.asarray(arrays["nodes"], dtype=float),
+            parent_node_ids=np.arange(len(arrays["nodes"]), dtype=np.int64),
+            quad_faces=quads,
+            quad_owners=np.asarray(
+                [quad_lookup[tuple(sorted(face))] for face in quads],
+                dtype=np.int64,
+            ).reshape(-1, 2),
+            tri_faces=triangles,
+            tri_owners=np.asarray(
+                [triangle_lookup[tuple(sorted(face))] for face in triangles],
+                dtype=np.int64,
+            ).reshape(-1, 2),
+        )
+    else:
+        split = initial
     maximum_faces = int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
         "maximum_candidate_facets", 20000))
     if split.candidate_count > maximum_faces:
@@ -659,8 +722,8 @@ def _run_mixed_native(
             "cracked_baseline_target_pa":
                 cracked_baseline_target_tensile_stress_pa(config),
             "initial_active_faces": int(active_faces.sum()),
-            "fixed_bank_cell_rings": 1 if continuation else 0,
-            "scope": "overstressed wall cells plus one vertex-neighbour halo",
+            "fixed_bank_cell_rings": 0,
+            "scope": "critical overstressed wall facets",
         },
         "solver_controls": {
             key: value

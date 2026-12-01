@@ -1323,8 +1323,12 @@ class AsterFixtureRun(unittest.TestCase):
             comm = render(comm, metadata, joint["tensile_strength_pa"], selection_enabled)
             joint["reservoir_loading"] = metadata
         if preload_error:
-            anchor = ("RESU = STAT_NON_LINE(**preload_options)" if reservoir_depths is None else
-                      "RESU = STAT_NON_LINE(**reservoir_options(preload_excit, -1., 0., weight))")
+            anchor = (
+                "RESU = STAT_NON_LINE(**preload_options)"
+                if reservoir_depths is None else
+                "RESU = STAT_NON_LINE(**reservoir_options(\n"
+                "        preload_excit, cracked_instant, cracked_instant + 1., previous))"
+            )
             self.assertIn(anchor, comm)
             comm = comm.replace(anchor, "raise MemoryError()" if preload_error == "memory"
                                 else "raise RuntimeError('injected intact equilibrium failure')")

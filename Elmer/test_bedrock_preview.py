@@ -20,10 +20,36 @@ from Elmer.bedrock_preview import (
     seated_bedrock_geometry, survey_coordinates,
 )
 from Elmer.model_config import load_config
+from Elmer.regions.bedrock_contours import SmoothBedrockProfile
 from Elmer.regions.tetrahedral import _CELL_FACES
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class SmoothBedrockProfileTests(unittest.TestCase):
+    def test_exact_survey_points_have_continuous_shape_preserving_slope(self):
+        rows = [
+            {"chainage": 0.0, "height": -4.0},
+            {"chainage": 5.0, "height": -8.0},
+            {"chainage": 11.0, "height": -7.0},
+            {"chainage": 18.0, "height": -12.0},
+        ]
+        profile = SmoothBedrockProfile(rows)
+        for row in rows:
+            self.assertAlmostEqual(
+                profile.elevation(row["chainage"]), row["height"], places=10
+            )
+        for chainage in (5.0, 11.0):
+            self.assertAlmostEqual(
+                profile.slope(chainage - 1e-5),
+                profile.slope(chainage + 1e-5),
+                places=4,
+            )
+        monotone_falling = np.linspace(0.0, 5.0, 51)
+        elevations = np.asarray([profile.elevation(x) for x in monotone_falling])
+        self.assertTrue(np.all(np.diff(elevations) <= 0.0))
+        self.assertGreaterEqual(elevations.min(), -8.0)
 
 
 class BedrockPreviewTests(unittest.TestCase):

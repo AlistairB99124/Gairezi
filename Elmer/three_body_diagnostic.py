@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -237,6 +238,8 @@ def prepare(
     config = load_config(output / "config.json")
     # Thickness blocks are only split where springs join them; otherwise the wall stays monolithic.
     concrete = build_combined_structure(output, split_wall_joints=joints == "spring")
+    from .regions.combined_structure import audit_combined_structure
+    audit_combined_structure(concrete)
     if concrete.element_size_target_m is None or concrete.wall_tetrahedral_element_count is None:
         raise RuntimeError("Wall mesh did not report its effective element size and native cell count")
     configured_near_size_m = (config["geometry"]["bedrock"].get("mesh") or {}).get("near_size_m")
@@ -343,17 +346,37 @@ def prepare(
             "construction_hexahedra": concrete.wall_hexa8_element_count,
             "solver_hexahedra": wall_hexa8_cells,
             "wall_tetrahedra": wall_tetra4_cells,
+            "end_tetrahedral_band_m": concrete.end_tetrahedral_band_m,
+            "end_tetrahedral_transition_chainages_m": (
+                list(concrete.end_tetrahedral_transition_chainages_m)
+                if concrete.end_tetrahedral_transition_chainages_m is not None
+                else None
+            ),
             "foundation_wedge_tetrahedra": foundation_wedge_tetra4_cells,
             "generated_hexa8_refinement_nodes": 0,
+            "wall_course_spacing_m": concrete.wall_course_spacing_m,
+            "course_termination": "station_aligned_crest_teeth",
+            "requested_step_elevations_m": [
+                float(joint["z_m"]) for joint in joint_list
+            ],
+            "snapped_step_contour_indices": list(
+                concrete.snapped_step_contour_indices
+            ),
+            "snapped_step_elevation_ranges_m": [
+                list(value_range)
+                for value_range in concrete.snapped_step_elevation_ranges_m
+            ],
         }
-        if foundation.tetrahedra is None or len(foundation.tetrahedra) == 0:
-            raise ValueError("Production foundation must provide conforming TETRA4 cells")
+        if (
+            (foundation.hexahedra is None or len(foundation.hexahedra) == 0)
+            and (foundation.tetrahedra is None or len(foundation.tetrahedra) == 0)
+        ):
+            raise ValueError("Production foundation must provide conforming volume cells")
         print(
             f"      Foundation generated: "
-            f"{foundation.report['construction_tetrahedra']:,} TETRA4 cells "
-            f"across {foundation.report.get('foundation_courses_in_z', 1)} depth courses; "
-            f"{foundation.report['off_wedge_bedrock_tetrahedra']:,} "
-            "off-wedge cells reassigned to bedrock",
+            f"{len(foundation.hexahedra):,} HEXA8 and "
+            f"{len(foundation.tetrahedra):,} TETRA4 cells across "
+            f"{foundation.report.get('foundation_courses_in_z', 1)} depth courses",
             flush=True,
         )
         offset = len(concrete.nodes)
@@ -361,6 +384,27 @@ def prepare(
         concrete_point = {
             tuple(np.round(point, 6)): index for index, point in enumerate(concrete.nodes)
         }
+        concrete_coordinates = np.asarray(concrete.nodes, dtype=float)
+        concrete_tree = None
+
+        def concrete_node_at(point) -> int:
+            coordinate = np.asarray(point, dtype=float)
+            mapped = concrete_point.get(tuple(np.round(coordinate, 6)))
+            if mapped is not None:
+                return int(mapped)
+            nonlocal concrete_tree
+            if concrete_tree is None:
+                from scipy.spatial import cKDTree
+                concrete_tree = cKDTree(concrete_coordinates)
+            distance, nearest = concrete_tree.query(coordinate)
+            if not math.isfinite(float(distance)) or float(distance) > 1e-7:
+                raise ValueError(
+                    "Foundation wall-seat node does not coincide with a concrete "
+                    f"node: nearest distance {float(distance):.3e} m at "
+                    f"{tuple(float(value) for value in coordinate)}"
+                )
+            return int(nearest)
+
         from .regions.tetrahedral import _CELL_FACES, split_face
         source_wall_faces = set()
         source_foundation_faces = set()
@@ -410,13 +454,18 @@ def prepare(
                 else np.empty((0, 3), dtype=np.int64)
             )
         }
+        smooth_foundation = (
+            foundation.report.get("seat_definition") == "smooth_station_profile"
+        )
         for face in foundation.wall_faces:
             source = tuple(
-                concrete_point[tuple(np.round(foundation.points[node], 6))]
+                concrete_node_at(foundation.points[node])
                 for node in face
             )
             wall_interface_faces.append(source)
             if (
+                smooth_foundation
+                or (
                 tuple(sorted(source)) in source_foundation_wedge_faces
                 or any(
                     set(source).issubset(quad)
@@ -426,7 +475,14 @@ def prepare(
                 or np.ptp(
                     np.asarray(foundation.points)[list(face), 2]
                 ) > 1e-8
+                )
             ):
+                if smooth_foundation:
+                    ordinary_wall_interface_faces.append(source)
+                    foundation_wall_faces.append(
+                        tuple(offset + int(node) for node in face)
+                    )
+                    continue
                 wedge_core_interface_faces.append(source)
                 core_wedge_interface_faces.append(
                     tuple(offset + int(node) for node in face)
@@ -548,10 +604,16 @@ def prepare(
         else:
             mapping.append(len(nodes))
             nodes.append(point)
-    rock_cells = [
-        (kind, tuple(mapping[int(n)] for n in cell))
-        for kind, block in rock_blocks.items() for cell in block
-    ]
+    rock_cells = []
+    rock_cell_keys: set[tuple[int, tuple[int, ...]]] = set()
+    for kind, block in rock_blocks.items():
+        for cell in block:
+            mapped = tuple(mapping[int(n)] for n in cell)
+            key = (kind, tuple(sorted(mapped)))
+            if key in rock_cell_keys:
+                continue
+            rock_cell_keys.add(key)
+            rock_cells.append((kind, mapped))
     wall_node_ids = set()
     foundation_node_ids = set()
     for (kind, cell), region in zip(
@@ -579,6 +641,7 @@ def prepare(
     from .regions.tetrahedral import split_face
     face_counts = Counter()
     memberships: dict[tuple[int, ...], set[int]] = {}
+    face_wall_kinds: dict[tuple[int, ...], set[int]] = {}
     for (kind, cell), region in zip(concrete_cells, concrete.region_ids, strict=True):
         for pattern in patterns[kind]:
             face = tuple(cell[i] for i in pattern)
@@ -586,6 +649,8 @@ def prepare(
                 key = tuple(sorted(tri))
                 face_counts[key] += 1
                 memberships.setdefault(key, set()).add(region)
+                if region == WALL_BODY:
+                    face_wall_kinds.setdefault(key, set()).add(kind)
     # Only rock-top faces can meet the concrete. The mesher audits rock volume.
     top_faces = [tuple(mapping[int(n)] for n in face) for face in rock.top_faces]
     for face in top_faces:
@@ -607,6 +672,9 @@ def prepare(
             "Non-manifold concrete/bedrock mesh: "
             f"{repeated[:6]}"
         )
+    mixed_wall_transition_triangles = sum(
+        kinds == {4, 5} for kinds in face_wall_kinds.values()
+    )
     seat = [key for key, value in memberships.items() if value == {3 if foundation_present else WALL_BODY, BEDROCK_BODY}]
     if spring_seat:
         if seat:
@@ -815,8 +883,31 @@ def prepare(
             "locked_contact_oblique_faces": int(
                 geometry.get("locked_contact_oblique_faces", 0)
             ),
+            "smooth_wall_seat": bool(concrete.smooth_seat),
+            "vertical_riser_faces": (
+                0 if concrete.smooth_seat else foundation.report.get(
+                    "riser_fill_tetrahedra", 0
+                )
+            ),
+            "mixed_wall_transition_triangles": int(
+                mixed_wall_transition_triangles
+            ),
             "solver_cell_types": {
-                "wall": "HEXA8", "foundation": "TETRA4", "bedrock": "TETRA4",
+                "wall": (
+                    "MIXED_HEXA8_TETRA4"
+                    if wall_tetra4_cells > 0 and wall_hexa8_cells > 0
+                    else "TETRA4"
+                    if wall_tetra4_cells > 0
+                    else "HEXA8"
+                ),
+                "foundation": (
+                    "HEXA8"
+                    if foundation.hexahedra is not None
+                    and len(foundation.hexahedra) > 0
+                    and len(foundation.tetrahedra) == 0
+                    else "MIXED"
+                ),
+                "bedrock": "TETRA4",
             },
         }
     else:

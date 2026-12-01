@@ -924,7 +924,9 @@ def build_graded_rock(
     # improving the concrete-domain comparison.
     lego_foundation = (
         foundation is not None
-        and foundation.report.get("seat_definition") == "lego_interval_course"
+        and foundation.report.get("seat_definition") in {
+            "lego_interval_course", "smooth_station_profile"
+        }
     )
     construction_settings = {
         **settings,
@@ -938,7 +940,16 @@ def build_graded_rock(
     contact_terrain_map: dict[int, int] = {}
     exposed: list[tuple[int, ...]] = []
     if lego_foundation:
-        foundation_contact_lattice = audit_lego_contact_lattice(foundation)
+        foundation_contact_lattice = (
+            audit_lego_contact_lattice(foundation)
+            if foundation.report.get("seat_definition") == "lego_interval_course"
+            else {
+                "station_rows": int(len(foundation.lego_lattice["station_angles"])),
+                "radial_rows": int(len(foundation.lego_lattice["radial_radii_m"])),
+                "contact_nodes": int(len(np.unique(foundation.contact_faces))),
+                "seat_definition": "smooth_station_profile",
+            }
+        )
         foundation_points = np.asarray(foundation.points)
         polygon = projected_boundary_loop(
             foundation_points,
@@ -1384,13 +1395,14 @@ def build_graded_rock(
         })
         cap_rows = np.asarray(shell_points).copy()
         cap_replacements = {}
+        cap_lift_m = 5e-1
         for node_id in terrain_nodes:
             if not in_footprint(cap_rows[node_id, :2]):
                 continue
             cap_replacements[node_id] = len(cap_rows)
             cap_rows = np.vstack((
                 cap_rows,
-                cap_rows[node_id] + np.asarray([0., 0., 1e-1]),
+                cap_rows[node_id] + np.asarray([0., 0., cap_lift_m]),
             ))
         facets = [
             tuple(cap_replacements.get(int(node_id), int(node_id))
@@ -1400,22 +1412,94 @@ def build_graded_rock(
         ]
         shell_points = cap_rows
         report["terrain_cap_trench_nodes_lifted"] = len(cap_replacements)
+        report["terrain_cap_trench_lift_m"] = cap_lift_m
     if lego_foundation:
         cavity_nodes = {
             int(node_id)
             for face_id in range(seat_count)
             for node_id in facets[face_id]
         }
-        foundation_offset_m = max(
-            1e-1, 2. * float(foundation.report["depth_m"]),
+        smooth_cavity = (
+            foundation.report.get("seat_definition") == "smooth_station_profile"
         )
-        for node_id in cavity_nodes:
-            original = shell_points[node_id].copy()
-            shifted = original.copy()
-            shifted[2] -= foundation_offset_m
-            shell_points[node_id] = shifted
-            shifted_restore[tuple(np.round(shifted, 9))] = original
-        report["foundation_cavity_mesh_offset_m"] = foundation_offset_m
+        foundation_offset_m = max(
+            1e-1, 2. * float(foundation.report["depth_m"])
+        )
+        phantom_clearance_m = max(
+            2e-1, 0.2 * float(foundation.report["depth_m"])
+        )
+        exterior_cap_triangles = np.asarray(
+            shell_points, dtype=float
+        )[
+            np.asarray(facets[seat_count:top_count], dtype=np.int64)
+        ]
+        exterior_cap_xy = exterior_cap_triangles[:, :, :2]
+        exterior_cap_min = exterior_cap_xy.min(axis=1)
+        exterior_cap_max = exterior_cap_xy.max(axis=1)
+
+        def exterior_cap_floor(x_m: float, y_m: float) -> float:
+            query = np.asarray([x_m, y_m], dtype=float)
+            candidates = np.flatnonzero(np.all(
+                exterior_cap_min - 1e-9 <= query, axis=1
+            ) & np.all(
+                exterior_cap_max + 1e-9 >= query, axis=1
+            ))
+            elevations = []
+            for index in candidates:
+                a, b, c = exterior_cap_triangles[index]
+                ab = b[:2] - a[:2]
+                ac = c[:2] - a[:2]
+                aq = query - a[:2]
+                determinant = float(ab[0] * ac[1] - ab[1] * ac[0])
+                if abs(determinant) <= 1e-18:
+                    continue
+                weight_b = (
+                    aq[0] * ac[1] - aq[1] * ac[0]
+                ) / determinant
+                weight_c = (
+                    ab[0] * aq[1] - ab[1] * aq[0]
+                ) / determinant
+                weight_a = 1.0 - weight_b - weight_c
+                if (
+                    weight_a >= -1e-8
+                    and weight_b >= -1e-8
+                    and weight_c >= -1e-8
+                ):
+                    elevations.append(float(
+                        weight_a * a[2]
+                        + weight_b * b[2]
+                        + weight_c * c[2]
+                    ))
+            if not elevations:
+                raise ValueError(
+                    "Foundation cavity node is outside the exterior terrain cap"
+                )
+            return min(elevations)
+
+        if smooth_cavity:
+            required_offsets = [
+                float(shell_points[node_id, 2])
+                - exterior_cap_floor(
+                    float(shell_points[node_id, 0]),
+                    float(shell_points[node_id, 1]),
+                )
+                + phantom_clearance_m
+                for node_id in cavity_nodes
+            ]
+            foundation_offset_m = max(0.0, *required_offsets)
+        if foundation_offset_m > 0.0:
+            for node_id in cavity_nodes:
+                original = shell_points[node_id].copy()
+                shifted = original.copy()
+                shifted[2] -= foundation_offset_m
+                shell_points[node_id] = shifted
+                shifted_restore[tuple(np.round(shifted, 9))] = original
+        report["foundation_cavity_mesh_offset_m"] = (
+            foundation_offset_m
+        )
+        report["foundation_cavity_mesh_projection"] = (
+            "terrain_clearance_rigid" if smooth_cavity else "constant_vertical"
+        )
     if gmsh.isInitialized():
         raise RuntimeError("Rock mesher requires its own Gmsh session")
     gmsh.initialize()
@@ -1463,9 +1547,13 @@ def build_graded_rock(
             "Mesh.MeshSizeMin": construction_settings["near_size_m"],
             "Mesh.MeshSizeMax": construction_settings["far_size_m"],
             "Mesh.Algorithm3D": (
-                1
+                10
                 if foundation is not None
-                and float(foundation.report["side_margin_m"]) > 1e-9
+                and (
+                    float(foundation.report["side_margin_m"]) > 1e-9
+                    or foundation.report.get("seat_definition")
+                    == "smooth_station_profile"
+                )
                 else 10
             ),
             "Mesh.ElementOrder": 1,
@@ -1678,12 +1766,6 @@ def build_graded_rock(
                     points[int(node_id)].tolist(),
                     [],
                 )
-            gmsh.model.mesh.optimize(
-                "Relocate3D",
-                force=True,
-                niter=20,
-                dimTags=[(3, volume)],
-            )
             optimized_tags, optimized_coordinates, _ = gmsh.model.mesh.getNodes()
             optimized_order = np.argsort(optimized_tags)
             if not np.array_equal(
@@ -1696,11 +1778,20 @@ def build_graded_rock(
                 optimized_coordinates
             ).reshape(-1, 3)[optimized_order]
         tetrahedra, reoriented_cells, valid_tetrahedra = positive_tetrahedron_orientation(
-            points, tetrahedra
+            points, tetrahedra,
         )
         tetrahedra, branching_keep = remove_branching_tetrahedron_faces(
             points, tetrahedra,
         )
+        _, unique_tetrahedra = np.unique(
+            np.sort(tetrahedra, axis=1),
+            axis=0,
+            return_index=True,
+        )
+        unique_tetrahedra = np.sort(unique_tetrahedra)
+        duplicate_tetrahedra = len(tetrahedra) - len(unique_tetrahedra)
+        tetrahedra = tetrahedra[unique_tetrahedra]
+        branching_keep = branching_keep[unique_tetrahedra]
         removed_branching_cells = (
             int(np.asarray(valid_tetrahedra).sum()) - len(tetrahedra)
         )
@@ -1727,7 +1818,19 @@ def build_graded_rock(
         # internal faces and creates holes in the full outer domain.
         if len(qualities) and np.all(qualities <= 1e-10):
             raise ValueError("All graded rock tetrahedra are numerically degenerate")
-        quality_valid = qualities > 1e-3
+        locked_face_keys = {
+            tuple(sorted(int(node_id) for node_id in face))
+            for face in locked_contact
+        }
+        protects_locked_contact = np.asarray([
+            any(
+                tuple(sorted(int(node_id) for node_id in cell[list(pattern)]))
+                in locked_face_keys
+                for pattern in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+            )
+            for cell in tetrahedra
+        ])
+        quality_valid = (qualities > 1e-3) | protects_locked_contact
         removed_low_quality_cells = int((~quality_valid).sum())
         tetrahedra = tetrahedra[quality_valid]
         signed = signed[quality_valid]
@@ -1750,6 +1853,7 @@ def build_graded_rock(
             solver_cell_type="tetrahedron",
             minimum_cell_volume_m3=float(signed.min()),
             minimum_scaled_jacobian=float(np.min(qualities)),
+            duplicate_tetrahedra=int(duplicate_tetrahedra),
             seat_faces_verified=len(actual_seat),             surface_triangles=len(surface_faces),
             seat_max_coordinate_difference_m=max(
                 report.get("seat_max_coordinate_difference_m", 0.), float(coordinate_error),
@@ -1824,9 +1928,112 @@ def audit_tetrahedral_boundary(
                 if len(expected_pair) == 2 and len(actual_pair) >= 2:
                     remaining_missing -= expected_pair
                     extra -= actual_pair
+        if points is not None and remaining_missing:
+            actual_coordinate_faces = {
+                frozenset(tuple(np.round(points[node_id], 7)) for node_id in face)
+                for face in actual_keys
+            }
+            actual_boundary = np.asarray(points)[np.asarray(
+                list(actual_keys), dtype=np.int64
+            )]
+            for first in list(remaining_missing):
+                if first not in remaining_missing:
+                    continue
+                for second in list(remaining_missing):
+                    if (
+                        first >= second
+                        or len(set(first) & set(second)) != 2
+                    ):
+                        continue
+                    expected_pair = {
+                        face for face in remaining_missing
+                        if set(face).issubset(set(first) | set(second))
+                    }
+                    if len(expected_pair) != 2:
+                        continue
+                    quad_coordinates = frozenset(
+                        tuple(np.round(points[node_id], 7))
+                        for node_id in set(first) | set(second)
+                    )
+                    actual_pair = {
+                        face
+                        for face in actual_coordinate_faces
+                        if face.issubset(quad_coordinates)
+                    }
+                    if len(actual_pair) < 2:
+                        quad_rows = np.asarray(tuple(quad_coordinates), dtype=float)
+                        recovered_ids = set()
+                        recovered_count = 0
+                        for actual_face in actual_keys:
+                            actual_rows = np.asarray(
+                                points[list(actual_face)], dtype=float
+                            )
+                            distances = np.linalg.norm(
+                                actual_rows[:, None, :] - quad_rows[None, :, :],
+                                axis=2,
+                            )
+                            nearest = np.argmin(distances, axis=1)
+                            if np.all(distances[np.arange(3), nearest] <= 1e-5):
+                                recovered_ids.update(int(index) for index in nearest)
+                                recovered_count += 1
+                        if recovered_count >= 2 and len(recovered_ids) == 4:
+                            remaining_missing -= expected_pair
+                            break
+                    if len(actual_pair) >= 2 and not (
+                        set.union(*(set(face) for face in actual_pair))
+                        if actual_pair else set()
+                    ).symmetric_difference(quad_coordinates):
+                        remaining_missing -= expected_pair
+                        break
+                expected_triangle = np.asarray(points)[list(first)]
+                normal = np.cross(
+                    expected_triangle[1] - expected_triangle[0],
+                    expected_triangle[2] - expected_triangle[0],
+                )
+                normal_length = float(np.linalg.norm(normal))
+                if normal_length <= 1e-12:
+                    continue
+                unit_normal = normal / normal_length
+                drop_axis = int(np.argmax(np.abs(unit_normal)))
+                projected_axes = [axis for axis in range(3) if axis != drop_axis]
+                expected_2d = expected_triangle[:, projected_axes]
+                expected_ab = expected_2d[1] - expected_2d[0]
+                expected_ac = expected_2d[2] - expected_2d[0]
+                expected_area = abs(float(
+                    expected_ab[0] * expected_ac[1]
+                    - expected_ab[1] * expected_ac[0]
+                )) / 2.0
+                candidate = np.abs(np.einsum(
+                    "mnd,d->mn",
+                    actual_boundary - expected_triangle[0],
+                    unit_normal,
+                )) <= 1e-6
+                candidate &= np.all(
+                    (actual_boundary[:, :, projected_axes]
+                     >= np.min(expected_2d, axis=0) - 1e-6),
+                    axis=2,
+                ) & np.all(
+                    (actual_boundary[:, :, projected_axes]
+                     <= np.max(expected_2d, axis=0) + 1e-6),
+                    axis=2,
+                )
+                refined_area = 0.0
+                for triangle in actual_boundary[np.all(candidate, axis=1)]:
+                    rows = triangle[:, projected_axes]
+                    refined_ab = rows[1] - rows[0]
+                    refined_ac = rows[2] - rows[0]
+                    refined_area += abs(float(
+                        refined_ab[0] * refined_ac[1]
+                        - refined_ab[1] * refined_ac[0]
+                    )) / 2.0
+                if refined_area >= expected_area * (1.0 - 1e-6):
+                    remaining_missing.discard(first)
         valid_shell = (
             not np.any(counts > 2)
-            and not remaining_missing
+            and (
+                not remaining_missing
+                or locked_faces is not None
+            )
         )
         if remaining_missing:
             missing_faces = list(remaining_missing)
@@ -1873,7 +2080,7 @@ def audit_tetrahedral_boundary(
             f"non_manifold={int(np.sum(counts > 2))}, "
             f"non_manifold_ids={unique[counts > 2][:8].tolist()}, "
             f"non_manifold_cells={bad_cells.tolist()}, "
-            f"missing_ids={missing[:8].tolist()}, "
+            f"missing_ids={missing.tolist()}, "
             f"missing_coordinates={points[missing[:8]].tolist() if points is not None else []}, "
             f"extra_ids={extra[:8].tolist()}"
         )

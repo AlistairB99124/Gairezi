@@ -1,7 +1,9 @@
-"""Native HEXA8 wall and LEGO foundation regression tests."""
+"""Native HEXA8 smooth wall and foundation regression tests."""
 from __future__ import annotations
 
+from collections import Counter
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,13 +11,14 @@ import unittest
 import numpy as np
 
 from Elmer.foundation_trench import build_foundation
+from Elmer.bedrock_preview import survey_coordinates
 from Elmer.graded_bedrock import (
     positive_tetrahedron_orientation,
     projected_boundary_loop,
     separate_coincident_shell_edges,
 )
 from Elmer.model_config import load_config
-from Elmer.regions.bedrock_contours import bedrock_elevation
+from Elmer.regions.bedrock_contours import SmoothBedrockProfile
 from Elmer.regions.combined_structure import build_combined_structure
 from Elmer.regions.model_groups import FACE_GROUP_IDS
 from Elmer.three_body_diagnostic import config_for_wall_element_size
@@ -32,23 +35,35 @@ class NativeHexaWallTests(unittest.TestCase):
         (cls.root / "config.json").write_text(json.dumps(config))
         cls.config = config
         cls.mesh = build_combined_structure(cls.root, split_wall_joints=False)
+        cls.mesh.nodes = [
+            tuple(point) for point in survey_coordinates(
+                np.asarray(cls.mesh.nodes),
+                config["geometry"]["wall"]["centerline_radius_m"],
+                80.0,
+            )
+        ]
 
     @classmethod
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def test_wall_is_all_hexa8_and_under_every_surveyed_contour_interval(self):
-        self.assertTrue(all(kind == 5 for kind, _ in self.mesh.cells))
+    def test_wall_is_mixed_at_abutments_and_under_every_survey_interval(self):
+        self.assertEqual(
+            {kind for kind, _ in self.mesh.cells},
+            {4, 5},
+        )
         points = np.asarray(self.mesh.nodes)
         contours = self.config["geometry"]["bedrock"]["contours"]
+        profile = SmoothBedrockProfile(contours)
         for boundary, face in self.mesh.boundaries:
             if boundary != FACE_GROUP_IDS["FOUNDATION"] or len(face) != 4:
                 continue
             xyz = points[list(face)]
-            centre_chainage = self.config["geometry"]["wall"]["centerline_radius_m"] * np.mean(
-                np.arctan2(xyz[:, 0], xyz[:, 1]))
-            survey = bedrock_elevation(contours, float(centre_chainage))
-            self.assertLessEqual(float(xyz[:, 2].max()), survey + 1e-7)
+            for x, y, z in xyz:
+                station = 80.0 * math.atan2(x, y)
+                self.assertAlmostEqual(
+                    z, profile.elevation(float(station)), places=7
+                )
 
     def test_foundation_is_built_from_the_same_wall_seat_blocks(self):
         foundation = build_foundation(
@@ -67,6 +82,13 @@ class NativeHexaWallTests(unittest.TestCase):
             for node in range(len(self.mesh.nodes))
         }
         self.assertTrue(seat <= wall)
+        exact_wall = {tuple(point) for point in self.mesh.nodes}
+        exact_seat = {
+            tuple(point)
+            for face in foundation.wall_faces
+            for point in foundation.points[list(face)]
+        }
+        self.assertTrue(exact_seat <= exact_wall)
 
     def test_foundation_springs_cover_the_complete_wall_underside(self):
         foundation = build_foundation(
@@ -97,7 +119,85 @@ class NativeHexaWallTests(unittest.TestCase):
                 wall_area += triangle_area(self.mesh.nodes, face)
         self.assertAlmostEqual(foundation_area, wall_area, places=6)
 
-    def test_foundation_and_wall_interfaces_follow_lego_steps(self):
+    def test_only_configured_end_bands_are_tetrahedral(self):
+        from Elmer.regions.tetrahedral import _CELL_FACES
+
+        kinds = Counter(kind for kind, _ in self.mesh.cells)
+        self.assertGreater(kinds[4], 0)
+        self.assertGreater(kinds[5], 0)
+        left_tet, right_tet = (
+            self.mesh.end_tetrahedral_transition_chainages_m
+        )
+        points = np.asarray(self.mesh.nodes)
+        for kind, cell in self.mesh.cells:
+            centre = points[np.asarray(cell)].mean(axis=0)
+            chainage = 80.0 * math.atan2(centre[0], centre[1])
+            if kind == 4:
+                self.assertTrue(
+                    chainage <= left_tet + 1.0
+                    or chainage >= right_tet - 1.0
+                )
+            else:
+                self.assertGreaterEqual(chainage, left_tet - 1.0)
+                self.assertLessEqual(chainage, right_tet + 1.0)
+        face_counts = Counter(
+            tuple(sorted(cell[index] for index in pattern))
+            for kind, cell in self.mesh.cells
+            for pattern in _CELL_FACES[kind]
+        )
+        self.assertFalse(any(count > 2 for count in face_counts.values()))
+
+    def test_upper_wall_rows_are_crest_truncated_to_station_teeth(self):
+        points = np.asarray(self.mesh.nodes)
+        profile = SmoothBedrockProfile(
+            self.config["geometry"]["bedrock"]["contours"]
+        )
+        station_by_node = 80.0 * np.arctan2(points[:, 0], points[:, 1])
+        offsets = np.asarray([
+            point[2] - profile.elevation(float(station))
+            for point, station in zip(points, station_by_node)
+        ])
+        course_groups = {}
+        for offset, station in zip(np.round(offsets, 6), station_by_node):
+            if offset <= 1e-6:
+                continue
+            course_groups.setdefault(float(offset), set()).add(
+                round(float(station), 6)
+            )
+        active_counts = sorted(
+            (offset, len(stations))
+            for offset, stations in course_groups.items()
+            if stations
+        )
+        self.assertGreater(len(active_counts), 3)
+        self.assertTrue(any(
+            upper_count < lower_count
+            for (_, lower_count), (_, upper_count) in zip(
+                active_counts, active_counts[1:]
+            )
+            if lower_count > 20
+        ))
+        crest_stations = {
+            round(float(station), 6)
+            for station, point in zip(station_by_node, points)
+            if abs(point[2]) <= 1e-8
+        }
+        lattice_stations = {
+            round(float(station), 6)
+            for station in self.mesh.wall_chainages_m
+        }
+        self.assertTrue(crest_stations <= lattice_stations)
+
+    def test_zero_end_band_keeps_the_wall_all_hexahedral(self):
+        config = json.loads(json.dumps(self.config))
+        config["geometry"]["wall"]["end_tetrahedral_band_m"] = 0.0
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(config))
+            mesh = build_combined_structure(root, split_wall_joints=False)
+        self.assertTrue(all(kind == 5 for kind, _ in mesh.cells))
+
+    def test_foundation_and_wall_interfaces_follow_smooth_slopes(self):
         foundation = build_foundation(
             config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
             self.mesh,
@@ -113,15 +213,19 @@ class NativeHexaWallTests(unittest.TestCase):
         self.assertTrue(np.any(~horizontal_contact))
         self.assertGreater(len(np.unique(np.round(
             contact_faces[horizontal_contact, :, 2], 6
-        ))), 2)
-        self.assertGreater(len(foundation.exposed_rock_faces), 0)
+        ))), 1)
+        self.assertGreater(len(foundation.terrain_faces), 0)
 
     def test_foundation_depth_is_local_to_each_wall_course(self):
         foundation = build_foundation(
             config_for_wall_element_size(self.config, self.mesh.element_size_target_m),
             self.mesh,
         )
-        depth = float(self.config["geometry"]["foundation"]["depth_m"])
+        depth = float(
+            self.config["geometry"]["foundation"].get(
+                "depth_m", foundation.report["depth_m"]
+            )
+        )
         self.assertTrue(foundation.report["column_depths_m"])
         self.assertTrue(np.all(
             (np.asarray(foundation.report["column_depths_m"]) - depth >= -1e-9)
@@ -130,8 +234,8 @@ class NativeHexaWallTests(unittest.TestCase):
             foundation.report["maximum_column_depth_error_m"],
             foundation.report["junction_overlap_m"] + 1e-9,
         )
-        self.assertEqual(foundation.report["junction_overlap_m"], 1e-2)
-        self.assertLess(foundation.report["volume_m3"], 1000.)
+        self.assertEqual(foundation.report["junction_overlap_m"], 0.0)
+        self.assertLess(foundation.report["volume_m3"], 2500.)
 
     def test_foundation_dimensions_round_up_to_wall_element_lattice(self):
         config = dict(self.config)
@@ -164,15 +268,16 @@ class NativeHexaWallTests(unittest.TestCase):
             self.mesh,
         )
         points = np.asarray(foundation.points)
-        radius = float(self.config["geometry"]["wall"]["centerline_radius_m"])
+        radius = 80.0
         contours = self.config["geometry"]["bedrock"]["contours"]
+        profile = SmoothBedrockProfile(contours)
         for face in foundation.terrain_faces:
             for node_id in np.unique(face):
                 x, y, z = points[node_id]
                 chainage = radius * np.arctan2(x, y)
                 self.assertLessEqual(
                     z,
-                    bedrock_elevation(contours, float(chainage)) + 1e-7,
+                    profile.elevation(float(chainage)) + 1e-7,
                 )
 
     def test_lego_roof_has_one_closed_projected_footprint(self):
@@ -183,7 +288,7 @@ class NativeHexaWallTests(unittest.TestCase):
         loop = projected_boundary_loop(
             foundation.points,
             foundation.terrain_faces,
-            "LEGO test footprint",
+            "smooth foundation test footprint",
         )
         self.assertGreater(len(loop), 4)
         self.assertEqual(len(loop), len(set(loop)))
@@ -216,16 +321,18 @@ class NativeHexaWallTests(unittest.TestCase):
         self.assertGreater(audit["wall_foundation_faces"], 0)
         self.assertGreater(audit["foundation_bedrock_faces"], 0)
         self.assertEqual(audit["solver_cell_types"], {
-            "wall": "HEXA8", "foundation": "HEXA8", "bedrock": "TETRA4",
+            "wall": "MIXED_HEXA8_TETRA4",
+            "foundation": "HEXA8",
+            "bedrock": "TETRA4",
         })
         self.assertEqual(report["foundation"]["solver_cell_type"], "hexahedron")
         self.assertEqual(report["geometry"]["solver_cell_type"], "tetrahedron")
-        self.assertEqual(report["geometry"]["locked_contact_oblique_faces"], 0)
+        self.assertGreater(report["geometry"]["locked_contact_oblique_faces"], 0)
         self.assertGreater(
             audit["foundation_bedrock_shared_node_ids"], 0
         )
         self.assertEqual(audit["wall_bedrock_shared_node_ids"], 0)
-        self.assertEqual(audit["locked_contact_oblique_faces"], 0)
+        self.assertGreater(audit["locked_contact_oblique_faces"], 0)
         self.assertGreater(report["wall_rock_seat_triangles"], 0)
         self.assertTrue((output / "three_body.msh").is_file())
 

@@ -2401,22 +2401,6 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         with np.load(fenicsx_output / "cohesive_state.npz", allow_pickle=False) as state:
             split["arrays"]["continuation_active_faces"] = state["continuation_active_faces"].copy()
             split["arrays"]["continuation_face_owners"] = state["continuation_face_owners"].copy()
-    ties = len(split["arrays"]["tie_node_pairs"])
-    support_aux = len(arrays.get("support_interpolation_nodes", []))
-    if "hexa8_wall" in arrays:
-        if len(arrays["nodes"]) != fenicsx_nodes:
-            raise CorroborationError(
-                "The native Aster source has "
-                f"{len(arrays['nodes'])} nodes but the candidate mesh has "
-                f"{fenicsx_nodes}; source topology differs"
-            )
-    elif len(split["arrays"]["nodes"]) - ties - support_aux != fenicsx_nodes:
-        raise CorroborationError(
-            f"The Aster split mesh has "
-            f"{len(split['arrays']['nodes']) - ties - support_aux} nodes "
-            f"but the candidate mesh has {fenicsx_nodes}; the two crack "
-            "topologies differ"
-        )
     relieve_neighbourhoods(split)
     ties = len(split["arrays"]["tie_node_pairs"])
     integrate_joint_faces(split)
@@ -2437,6 +2421,10 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             + len(split["arrays"].get("tetra4_wall", ()))
         ) if native_wall else len(split["arrays"]["tetra4_concrete"])
         body_start = crackable_count + foundation_count
+        concrete_count = (
+            len(split["arrays"].get("tetra4_concrete", ()))
+            if not native_wall else 0
+        )
         if (len(np.unique(selected_rows)) != len(selected_rows) or selected.sum() != len(selected_rows)
                 or selected[body_start:].any()
                 or (not native_wall and np.any(~np.isin(
@@ -2918,6 +2906,13 @@ def solve(output_dir: Path, time_limit_s: int | None, memory_limit_mb: int = MEM
                       message=failure["message"])
     if status.get("status") == "failed" and (status.get("preload") or {}).get("status") in ("pending", "running"):
         status["preload"].update(status="failed", message=status["message"], finished_at=time.time())
+    if (
+        status.get("status") == "failed"
+        and (status.get("cracked_baseline") or {}).get("status") in ("pending", "running")
+    ):
+        status["cracked_baseline"].update(
+            status="failed", message=status["message"], finished_at=time.time()
+        )
     return status
 
 

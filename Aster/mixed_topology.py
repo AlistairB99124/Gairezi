@@ -270,6 +270,8 @@ def mixed_native_screening(
             "selected_source_rows": np.unique(np.asarray(source_rows)[selected]).astype(int).tolist(),
             "selected_cells": int(len(selected)),
             "max_damage_count": max_damage_count,
+            "critical_quads": selected_faces[0].tolist(),
+            "critical_triangles": selected_faces[1].tolist(),
         },
         "facet_check": {
             "criterion": "one-sided: max over two concrete cell owners",
@@ -397,6 +399,7 @@ def native_screening(
             "selected_source_rows": np.unique(np.asarray(source_rows)[selected]).astype(int).tolist(),
             "selected_cells": int(len(selected)),
             "max_damage_count": max_damage_count,
+            "critical_quads": faces[critical].tolist(),
         },
         "facet_check": {
             "criterion": "one-sided: max over the two native wall cells of n.sigma.n",

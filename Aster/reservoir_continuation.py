@@ -131,7 +131,6 @@ tail_entries = force_entries(pressure.forces(
     reservoir_loading['tailwater_surface_z_m'], ('tri3_downstream',)))
 tail_load = (AFFE_CHAR_MECA(MODELE=MODELE, FORCE_NODALE=tuple(_F(**e) for e in tail_entries))
              if tail_entries else None)
-continuation_active[:] = False
 history['water_depth_m'] = []
 history['water_surface_z_m'] = []
 status.update(loading_mode='reservoir_filling', reservoir_loading=reservoir_loading,
@@ -284,7 +283,20 @@ try:
             raise RuntimeError(
                 'Gravity cracked baseline has no eligible fixed-bank facet, '
                 f'but wall tension remains {cracked_assessment["maximum_principal_tensile_stress_pa"]:.6g} Pa')
-        selected = eligible.copy()
+        selected = activation_batch(
+            eligible,
+            continuation_arrays['continuation_face_owners'],
+            (
+                cracked_stress if cracked_stress is not None else
+                wall_cell_stress(
+                    continuation_arrays['nodes'],
+                    continuation_arrays['tetra4_concrete'],
+                    cracked_displacement,
+                    continuation_settings['youngs_modulus_pa'],
+                    continuation_settings['poissons_ratio'])
+            ),
+            max(1, continuation_settings['maximum_rounds'] - cracked_round),
+        )
         continuation_active |= selected
         previous = RESU
         next_instant = cracked_instant + 1.
