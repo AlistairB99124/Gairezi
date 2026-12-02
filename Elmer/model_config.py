@@ -629,9 +629,29 @@ class _ConfigValidator:
         if "custom" in root:
             self.validate_custom(root["custom"])
 
-        geometry = self.object(root.get("geometry"), "geometry", CONFIG_KEYS["geometry"],
-                               {"foundation", "target_wall_elements", "target_wall_tetrahedral_elements"})
+        geometry = self.object(
+            root.get("geometry"),
+            "geometry",
+            CONFIG_KEYS["geometry"],
+            {
+                "foundation",
+                "target_wall_elements",
+                "target_wall_tetrahedral_elements",
+                "concrete_hexahedral_order",
+            },
+        )
         if geometry is not None:
+            if "concrete_hexahedral_order" in geometry:
+                self.debug_integer(
+                    geometry["concrete_hexahedral_order"],
+                    "geometry.concrete_hexahedral_order",
+                    8,
+                )
+                if geometry["concrete_hexahedral_order"] not in (8, 20):
+                    self.issue(
+                        "geometry.concrete_hexahedral_order",
+                        "must be 8 or 20",
+                    )
             if "target_wall_elements" in geometry and "target_wall_tetrahedral_elements" in geometry:
                 if geometry["target_wall_elements"] != geometry["target_wall_tetrahedral_elements"]:
                     self.issue("geometry.target_wall_elements",
@@ -1270,6 +1290,15 @@ def residual_target_tensile_stress_pa(config: Mapping[str, object]) -> float:
             or not math.isfinite(value) or value < 0):
         raise ValueError("residual_target_tensile_stress_pa must be finite and nonnegative")
     return float(value)
+
+
+def concrete_hexahedral_order(geometry: Mapping[str, object]) -> int:
+    value = geometry.get("concrete_hexahedral_order", 8)
+    if type(value) is not int or value not in (8, 20):
+        raise ValueError(
+            "geometry.concrete_hexahedral_order must be 8 or 20"
+        )
+    return value
 
 
 def cracked_baseline_target_tensile_stress_pa(config: Mapping[str, object]) -> float:

@@ -49,6 +49,10 @@ import medcoupling as mc  # noqa: E402
 MESH_NAME = "THREE_BODY"
 
 
+def _med_connectivity(norm_type: int, row: np.ndarray) -> list[int]:
+    return [int(value) for value in row]
+
+
 def _build_level(name: str, dim: int, node_coords: "mc.DataArrayDouble",
                   cell_blocks: list[tuple[int, np.ndarray, str]]) -> tuple["mc.MEDCouplingUMesh", list["mc.DataArrayInt"]]:
     """Build one mesh level from ``(norm_type, connectivity, group_name)``
@@ -61,7 +65,7 @@ def _build_level(name: str, dim: int, node_coords: "mc.DataArrayDouble",
     global_index = 0
     for norm_type, conn, group_name in cell_blocks:
         for row in conn:
-            mesh.insertNextCell(norm_type, [int(v) for v in row])
+            mesh.insertNextCell(norm_type, _med_connectivity(norm_type, row))
             if group_name:
                 indices_by_group.setdefault(group_name, []).append(global_index)
             global_index += 1
@@ -110,13 +114,27 @@ def convert(npz_path: Path, med_path: Path) -> None:
     coords = mc.DataArrayDouble(nodes.tolist(), nodes.shape[0], nodes.shape[1])
     coords.setInfoOnComponents(["X [m]", "Y [m]", "Z [m]"])
 
-    native_wall = "hexa8_wall" in data and len(data["hexa8_wall"])
+    hexa20_wall = "hexa20_wall" in data and len(data["hexa20_wall"])
+    native_wall = hexa20_wall or (
+        "hexa8_wall" in data and len(data["hexa8_wall"])
+    )
     if native_wall:
         has_hexa_foundation = (
-            "hexa8_foundation" in data and len(data["hexa8_foundation"]) > 0
+            (
+                "hexa20_foundation" in data
+                and len(data["hexa20_foundation"]) > 0
+            )
+            or (
+                "hexa8_foundation" in data
+                and len(data["hexa8_foundation"]) > 0
+            )
         )
         volume_blocks = [
-            (mc.NORM_HEXA8, data["hexa8_wall"], "WALL"),
+            (
+                mc.NORM_HEXA20 if hexa20_wall else mc.NORM_HEXA8,
+                data["hexa20_wall"] if hexa20_wall else data["hexa8_wall"],
+                "WALL",
+            ),
             (
                 mc.NORM_TETRA4,
                 data["tetra4_wall"] if "tetra4_wall" in data
@@ -126,7 +144,13 @@ def convert(npz_path: Path, med_path: Path) -> None:
         ]
         if has_hexa_foundation:
             volume_blocks.append((
-                mc.NORM_HEXA8, data["hexa8_foundation"], "FOUNDATION"
+                mc.NORM_HEXA20
+                if "hexa20_foundation" in data
+                else mc.NORM_HEXA8,
+                data["hexa20_foundation"]
+                if "hexa20_foundation" in data
+                else data["hexa8_foundation"],
+                "FOUNDATION",
             ))
         if len(data["tetra4_foundation"]):
             volume_blocks.append((
@@ -220,6 +244,13 @@ def convert(npz_path: Path, med_path: Path) -> None:
     ):
         if name in data and len(data[name]):
             face_blocks.append((mc.NORM_QUAD4, data[name], group))
+    for name, group in (
+        ("quad8_upstream", "UPSTREAM"),
+        ("quad8_downstream", "DOWNSTREAM"),
+        ("quad8_crest", "CREST"),
+    ):
+        if name in data and len(data[name]):
+            face_blocks.append((mc.NORM_QUAD8, data[name], group))
     face_mesh, face_group_arrays = _build_level(MESH_NAME, 2, coords, face_blocks)
 
     condensed = "condensed_gravity_load_n" in data

@@ -193,8 +193,18 @@ def build_combined_structure(
     element_size_m = course_compatible_size(
         suggested_size_m, constrained_steps, not_coarser_than=True,
     )
+    print(
+        f"      Building wall lattice at {element_size_m:g} m; "
+        f"native source-cell cap {target:,} ...",
+        flush=True,
+    )
     wall_mesh = build_wall(root, extra_radial_fractions, split_joints, element_size_m)
     wall_count = wall_mesh.source_hexa8_count or wall_element_count(wall_mesh.cells)
+    print(
+        f"      Wall lattice at {wall_mesh.element_size_m:g} m contains "
+        f"{wall_count:,} native source cells",
+        flush=True,
+    )
     for _ in range(50):
         if wall_count <= target:
             break
@@ -206,8 +216,18 @@ def build_combined_structure(
         )
         if next_size_m <= wall_mesh.element_size_m * (1.0 + 1e-12):
             next_size_m = wall_mesh.element_size_m * 1.01
+        print(
+            f"      Coarsening wall lattice to {next_size_m:g} m to meet "
+            f"the {target:,}-cell cap ...",
+            flush=True,
+        )
         wall_mesh = build_wall(root, extra_radial_fractions, split_joints, next_size_m)
         wall_count = wall_mesh.source_hexa8_count or wall_element_count(wall_mesh.cells)
+        print(
+            f"      Wall lattice at {wall_mesh.element_size_m:g} m contains "
+            f"{wall_count:,} native source cells",
+            flush=True,
+        )
     if wall_count > target:
         raise ValueError(
             f"Cannot reduce the wall mesh to {target:,} native HEXA8 cells with "

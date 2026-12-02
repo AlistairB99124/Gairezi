@@ -150,7 +150,7 @@ strength-based selection, as do production configurations without the new
 property. Missing full load or the residual target is reported
 as an incomplete cracking stage, not an engineering success.
 
-`Load Default` starts with a target of 20,000 native wall HEXA8 cells for a lower-cost
+`Load Default` starts with a target of 20,000 native wall construction cells for a lower-cost
 initial check. The mesher's actual cell count may differ. Geometry, supports,
 material properties and residual target are unchanged; coarse-mesh completion
 is not mesh independence or proof that finer meshes will converge.
@@ -175,6 +175,20 @@ The wall is mixed by default: the central span remains HEXA8 while the first
 and last `geometry.wall.end_tetrahedral_band_m` (10 m by default) split the
 same smooth wall lattice into conforming TETRA4. This changes element type,
 not body/material. Set the length to zero to retain an all-HEXA8 wall.
+
+`geometry.concrete_hexahedral_order` is an opt-in experiment switch. Its
+default is 8. Setting 20 elevates the selected wall and foundation hexahedra
+to quadratic HEXA20 at the Aster export boundary and writes QUAD8 wall faces;
+end-band TETRA4 and bedrock TETRA4 remain linear. The first experimental
+baseline is intentionally separate from the production cohesive contract:
+quadratic mixed-order constraints and a quadratic `3D_JOINT` cracking path
+still require their own acceptance checks.
+
+The authoritative bedrock profile is straight in arc-length chainage on the
+80 m reference radius: left grade `-35/101` to the 95 m toe, flat through
+100 m, then right grade `35/73` to the 173 m bank. The contour list in
+`config.json` remains authoritative; the wall and terrain consumers interpolate
+those values piecewise linearly.
 
 ### Gravity-only cracked baseline, reservoir filling and cracked preload
 

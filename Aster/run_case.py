@@ -40,10 +40,9 @@ KNOWN_INSTALL_PATHS = (
 )
 MESH_UNIT = 20  # must match LIRE_MAILLAGE(UNITE=...) in the .comm file.
 RESULT_UNIT = 80  # must match IMPR_RESU(UNITE=...) in the .comm file.
-# Converting mesh_arrays.npz -> mesh.med takes well under a second (measured
-# ~0.5s on the full ~101k-cell mesh); this timeout is just a generous safety
-# margin, not a tuned budget.
-MED_CONVERT_TIMEOUT_S = 120
+# Mesh conversion is part of a user-submitted analysis and must remain available
+# for large jobs; only an explicit overall application time limit may bound it.
+MED_CONVERT_TIMEOUT_S = None
 RESULT_EXTRACT_TIMEOUT_S = None
 # OpenMP threads for Aster solves (export ncpus; run_aster overrides the caller's
 # OMP_NUM_THREADS with this value, default 1). Matches whole_model_crack.DEFAULT_THREADS.
@@ -596,7 +595,12 @@ def run_wsl_case(case_path: Path, output_dir: Path, mesh_dir: Path, arrays_filen
             output_dir, MED_CONVERT_TIMEOUT_S, "conversion.log")
         (run_dir / "conversion.log").write_text(conversion.stdout + conversion.stderr, encoding="utf-8")
         if conversion.returncode in (124, 137):
-            raise subprocess.TimeoutExpired(conversion.args, MED_CONVERT_TIMEOUT_S)
+            if MED_CONVERT_TIMEOUT_S is not None:
+                raise subprocess.TimeoutExpired(conversion.args, MED_CONVERT_TIMEOUT_S)
+            raise RuntimeError(
+                f"WSL MED conversion terminated unexpectedly (exit {conversion.returncode}); "
+                "see run/conversion.log"
+            )
         if conversion.returncode != 0 or not med_path.is_file():
             raise RuntimeError("WSL MED conversion failed; see run/conversion.log")
         export_path = run_dir / f"{export_name}.export"

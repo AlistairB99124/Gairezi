@@ -21,6 +21,13 @@ OUTPUT_ROOT = "aster_crack_submodel"
 REPORT_NAME = "crack_report.json"
 
 
+def preload_requested(config: dict) -> bool:
+    controls = ((config.get("fracture_debug") or {}).get("aster") or {})
+    if controls.get("loading_mode") == "reservoir_filling":
+        return True
+    return float(controls.get("load_factor_start", 0)) > 0.0
+
+
 def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -35,6 +42,7 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         time_limit_s: int | None, relative_tolerance: float = 1e-3) -> dict:
     submitted = json.loads(config.read_text(encoding="utf-8"))
     cracked_target_pa = cracked_baseline_target_tensile_stress_pa(submitted)
+    zero_tension_tolerance_pa = residual_target_tensile_stress_pa(submitted)
     started = time.monotonic()
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = output.resolve() / OUTPUT_ROOT / timestamp
@@ -56,6 +64,116 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         screening = automatic_preparation.run(
             config, model, baseline, screening_dir, job_id=job_id,
             relative_tolerance=relative_tolerance, candidate_scope="all_overstressed")
+        baseline_assessment = screening.get("residual_tension_assessment")
+        if not isinstance(baseline_assessment, dict):
+            raise ValueError("Accepted-baseline screening is missing residual tension assessment")
+        baseline_maximum = baseline_assessment.get(
+            "maximum_principal_tensile_stress_pa")
+        if (
+            isinstance(baseline_maximum, bool)
+            or not isinstance(baseline_maximum, (int, float))
+            or not math.isfinite(baseline_maximum)
+        ):
+            raise ValueError(
+                "Accepted-baseline screening has no finite maximum principal tensile stress"
+            )
+        baseline_above_target = baseline_assessment.get("wall_cells_above_threshold")
+        if (
+            isinstance(baseline_above_target, bool)
+            or not isinstance(baseline_above_target, int)
+            or baseline_above_target < 0
+        ):
+            raise ValueError(
+                "Accepted-baseline screening has no valid wall-cell threshold count"
+            )
+        if (
+            not preload_requested(submitted)
+            and
+            baseline_maximum <= cracked_target_pa
+            and baseline_maximum <= zero_tension_tolerance_pa
+            and baseline_above_target == 0
+        ):
+            reason = (
+                "The accepted design-load elastic baseline is already below the configured "
+                f"{cracked_target_pa:g} Pa cracked-baseline tensile target; no wall crack "
+                "screening, gravity-only solve, or cohesive solve is required."
+            )
+            skipped = {
+                "status": "skipped",
+                "reason": reason,
+                "target_tensile_stress_pa": cracked_target_pa,
+                "maximum_principal_tensile_stress_pa": float(baseline_maximum),
+            }
+            final_round_dir = run_dir / "solve_round_1"
+            status_dir = final_round_dir / "run"
+            status_dir.mkdir(parents=True, exist_ok=False)
+            now = datetime.now(timezone.utc).isoformat()
+            write_json(status_dir / "aster_cohesive_status.json", {
+                "cracked_baseline": dict(
+                    skipped, started_at=now, finished_at=now, load_scope="gravity_only"),
+                "preload": {
+                    "status": "skipped",
+                    "reason": reason,
+                    "started_at": now,
+                    "finished_at": now,
+                },
+            })
+            report = {
+                "status": "completed",
+                "solver": "Code_Aster accepted elastic baseline",
+                "analysis_scope": "wall_cohesive",
+                "engineering_validated": False,
+                "accepted": True,
+                "crack_not_required": True,
+                "reached_load_factor": 1.0,
+                "maximum_principal_tensile_stress_pa": float(baseline_maximum),
+                "baseline_assessment": baseline_assessment,
+                "cracked_baseline": dict(
+                    skipped, load_scope="gravity_only"),
+                "preload": {
+                    "status": "skipped",
+                    "reason": reason,
+                },
+                "opening_assessment": {
+                    "peak_opening_m": 0.0,
+                    "opened_faces": 0,
+                    "separated_faces": 0,
+                    "message": reason,
+                },
+                "paraview": None,
+                "iterations": [],
+                "adaptive_rounds_completed": 0,
+                "candidate_faces": 0,
+                "stop_reason": "baseline_already_below_target",
+                "engineering_goal": {
+                    "description": reason,
+                    "whole_wall_tension_tolerance_pa": zero_tension_tolerance_pa,
+                    "residual_target_tensile_stress_pa": zero_tension_tolerance_pa,
+                    "full_load": True,
+                    "no_unjointed_tensile_growth": True,
+                    "maximum_principal_tensile_stress_pa": float(baseline_maximum),
+                    "zero_tension_reached": True,
+                    "residual_target_reached": True,
+                    "passed": True,
+                },
+            }
+            write_json(run_dir / REPORT_NAME, report)
+            manifest.update(
+                status="completed_not_engineering_validated",
+                reached_load_factor=1.0,
+                peak_opening_m=0.0,
+                candidate_faces=0,
+                remaining_growth_source_rows=0,
+                adaptive_round=0,
+                engineering_goal_passed=True,
+                crack_not_required=True,
+                stop_reason=report["stop_reason"],
+                warning=reason,
+            )
+            print(f"[2/4] {reason}", flush=True)
+            manifest["runtime_s"] = time.monotonic() - started
+            write_json(run_dir / "manifest.json", manifest)
+            return manifest
         gravity_baseline_dir = run_dir / "gravity_only_elastic_screening"
         print(
             f"[2/4] Building the gravity-only <= {cracked_target_pa:g} Pa "
@@ -72,7 +190,6 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         screening = automatic_preparation.merge_screenings(
             screening_dir, gravity_screening_dir, cracked_target_pa)
         print("[3/4] Preparing a fixed bank of interior wall cohesive interfaces ...", flush=True)
-        zero_tension_tolerance_pa = residual_target_tensile_stress_pa(submitted)
         growth_warning = None
         print("[3/4] Preparing cohesive round 1 ...", flush=True)
         candidates_dir = run_dir / "prepared_candidates_1"

@@ -14,7 +14,16 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     body_ids = []
     body_labels = []
     named_bodies = {}
-    if "hexa8_wall" in arrays and len(arrays["hexa8_wall"]):
+    if "hexa20_wall" in arrays and len(arrays["hexa20_wall"]):
+        blocks.append(("hexahedron20", np.asarray(
+            arrays["hexa20_wall"], dtype=np.int64
+        )))
+        body_ids.append(np.full(len(arrays["hexa20_wall"]), 1, dtype=np.int32))
+        body_labels.append(("wall", len(arrays["hexa20_wall"])))
+        named_bodies["wall"] = (
+            "hexahedron20", np.asarray(arrays["hexa20_wall"], dtype=np.int64), 1
+        )
+    elif "hexa8_wall" in arrays and len(arrays["hexa8_wall"]):
         blocks.append(("hexahedron", np.asarray(
             arrays["hexa8_wall"], dtype=np.int64
         )))
@@ -44,13 +53,21 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         body_ids.append(np.full(len(wall_tet), 1, dtype=np.int32))
         body_labels.append(("wall_transition", len(wall_tet)))
         named_bodies["wall_transition"] = ("tetra", wall_tet, 1)
+    foundation_hex20 = np.asarray(arrays.get(
+        "hexa20_foundation", np.empty((0, 20), dtype=np.int64)
+    ), dtype=np.int64)
     foundation_hex = np.asarray(arrays.get(
         "hexa8_foundation", np.empty((0, 8), dtype=np.int64)
     ), dtype=np.int64)
     foundation_tet = np.asarray(arrays.get(
         "tetra4_foundation", np.empty((0, 4), dtype=np.int64)
     ), dtype=np.int64)
-    if len(foundation_hex):
+    if len(foundation_hex20):
+        blocks.append(("hexahedron20", foundation_hex20))
+        body_ids.append(np.full(len(foundation_hex20), 3, dtype=np.int32))
+        body_labels.append(("foundation", len(foundation_hex20)))
+        named_bodies["foundation"] = ("hexahedron20", foundation_hex20, 3)
+    elif len(foundation_hex):
         blocks.append(("hexahedron", foundation_hex))
         body_ids.append(np.full(len(foundation_hex), 3, dtype=np.int32))
         body_labels.append(("foundation", len(foundation_hex)))

@@ -10,7 +10,6 @@ import math
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
 
 from ..model_config import load_config
 
@@ -24,11 +23,11 @@ class ContourPoint:
 
 
 class SmoothBedrockProfile:
-    """C1, shape-preserving seat profile passing through every survey point."""
+    """Exact piecewise-linear seat profile through every survey point."""
 
     def __init__(self, rows: list[ContourPoint | dict]):
         if len(rows) < 2:
-            raise ValueError("A smooth bedrock profile needs at least two survey points")
+            raise ValueError("A bedrock profile needs at least two survey points")
         points = [
             (
                 float(row.chainage_m if isinstance(row, ContourPoint) else row["chainage"]),
@@ -44,52 +43,59 @@ class SmoothBedrockProfile:
             or np.any(np.diff(x) <= 0.0)
         ):
             raise ValueError(
-                "Smooth bedrock survey chainages must be finite and strictly increasing"
+                "Bedrock survey chainages must be finite and strictly increasing"
             )
         self.chainages_m = x
         self.elevations_m = y
-        self._curve = PchipInterpolator(x, y)
-        self._derivative = self._curve.derivative()
-        reconstructed = np.asarray(self._curve(x), dtype=float)
+        self._slopes = np.diff(y) / np.diff(x)
+        reconstructed = np.interp(x, x, y)
         if not np.allclose(reconstructed, y, rtol=0.0, atol=1e-10):
-            raise ValueError("Smooth bedrock interpolant did not preserve survey elevations")
+            raise ValueError("Bedrock interpolant did not preserve survey elevations")
 
     def elevation(self, chainage_m: float) -> float:
         value = float(chainage_m)
         if not math.isfinite(value) or value < self.chainages_m[0] or value > self.chainages_m[-1]:
             raise ValueError(
-                f"Chainage {chainage_m:g} is outside the smooth bedrock contour range"
+                f"Chainage {chainage_m:g} is outside the bedrock contour range"
             )
-        result = float(self._curve(value))
+        result = float(np.interp(value, self.chainages_m, self.elevations_m))
         if not math.isfinite(result):
-            raise ValueError("Smooth bedrock interpolation produced a non-finite elevation")
+            raise ValueError("Bedrock interpolation produced a non-finite elevation")
         return result
 
     def slope(self, chainage_m: float) -> float:
         value = float(chainage_m)
         if not math.isfinite(value) or value < self.chainages_m[0] or value > self.chainages_m[-1]:
             raise ValueError(
-                f"Chainage {chainage_m:g} is outside the smooth bedrock contour range"
+                f"Chainage {chainage_m:g} is outside the bedrock contour range"
             )
-        result = float(self._derivative(value))
+        index = int(np.searchsorted(
+            self.chainages_m, value, side="right"
+        ) - 1)
+        index = min(max(index, 0), len(self._slopes) - 1)
+        result = float(self._slopes[index])
         if not math.isfinite(result):
-            raise ValueError("Smooth bedrock interpolation produced a non-finite slope")
+            raise ValueError("Bedrock interpolation produced a non-finite slope")
         return result
 
     def chainages_at_elevation(self, elevation_m: float) -> tuple[float, ...]:
         value = float(elevation_m)
         if not math.isfinite(value):
             raise ValueError("Seat elevation must be finite")
-        roots = np.asarray(
-            self._curve.solve(value, extrapolate=False),
-            dtype=float,
-        ).ravel()
-        return tuple(
-            float(root)
-            for root in roots
-            if math.isfinite(float(root))
-            and self.chainages_m[0] <= float(root) <= self.chainages_m[-1]
-        )
+        roots: list[float] = []
+        for index, (left, right) in enumerate(zip(
+            self.chainages_m, self.chainages_m[1:]
+        )):
+            left_z = float(self.elevations_m[index])
+            right_z = float(self.elevations_m[index + 1])
+            slope = float(self._slopes[index])
+            if abs(slope) <= 1e-15:
+                if abs(left_z - value) <= 1e-10:
+                    roots.extend((float(left), float(right)))
+                continue
+            if min(left_z, right_z) - 1e-10 <= value <= max(left_z, right_z) + 1e-10:
+                roots.append(float(left + (value - left_z) / slope))
+        return tuple(sorted(set(round(root, 12) for root in roots)))
 
 
 def bedrock_elevation(rows: list[dict], chainage_m: float) -> float:

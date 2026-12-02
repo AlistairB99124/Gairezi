@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SmoothBedrockProfileTests(unittest.TestCase):
-    def test_exact_survey_points_have_continuous_shape_preserving_slope(self):
+    def test_exact_survey_points_have_piecewise_linear_slopes(self):
         rows = [
             {"chainage": 0.0, "height": -4.0},
             {"chainage": 5.0, "height": -8.0},
@@ -41,7 +41,7 @@ class SmoothBedrockProfileTests(unittest.TestCase):
                 profile.elevation(row["chainage"]), row["height"], places=10
             )
         for chainage in (5.0, 11.0):
-            self.assertAlmostEqual(
+            self.assertNotAlmostEqual(
                 profile.slope(chainage - 1e-5),
                 profile.slope(chainage + 1e-5),
                 places=4,
@@ -50,6 +50,38 @@ class SmoothBedrockProfileTests(unittest.TestCase):
         elevations = np.asarray([profile.elevation(x) for x in monotone_falling])
         self.assertTrue(np.all(np.diff(elevations) <= 0.0))
         self.assertGreaterEqual(elevations.min(), -8.0)
+
+    def test_regularized_config_uses_straight_arc_length_grades(self):
+        config = load_config(ROOT / "config.json")
+        rows = config["geometry"]["bedrock"]["contours"]
+        profile = SmoothBedrockProfile(rows)
+        left_grade = -35.0 / 101.0
+        right_grade = 35.0 / 73.0
+        for row in rows:
+            chainage = float(row["chainage"])
+            expected = (
+                5.0 + left_grade * (chainage + 6.0)
+                if chainage <= 95.0
+                else -30.0
+                if chainage <= 100.0
+                else -30.0 + right_grade * (chainage - 100.0)
+            )
+            self.assertAlmostEqual(
+                float(row["height"]), expected, places=10
+            )
+            self.assertAlmostEqual(
+                profile.elevation(chainage), expected, places=10
+            )
+        self.assertAlmostEqual(
+            profile.chainages_at_elevation(0.0)[0],
+            -6.0 + 5.0 / -left_grade,
+            places=10,
+        )
+        self.assertAlmostEqual(
+            profile.chainages_at_elevation(0.0)[1],
+            100.0 + 30.0 / right_grade,
+            places=10,
+        )
 
 
 class BedrockPreviewTests(unittest.TestCase):

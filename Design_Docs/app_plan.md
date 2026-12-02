@@ -33,10 +33,10 @@ wall is native HEXA8 and the first/last configured
 created by deterministic splitting of the same smooth lattice. The transition
 shares exact TRI3 subdivisions of every former QUAD4. Foundation remains native
 HEXA8. Far-field bedrock remains graded TETRA4 so the irregular bounded rock
-domain does not
-multiply the concrete mesh by an order of magnitude. The wall seat is a
-shape-preserving C1 profile that passes exactly through every surveyed contour
-point. Wall rows are offset from that seat by a common course spacing and
+domain does not multiply the concrete mesh by an order of magnitude. The wall
+seat is the exact piecewise-linear profile defined by the authoritative
+contour rows; the current bank is two straight 80 m-radius arc-chainage grades
+with a 95--100 m flat. Wall rows are offset from that seat by a common course spacing and
 terminate station-by-station at the crest. Higher rows therefore become
 shorter and form jagged crest teeth; no new crest-intersection stations are
 interpolated. Thickness-step levels select the nearest active course contour,
@@ -52,6 +52,14 @@ Aster candidates are QUAD4 facets in the HEXA8 centre and TRI3 facets in the
 TETRA4 ends, with native HEXA8/PENTA6 cohesive joints respectively.
 The legacy `geometry.target_wall_tetrahedral_elements` key remains readable on
 old files; new saves use `geometry.target_wall_elements` as a native-cell cap.
+
+`geometry.concrete_hexahedral_order` is an opt-in 8/20 experiment switch.
+Order 20 elevates wall and foundation HEXA8 export to native HEXA20 and writes
+QUAD8 concrete faces while retaining linear TETRA4 end bands and bedrock. The
+installed Aster runtime accepts a native HEXA20 `3D_JOINT` (`MEFI_HEXA20`),
+but mixed-order HEX20/TETRA4 hanging-edge constraints and quadratic cohesive
+activation/export remain separate acceptance work. Order 8 stays the production
+default.
 
 New defaults explicitly use `fracture_debug.aster.loading_mode =
 "reservoir_filling"`, starting at `water_depth_start_m = 27` and rising by

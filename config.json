@@ -14,8 +14,8 @@
   },
   "geometry": {
     "foundation": {
-      "depth_elements": 1,
-      "side_margin_elements": 0,
+      "depth_elements": 2,
+      "side_margin_elements": 1,
       "support": {
         "model": "spring",
         "spring_n_per_m3": {
@@ -27,13 +27,14 @@
     },
     "global_element_size_m": 0.5,
     "local_element_size_m": 0.1,
-    "target_wall_elements": 20000,
+    "target_wall_elements": 50000,
+    "concrete_hexahedral_order": 8,
     "wall": {
-      "radial_width_m": 4.0,
+      "radial_width_m": 4.5,
       "height_m": 30.0,
       "upstream_radius_m": 80.0,
-      "centerline_radius_m": 78,
-      "downstream_radius_m": 76,
+      "centerline_radius_m": 77.75,
+      "downstream_radius_m": 75.5,
       "step_end_taper_ratio": 1,
       "end_tetrahedral_band_m": 20.0,
       "joint_support": {
@@ -65,79 +66,79 @@
         },
         {
           "chainage": 0,
-          "height": 3
+          "height": 2.920792079208
         },
         {
           "chainage": 5,
-          "height": 0
+          "height": 1.188118811881
         },
         {
           "chainage": 10,
-          "height": -2
+          "height": -0.544554455446
         },
         {
           "chainage": 15,
-          "height": -4
+          "height": -2.277227722772
         },
         {
           "chainage": 20,
-          "height": -5
+          "height": -4.009900990099
         },
         {
           "chainage": 25,
-          "height": -6
+          "height": -5.742574257426
         },
         {
           "chainage": 30,
-          "height": -9
+          "height": -7.475247524752
         },
         {
           "chainage": 35,
-          "height": -11
+          "height": -9.207920792079
         },
         {
           "chainage": 40,
-          "height": -14
+          "height": -10.940594059406
         },
         {
           "chainage": 45,
-          "height": -17
+          "height": -12.673267326733
         },
         {
           "chainage": 50,
-          "height": -19
+          "height": -14.405940594059
         },
         {
           "chainage": 55,
-          "height": -21
+          "height": -16.138613861386
         },
         {
           "chainage": 60,
-          "height": -22
+          "height": -17.871287128713
         },
         {
           "chainage": 65,
-          "height": -23
+          "height": -19.60396039604
         },
         {
           "chainage": 70,
-          "height": -24
+          "height": -21.336633663366
         },
         {
           "chainage": 75,
-          "height": -26
+          "height": -23.069306930693
         },
         {
           "chainage": 80,
-          "height": -27
+          "height": -24.80198019802
         },
         {
           "chainage": 85,
-          "height": -28
+          "height": -26.534653465347
         },
         {
           "chainage": 90,
-          "height": -29
+          "height": -28.267326732673
         },
         {
           "chainage": 95,
@@ -149,59 +150,59 @@
         },
         {
           "chainage": 105,
-          "height": -29
+          "height": -27.602739726027
         },
         {
           "chainage": 110,
-          "height": -29
+          "height": -25.205479452055
         },
         {
           "chainage": 115,
-          "height": -28
+          "height": -22.808219178082
         },
         {
           "chainage": 120,
-          "height": -27
+          "height": -20.41095890411
         },
         {
           "chainage": 125,
-          "height": -26
+          "height": -18.013698630137
         },
         {
           "chainage": 130,
-          "height": -22
+          "height": -15.616438356164
         },
         {
           "chainage": 135,
-          "height": -20
+          "height": -13.219178082192
         },
         {
           "chainage": 140,
-          "height": -17
+          "height": -10.821917808219
         },
         {
           "chainage": 145,
-          "height": -14
+          "height": -8.424657534247
         },
         {
           "chainage": 150,
-          "height": -9
+          "height": -6.027397260274
         },
         {
           "chainage": 155,
-          "height": -5
+          "height": -3.630136986301
         },
         {
           "chainage": 160,
-          "height": -1
+          "height": -1.232876712329
         },
         {
           "chainage": 162,
-          "height": 0
+          "height": -0.27397260274
         },
         {
           "chainage": 167,
-          "height": 3
+          "height": 2.123287671233
         },
         {
           "chainage": 173,
@@ -245,7 +246,7 @@
     }
   },
   "loads": {
-    "apply_hydraulic": true,
+    "apply_hydraulic": false,
     "gravity": -9.81,
     "water_height": 30.0,
     "tailwater_head": 3.0,
@@ -291,7 +292,7 @@
       "loading_mode": "reservoir_filling",
       "water_depth_start_m": 27.0,
       "water_depth_increment_m": 0.5,
-      "maximum_iterations": 60,
+      "maximum_iterations": 100,
       "relative_residual_tolerance": 0.000005,
       "line_search_iterations": 12,
       "subdivision_levels": 8,

@@ -797,6 +797,7 @@ class ModelConfigTests(unittest.TestCase):
                 changed = copy.deepcopy(payload)
                 changed["damage_selection"]["lift_joints"][key] = good
                 validate_config(changed)
+
         # include_base_contact is informational: the seat is a spring layer and softening it
         # is no longer a precondition (a softer seat takes the heel lift away from the plane).
         changed = copy.deepcopy(payload)
@@ -848,6 +849,24 @@ class ModelConfigTests(unittest.TestCase):
         changed["outputs"]["cracking_risk"] = True
         changed["cracking"] = []
         validate_config(changed)
+
+    def test_concrete_hexahedral_order_defaults_to_8_and_accepts_only_8_or_20(self):
+        from Elmer.model_config import concrete_hexahedral_order
+
+        config = load_config(CONFIG_PATH)
+        geometry = config["geometry"]
+        saved = geometry.pop("concrete_hexahedral_order", None)
+        try:
+            self.assertEqual(concrete_hexahedral_order(geometry), 8)
+            geometry["concrete_hexahedral_order"] = 20
+            validate_config(config)
+            self.assertEqual(concrete_hexahedral_order(geometry), 20)
+            geometry["concrete_hexahedral_order"] = 12
+            with self.assertRaises(ConfigurationValidationError):
+                validate_config(config)
+        finally:
+            if saved is not None:
+                geometry["concrete_hexahedral_order"] = saved
 
     def test_damage_selection_warns_about_choices_that_defeat_the_weak_joint(self):
         from Elmer.model_config import collect_warnings

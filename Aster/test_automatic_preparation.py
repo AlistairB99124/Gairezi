@@ -12,6 +12,94 @@ from Aster.test_automatic_cohesive import column_fixture, fixture_manifest, fixt
 
 
 class AutomaticPreparationTests(unittest.TestCase):
+    def test_mixed_native_screening_emits_residual_tension_assessment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "baseline"
+            baseline.mkdir()
+            output = root / "screening"
+            output.mkdir()
+            config_path = root / "config.json"
+            config_path.write_text("{}", encoding="utf-8")
+            nodes = np.asarray([
+                [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+                [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
+            ])
+            arrays = {
+                "nodes": nodes,
+                "hexa8_wall": np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]]),
+                "tetra4_wall": np.asarray([[0, 1, 2, 4]]),
+                "source_cell_rows": np.asarray([21, 22]),
+            }
+            np.savez(baseline / "three_body_mesh_arrays.npz", **arrays)
+            np.savez(
+                baseline / "aster_full_displacement.npz",
+                coordinates_m=nodes,
+                displacement_m=np.full_like(nodes, .001),
+            )
+            (baseline / "run").mkdir()
+            stress = np.asarray([
+                np.diag([100000., 0., 0.]),
+                np.diag([200000., 0., 0.]),
+            ])
+            np.savez(
+                baseline / "run" / "aster_result_fields.npz",
+                crackable_cell_stress_pa=stress,
+            )
+            config = {
+                "material": {
+                    "concrete": {
+                        "tensile_strength_pa": 2000000.,
+                        "cohesive_fracture_energy_j_m2": 150.,
+                    }
+                }
+            }
+            screen = {
+                "maximum_principal_tensile_stress_pa": 200000.,
+                "peak_location_m": [0.25, 0.25, 0.25],
+                "peak_source_row": 22,
+                "overstressed_source_rows": [],
+                "selection": {
+                    "enabled": True,
+                    "selected_source_rows": [],
+                    "selected_cells": 0,
+                    "critical_quads": [],
+                    "critical_triangles": [],
+                },
+                "facet_check": {
+                    "interior_wall_facets": 0,
+                    "critical_facets": 0,
+                },
+            }
+            with patch(
+                "Aster.mixed_topology.mixed_native_screening",
+                return_value=screen,
+            ) as mixed:
+                result = prep._run_mixed_native(
+                    config_path,
+                    baseline,
+                    output,
+                    {
+                        "status": "running",
+                        "config_digest": "fixture",
+                    },
+                    config,
+                    "fixture",
+                    1e-3,
+                    "all_overstressed",
+                    False,
+                    {},
+                    None,
+                    500000.,
+                )
+            self.assertEqual(mixed.call_args.args[3], 500000.)
+            assessment = result["residual_tension_assessment"]
+            self.assertEqual(assessment["threshold_pa"], 500000.)
+            self.assertEqual(assessment["maximum_principal_tensile_stress_pa"], 200000.)
+            self.assertEqual(assessment["wall_cells_above_threshold"], 0)
+            self.assertEqual(assessment["source_rows_above_threshold"], [])
+            self.assertGreater(assessment["maximum_wall_displacement_m"], 0.)
+
     def test_explicit_water_option_reaches_native_renderer_without_enabling_uplift(self):
         from Aster import automatic_cohesive as native
         from Aster.hydraulic_loads import CRACK_WATER_SETTINGS

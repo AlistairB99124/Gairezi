@@ -146,7 +146,9 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     if arrays_path.is_file():
         with np.load(arrays_path, allow_pickle=False) as stored:
             compact_groups = bool(stored.get("compact_spring_groups", False))
-            native_wall = "hexa8_wall" in stored
+            native_wall = (
+                "hexa20_wall" in stored or "hexa8_wall" in stored
+            )
             has_wall_tetra = len(stored.get("tetra4_wall", ())) > 0
             rock_surface_groups = {
                 key for key in ("ROCK_BOTTOM", "ROCK_SIDES")

@@ -15,7 +15,11 @@ def export(fields_path: Path, vtu_path: Path | None = None) -> Path:
         stress = np.asarray(fields["stress_pa"], dtype=float)
         cells = []
         geometry = []
-        for name, cell_type in (("vtu_hexa8", "hexahedron"), ("vtu_tetra4", "tetra")):
+        for name, cell_type in (
+            ("vtu_hexa20", "hexahedron20"),
+            ("vtu_hexa8", "hexahedron"),
+            ("vtu_tetra4", "tetra"),
+        ):
             if name not in fields or len(fields[name]) == 0:
                 continue
             block = np.asarray(fields[name], dtype=np.int64)

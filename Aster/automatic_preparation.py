@@ -561,7 +561,14 @@ def _run_mixed_native(
         else residual_target_tensile_stress_pa(config)
     )
     result = mixed_native_screening(
-        arrays, stress, rows, float(concrete["tensile_strength_pa"]),
+        arrays,
+        stress,
+        rows,
+        (
+            target
+            if candidate_scope == "all_overstressed"
+            else float(concrete["tensile_strength_pa"])
+        ),
         relative_tolerance=relative_tolerance,
         max_damage_count=(
             max_damage_count(config) if candidate_scope == "configured" else None
@@ -569,6 +576,29 @@ def _run_mixed_native(
     )
     result = {key: value for key, value in result.items()
               if not key.startswith("_")}
+    principal = np.linalg.eigvalsh(
+        0.5 * (stress + stress.transpose(0, 2, 1))
+    )[:, -1]
+    residual_rows = rows[principal > target]
+    wall_nodes = np.unique(np.concatenate([
+        block.reshape(-1) for block in blocks
+    ]))
+    result["residual_tension_assessment"] = {
+        "threshold_pa": target,
+        "maximum_principal_tensile_stress_pa": float(principal.max()),
+        "peak_centroid_xyz_m": result["peak_location_m"],
+        "wall_cells_above_threshold": int(np.count_nonzero(principal > target)),
+        "source_rows_above_threshold": residual_rows.tolist(),
+        "maximum_wall_displacement_m": float(
+            np.linalg.norm(displacement[wall_nodes], axis=1).max()
+        ),
+        "scope": "all native HEXA8/TETRA4 wall cells; accepted elastic baseline at design load",
+    }
+    result["selection"]["threshold_pa"] = (
+        target
+        if candidate_scope == "all_overstressed"
+        else float(concrete["tensile_strength_pa"])
+    )
     screening_dir = None
     if screening is None:
         screening_dir = output

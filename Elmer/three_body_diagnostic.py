@@ -1068,9 +1068,57 @@ End
         + support_header[1]
         + text.replace("combined_results_mpi", result_name),
     )
+    contour_rows = config["geometry"]["bedrock"]["contours"]
+    profile_rows = [tuple(map(float, (row["chainage"], row["height"])))
+                    for row in contour_rows]
+    flat_pairs = [
+        (left, right)
+        for left, right in zip(profile_rows, profile_rows[1:])
+        if abs(left[1] - right[1]) <= 1e-12
+    ]
+    flat_left, flat_right = (
+        (flat_pairs[0][0], flat_pairs[-1][1])
+        if flat_pairs else (profile_rows[0], profile_rows[-1])
+    )
+    left_grade = (
+        (flat_left[1] - profile_rows[0][1])
+        / (flat_left[0] - profile_rows[0][0])
+    )
+    right_grade = (
+        (profile_rows[-1][1] - flat_right[1])
+        / (profile_rows[-1][0] - flat_right[0])
+    )
+    crest_left = (
+        profile_rows[0][0]
+        - profile_rows[0][1] / left_grade
+    )
+    crest_right = (
+        flat_right[0]
+        - flat_right[1] / right_grade
+    )
+    bedrock_profile = {
+        "reference_radius_m": 80.0,
+        "interpolation": "piecewise_linear_arc_chainage",
+        "left_grade_m_per_m": float(left_grade),
+        "right_grade_m_per_m": float(right_grade),
+        "flat_chainage_m": [
+            float(flat_left[0]), float(flat_right[0])
+        ],
+        "flat_elevation_m": float(flat_left[1]),
+        "crest_crossings_m": [
+            float(crest_left), float(crest_right)
+        ],
+        "left_arc_angle_rad": float(
+            (flat_left[0] - profile_rows[0][0]) / 80.0
+        ),
+        "right_arc_angle_rad": float(
+            (profile_rows[-1][0] - flat_right[0]) / 80.0
+        ),
+    }
     report = {
         "foundation": foundation.report if foundation_present else {"present": False},
         "wall_solver_refinement": wall_refinement if foundation_present else None,
+        "bedrock_profile": bedrock_profile,
         "conforming_interface_audit": interface_quad_audit,
         "foundation_bedrock_connection": ("bonded" if bonded_bedrock else "spring") if foundation_present else None,
         "wall_foundation_connection": "bonded" if bonded_foundation else "spring" if foundation_present else None,
@@ -1149,7 +1197,7 @@ End
         # source-construction triangle count, not production volume topology.
         "wall_rock_seat_triangles": int(seat_count),
         "wall_underside": {
-            "profile": "stepped_45deg_chamfer" if foundation_present else "piecewise_linear_bedrock_contours",
+            "profile": "piecewise_linear_bedrock_contours",
             "elevation_quantization": foundation_present,
             "radial_extent": "full_wall_thickness",
         },

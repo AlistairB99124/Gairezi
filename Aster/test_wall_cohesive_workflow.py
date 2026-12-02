@@ -35,6 +35,136 @@ class AdaptiveGrowthTests(unittest.TestCase):
             workflow.main()
         self.assertIsNone(run.call_args.kwargs["time_limit_s"])
 
+    def test_below_target_baseline_skips_all_additional_solves(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = root / "config.json"
+        config.write_text(json.dumps({
+            "residual_target_tensile_stress_pa": 500000.,
+        }), encoding="utf-8")
+        model = root / "model"
+        model.mkdir()
+        (model / "three_body.msh").write_text("mesh", encoding="utf-8")
+        screening = {
+            "residual_tension_assessment": {
+                "threshold_pa": 500000.,
+                "maximum_principal_tensile_stress_pa": 500000.,
+                "wall_cells_above_threshold": 0,
+            }
+        }
+        with patch.object(workflow.automatic_preparation, "run",
+                          return_value=screening) as prepare, \
+                patch.object(workflow.gravity_only_screening, "run") as gravity, \
+                patch.object(workflow.automatic_cohesive, "run") as cohesive:
+            manifest = workflow.run(
+                config=config, model=model, baseline=root / "baseline",
+                output=root / "output", job_id="fixture", time_limit_s=None)
+        self.assertEqual(manifest["status"], "completed_not_engineering_validated")
+        self.assertEqual(manifest["stop_reason"], "baseline_already_below_target")
+        self.assertTrue(manifest["engineering_goal_passed"])
+        self.assertTrue(manifest["crack_not_required"])
+        prepare.assert_called_once()
+        gravity.assert_not_called()
+        cohesive.assert_not_called()
+        run_dir = next((root / "output" / workflow.OUTPUT_ROOT).iterdir())
+        report = json.loads((run_dir / workflow.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertTrue(report["engineering_goal"]["passed"])
+        self.assertEqual(report["opening_assessment"]["peak_opening_m"], 0.)
+        status = json.loads(
+            (run_dir / "solve_round_1" / "run" / "aster_cohesive_status.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(status["cracked_baseline"]["status"], "skipped")
+
+    def test_missing_finite_screening_assessment_fails_without_solver(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = root / "config.json"
+        config.write_text(json.dumps({}), encoding="utf-8")
+        model = root / "model"
+        model.mkdir()
+        (model / "three_body.msh").write_text("mesh", encoding="utf-8")
+        with patch.object(workflow.automatic_preparation, "run",
+                          return_value={"residual_tension_assessment": {
+                              "maximum_principal_tensile_stress_pa": float("nan"),
+                              "wall_cells_above_threshold": 0,
+                          }}), \
+                patch.object(workflow.gravity_only_screening, "run") as gravity:
+            manifest = workflow.run(
+                config=config, model=model, baseline=root / "baseline",
+                output=root / "output", job_id="fixture", time_limit_s=None)
+        self.assertEqual(manifest["status"], "failed")
+        self.assertIn("finite maximum", manifest["error"])
+        gravity.assert_not_called()
+
+    def test_below_target_baseline_does_not_skip_requested_reservoir_preload(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = root / "config.json"
+        config.write_text(json.dumps({
+            "residual_target_tensile_stress_pa": 500000.,
+            "fracture_debug": {
+                "aster": {
+                    "loading_mode": "reservoir_filling",
+                    "water_depth_start_m": 27.,
+                }
+            },
+        }), encoding="utf-8")
+        model = root / "model"
+        model.mkdir()
+        (model / "three_body.msh").write_text("mesh", encoding="utf-8")
+        screening = {
+            "residual_tension_assessment": {
+                "threshold_pa": 500000.,
+                "maximum_principal_tensile_stress_pa": 100000.,
+                "wall_cells_above_threshold": 0,
+            }
+        }
+        preparation = {"candidate_faces": 0}
+        solved = {
+            "status": "completed",
+            "accepted": True,
+            "solver": "Code_Aster",
+            "reached_load_factor": 1.,
+            "maximum_principal_tensile_stress_pa": 100000.,
+            "opening_assessment": {"peak_opening_m": 0.},
+            "paraview": {"directory": "results"},
+            "growth_source_rows": [],
+            "cracked_baseline": {
+                "status": "completed",
+                "maximum_principal_tensile_stress_pa": 0.,
+            },
+            "preload": {"status": "completed"},
+        }
+        (root / "output").mkdir(exist_ok=True)
+        with patch.object(
+            workflow.automatic_preparation,
+            "run",
+            side_effect=[screening, screening, preparation],
+        ), patch.object(
+            workflow.automatic_preparation,
+            "merge_screenings",
+            return_value=screening,
+        ), patch.object(workflow.gravity_only_screening, "run") as gravity, \
+                patch.object(
+                    workflow.automatic_cohesive,
+                    "run",
+                    return_value=solved,
+                ) as cohesive:
+            manifest = workflow.run(
+                config=config,
+                model=model,
+                baseline=root / "baseline",
+                output=root / "output",
+                job_id="fixture",
+                time_limit_s=None,
+            )
+        self.assertEqual(manifest["status"], "completed_not_engineering_validated")
+        gravity.assert_called_once()
+        cohesive.assert_called_once()
+
     def run_workflow(self, result, fracture_debug=None, residual_target=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -52,7 +182,12 @@ class AdaptiveGrowthTests(unittest.TestCase):
             if kwargs.get("screening") is None:
                 workflow.write_json(output / "screening.json", {"overstressed_source_rows": [1]})
                 workflow.write_json(output / "manifest.json", {})
-                return {}
+                return {
+                    "residual_tension_assessment": {
+                        "maximum_principal_tensile_stress_pa": 600000.,
+                        "wall_cells_above_threshold": 1,
+                    }
+                }
             faces = [(1, 2, 3)]
             vertices = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
             parent = vertices.ravel()

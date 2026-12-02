@@ -593,11 +593,12 @@ def build_uniform_wall(
         tuple(sorted(triangle))
         for face in keyed_base_faces for triangle in split_face(tuple(node_ids[key] for key in face))
     }
+    node_coordinates = np.asarray(nodes, dtype=float)
     foundation_faces = []
     for face in keyed_foundation_faces:
         numeric_face = tuple(node_ids[key] for key in face)
         for triangle in split_face(numeric_face):
-            xyz = np.asarray(nodes)[[node_id - 1 for node_id in triangle]]
+            xyz = node_coordinates[[node_id - 1 for node_id in triangle]]
             if (
                 len({int(node_id) for node_id in triangle}) == 3
                 and np.linalg.norm(np.cross(xyz[1] - xyz[0], xyz[2] - xyz[0]))
@@ -629,6 +630,11 @@ def build_uniform_wall(
     lattice_of_node = [lattice_key for lattice_key, _ in node_keys]
 
     boundaries = []
+    print(
+        f"      Wall lattice expanded to {len(cells):,} volume cells and "
+        f"{len(face_counts):,} unique faces; classifying boundaries ...",
+        flush=True,
+    )
     thickening_inner_m, crest_downstream_m = min(downstream_radii_m), downstream_radii_m[0]
     for key, count in face_counts.items():
         if count != 1:
@@ -735,6 +741,11 @@ def build_uniform_wall(
             boundary_id = OTHER_BOUNDARY_ID
         boundaries.append((boundary_id, face))
 
+    print(
+        f"      Wall construction complete: {len(cells):,} volume cells, "
+        f"{len(boundaries):,} boundary faces",
+        flush=True,
+    )
     return UniformWallMesh(
         nodes, cells, boundaries, chainages_m, base_levels_m, element_size_m,
         node_blocks, step_levels_m if split_joints else (),

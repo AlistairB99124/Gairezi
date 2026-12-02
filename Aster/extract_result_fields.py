@@ -171,10 +171,18 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
     native_hexa_foundation = False
     if mesh_arrays_path.is_file():
         with np.load(mesh_arrays_path) as array_file:
-            native_wall = "hexa8_wall" in array_file
+            native_wall = (
+                "hexa20_wall" in array_file or "hexa8_wall" in array_file
+            )
             native_hexa_foundation = (
-                "hexa8_foundation" in array_file
-                and len(array_file["hexa8_foundation"]) > 0
+                (
+                    "hexa20_foundation" in array_file
+                    and len(array_file["hexa20_foundation"]) > 0
+                )
+                or (
+                    "hexa8_foundation" in array_file
+                    and len(array_file["hexa8_foundation"]) > 0
+                )
             )
     if native_wall and "FOUNDATION" in groups:
         required_groups = {"WALL", "FOUNDATION"}
@@ -257,13 +265,26 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                     ]
                     catalog_blocks = []
                     for category, key, body in (
-                        ("wall_hex", "hexa8_wall", 1),
+                        (
+                            "wall_hex",
+                            "hexa20_wall"
+                            if "hexa20_wall" in arrays
+                            else "hexa8_wall",
+                            1,
+                        ),
                         ("wall_tet", "tetra4_wall", 1),
-                        ("foundation_hex", "hexa8_foundation", 3),
+                        (
+                            "foundation_hex",
+                            "hexa20_foundation"
+                            if "hexa20_foundation" in arrays
+                            else "hexa8_foundation",
+                            3,
+                        ),
                         ("foundation_tet", "tetra4_foundation", 3),
                     ):
                         source = np.asarray(arrays.get(
-                            key, np.empty((0, 8 if "hex" in key else 4),
+                            key, np.empty((0, 20 if key.startswith("hexa20")
+                                           else 8 if "hex" in key else 4),
                                            dtype=np.int64)
                         ), dtype=np.int64)
                         catalog_blocks.append((category, body, source))
@@ -353,6 +374,16 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                     np.testing.assert_allclose(
                         points[cells], arrays["nodes"][source_cells], rtol=0., atol=1e-9)
                 if native_wall:
+                    extra["vtu_hexa20"] = np.asarray(
+                        [actual for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 20],
+                        dtype=np.int64,
+                    ).reshape(-1, 20)
+                    extra["vtu_hexa20_geometry_ids"] = np.asarray(
+                        [entry[2] for actual, entry in zip(result_cells, matched)
+                         if len(actual) == 20],
+                        dtype=np.int64,
+                    )
                     extra["vtu_hexa8"] = np.asarray(
                         [actual for actual, entry in zip(result_cells, matched)
                          if len(actual) == 8],
@@ -421,7 +452,11 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                     extra[f"body_{body}_mask"] = mask
                 if native_wall:
                     sizes = {
-                        "wall_hex": len(arrays["hexa8_wall"]),
+                        "wall_hex": len(
+                            arrays["hexa20_wall"]
+                            if "hexa20_wall" in arrays
+                            else arrays["hexa8_wall"]
+                        ),
                         "wall_tet": len(arrays.get("tetra4_wall", ())),
                     }
                     tensors = {

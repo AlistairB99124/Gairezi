@@ -14,6 +14,8 @@ from .bedrock_preview import (
 )
 from .regions.bedrock_contours import bedrock_elevation
 
+HXT_CONSTRAINED_NODE_LIMIT = 24_000
+
 
 @dataclass
 class RockMesh:
@@ -1547,13 +1549,8 @@ def build_graded_rock(
             "Mesh.MeshSizeMin": construction_settings["near_size_m"],
             "Mesh.MeshSizeMax": construction_settings["far_size_m"],
             "Mesh.Algorithm3D": (
-                10
-                if foundation is not None
-                and (
-                    float(foundation.report["side_margin_m"]) > 1e-9
-                    or foundation.report.get("seat_definition")
-                    == "smooth_station_profile"
-                )
+                4
+                if lego_foundation and len(used) > HXT_CONSTRAINED_NODE_LIMIT
                 else 10
             ),
             "Mesh.ElementOrder": 1,
@@ -1601,7 +1598,38 @@ def build_graded_rock(
             len(np.unique(np.asarray(foundation.contact_faces)))
             if lego_foundation else 0
         )
-        gmsh.model.mesh.generate(3)
+        volume_algorithms = (
+            ((4, "Frontal"),)
+            if lego_foundation and len(used) > HXT_CONSTRAINED_NODE_LIMIT
+            else ((10, "HXT"),)
+        )
+        volume_mesh_errors = []
+        for attempt, (algorithm, algorithm_name) in enumerate(volume_algorithms):
+            if attempt:
+                gmsh.model.mesh.clear([(3, volume)])
+            gmsh.option.setNumber("Mesh.Algorithm3D", algorithm)
+            try:
+                print(
+                    f"      Generating bedrock volume with {algorithm_name} ...",
+                    flush=True,
+                )
+                gmsh.model.mesh.generate(3)
+            except Exception as error:
+                detail = f"{algorithm_name}: {error}"
+                volume_mesh_errors.append(detail)
+                print(
+                    f"      {algorithm_name} bedrock volume meshing failed: {error}; "
+                    f"{'trying fallback' if attempt + 1 < len(volume_algorithms) else 'no fallbacks remain'}",
+                    flush=True,
+                )
+                continue
+            report["volume_mesh_algorithm"] = algorithm_name
+            break
+        else:
+            raise RuntimeError(
+                "Bedrock volume meshing failed with all configured algorithms: "
+                + "; ".join(volume_mesh_errors)
+            )
         gmsh.model.mesh.optimize(
             "Relocate3D",
             force=True,

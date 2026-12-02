@@ -564,10 +564,14 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     source_config_path = source_mesh.parent / "config.json"
     if not source_config_path.is_file():
         raise MeshExportError("Native mixed export requires source config.json")
-    from Elmer.model_config import bedrock_analysis_mode
-    analysis_mode = bedrock_analysis_mode(json.loads(
+    from Elmer.model_config import bedrock_analysis_mode, concrete_hexahedral_order
+    source_configuration = json.loads(
         source_config_path.read_text(encoding="utf-8")
-    ))
+    )
+    analysis_mode = bedrock_analysis_mode(source_configuration)
+    hexahedral_order = concrete_hexahedral_order(
+        source_configuration["geometry"]
+    )
     rock_bottom_tag: int | None = None
     rock_side_tags: tuple[int, ...] = ()
     if analysis_mode == "full_volume":
@@ -983,14 +987,45 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     support_nodes, support_matrices = _retained_support(
         dense, contract["support_nodes"], contract["support_matrices"],
     )
+    if hexahedral_order == 20:
+        from Aster.hexa20 import elevate_hexa8, elevate_quad4
+        elevated = elevate_hexa8(nodes, (wall, hex_foundation))
+        nodes = elevated.nodes
+        wall, hex_foundation = elevated.blocks
+        elevated_faces = {}
+        for name, rows in face_rows.items():
+            if name in (
+                "quad4_upstream", "quad4_downstream", "quad4_crest"
+            ) and len(rows):
+                elevated_faces[name.replace("quad4_", "quad8_")] = (
+                    elevate_quad4(rows, elevated.edge_nodes)
+                )
+            else:
+                elevated_faces[name] = rows
+        face_rows = elevated_faces
+        source_node_ids = np.concatenate((
+            np.asarray(kept, dtype=np.int64),
+            np.full(len(elevated.added_node_edges), -1, dtype=np.int64),
+        ))
+    else:
+        source_node_ids = np.asarray(kept, dtype=np.int64)
     arrays = {
         "nodes": nodes,
-        "hexa8_wall": wall,
         "tetra4_wall": tet_wall,
-        "hexa8_foundation": hex_foundation,
         "tetra4_foundation": tet_foundation,
         "hexa8_bedrock": hex_bedrock,
         "tetra4_bedrock": tet_bedrock,
+        **(
+            {
+                "hexa20_wall": wall,
+                "hexa20_foundation": hex_foundation,
+            }
+            if hexahedral_order == 20
+            else {
+                "hexa8_wall": wall,
+                "hexa8_foundation": hex_foundation,
+            }
+        ),
         **face_rows,
         "poi1_rock_bottom_nodes": np.unique(np.concatenate((
             face_rows["tri3_rock_bottom"].ravel(), face_rows["quad4_rock_bottom"].ravel()
@@ -1014,8 +1049,9 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             hex_bedrock_rows,
             tet_bedrock_rows,
         )),
-        "source_node_ids": kept,
+        "source_node_ids": source_node_ids,
         "compact_spring_groups": np.array(True),
+        "concrete_hexahedral_order": np.array(hexahedral_order, dtype=np.int64),
     }
     if contract["bedrock_analysis_mode"] == "elastic_layer":
         from Aster.support_trace import add_consistent_support
@@ -1029,11 +1065,21 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     manifest = {
         "schema_version": 2,
         "native_wall_topology": (
-            "MIXED_HEXA8_TETRA4" if len(tet_wall) else "HEXA8"
+            (
+                "MIXED_HEXA20_TETRA4"
+                if hexahedral_order == 20 and len(tet_wall)
+                else "HEXA20"
+                if hexahedral_order == 20
+                else "MIXED_HEXA8_TETRA4"
+                if len(tet_wall)
+                else "HEXA8"
+            )
         ),
         "native_foundation_topology": (
             "MIXED_HEXA8_TETRA4"
             if len(hex_foundation) and len(tet_foundation)
+            else "HEXA20"
+            if hexahedral_order == 20 and len(hex_foundation)
             else "HEXA8" if len(hex_foundation) else "TETRA4"
         ),
         "native_bedrock_topology": (
@@ -1058,8 +1104,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             for i, matrix in enumerate(arrays["support_matrices_n_per_m"])
         ],
         "simplifications_vs_elmer": [
-            f"Native HEXA8 wall with {len(tet_wall)} TETRA4 transition wall cells, "
-            f"{len(hex_foundation)} HEXA8 and {len(tet_foundation)} TETRA4 "
+            f"Native HEXA{hexahedral_order} wall with {len(tet_wall)} TETRA4 transition wall cells, "
+            f"{len(hex_foundation)} HEXA{hexahedral_order} and {len(tet_foundation)} TETRA4 "
             f"foundation cells, "
             f"and {('HEXA8 bedrock' if len(hex_bedrock) else 'TETRA4 bedrock' if len(tet_bedrock) else 'elastic-layer support')}; "
             "mixed TRI/QUAD boundaries."
