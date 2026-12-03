@@ -35,7 +35,9 @@ def quality(mesh_path: Path) -> dict:
     distance = cKDTree(points[np.unique(tetrahedra[labels == 1])]).query(centres)[0]
     edges = np.stack([np.linalg.norm(p[:, a] - p[:, b], axis=1) for a in range(4) for b in range(a)], axis=1)
     report = {"mesh": str(mesh_path), "distance_definition": "tet centroid to nearest wall vertex", "bodies": {}}
-    for body, name in ((1, "wall"), (2, "bedrock"), (3, "foundation")):
+    for body, name in (
+        (1, "wall"), (2, "bedrock"), (3, "foundation"), (5, "crest"),
+    ):
         selected = labels == body
         if not selected.any():
             continue

@@ -483,7 +483,7 @@ class FoundationTopologyTests(unittest.TestCase):
     def test_separate_concrete_foundation_body(self):
         self.assertEqual(
             self.report["solver_body_ids"],
-            {"wall": 1, "bedrock": 2, "foundation": 3},
+            {"wall": 1, "crest": 5, "bedrock": 2, "foundation": 3},
         )
         self.assertEqual(self.report["foundation"]["material"], "concrete")
         text = (self.output / "dam_model.sif").read_text()
@@ -499,7 +499,7 @@ class FoundationTopologyTests(unittest.TestCase):
     def test_foundation_is_hexahedral_for_radial_steps(self):
         self.assertEqual(
             self.report["solver_body_ids"],
-            {"wall": 1, "bedrock": 2, "foundation": 3},
+            {"wall": 1, "crest": 5, "bedrock": 2, "foundation": 3},
         )
         self.assertEqual(self.report["foundation"]["foundation_courses_in_z"], 1)
         self.assertEqual(self.report["foundation"]["solver_cell_type"], "hexahedron")
@@ -646,8 +646,10 @@ class FoundationTopologyTests(unittest.TestCase):
         self.assertAlmostEqual(
             self.report["geometry"]["mesh_grading"]["near_size_m"], effective_size,
         )
-        self.assertEqual(self.report["mesh_sizing"]["scope"],
-                         "wall body only; foundation and bedrock are excluded from the wall tetrahedral element target")
+        self.assertIn(
+            "crest, foundation and bedrock are excluded",
+            self.report["mesh_sizing"]["scope"],
+        )
         config = load_config(ROOT / "config.json")
         # The class fixture pins the legacy stepped wall; mirror it here.
         config["geometry"]["wall"].update(copy.deepcopy(LEGACY_STEPPED_WALL))
@@ -720,8 +722,10 @@ class StaircaseSourceTests(unittest.TestCase):
         cls.foundation = build_foundation(config, tetrahedralize_structure(cls.wall))
 
     def test_riser_overlap_wall_and_foundation_are_hexa8_only(self):
-        self.assertNotIn(5, self.wall.region_ids)
-        self.assertEqual({kind for kind, _ in self.wall.cells}, {5})
+        self.assertIn(5, self.wall.region_ids)
+        self.assertEqual({kind for (kind, _), region in zip(
+            self.wall.cells, self.wall.region_ids
+        ) if region != 5}, {5})
         self.assertEqual({5}, {
             kind for (kind, _), region in zip(self.wall.cells, self.wall.region_ids)
             if region == 1 and kind == 5

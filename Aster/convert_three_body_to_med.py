@@ -142,6 +142,21 @@ def convert(npz_path: Path, med_path: Path) -> None:
                 "WALL_TETRA",
             ),
         ]
+        crest_hexa = (
+            data["hexa20_crest"] if "hexa20_crest" in data
+            else data["hexa8_crest"] if "hexa8_crest" in data
+            else np.empty((0, 20 if hexa20_wall else 8), dtype=np.int64)
+        )
+        if len(crest_hexa):
+            volume_blocks.append((
+                mc.NORM_HEXA20 if hexa20_wall else mc.NORM_HEXA8,
+                crest_hexa,
+                "CREST_BODY",
+            ))
+        if "tetra4_crest" in data and len(data["tetra4_crest"]):
+            volume_blocks.append((
+                mc.NORM_TETRA4, data["tetra4_crest"], "CREST_BODY"
+            ))
         if has_hexa_foundation:
             volume_blocks.append((
                 mc.NORM_HEXA20
@@ -216,8 +231,16 @@ def convert(npz_path: Path, med_path: Path) -> None:
             concrete_count = (len(data["hexa8_wall"]) + (
                 len(data["tetra4_wall"]) if "tetra4_wall" in data else 0
             ) + (
+                len(data["hexa20_crest"]) if "hexa20_crest" in data
+                else len(data["hexa8_crest"]) if "hexa8_crest" in data else 0
+            ) + (
+                len(data["tetra4_crest"]) if "tetra4_crest" in data else 0
+            ) + (
+                len(data["hexa20_foundation"])
+                if "hexa20_foundation" in data else
                 len(data["hexa8_foundation"])
-                if has_hexa_foundation else len(data["tetra4_foundation"])
+                if has_hexa_foundation and "hexa8_foundation" in data
+                else len(data["tetra4_foundation"])
             )
                               if native_wall else len(data["tetra4_concrete"]))
             bedrock_count = len(data["tetra4_bedrock"]) + (

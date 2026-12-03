@@ -10,13 +10,27 @@ foundation is either retained or condensed into a coupled support; the
 condensation does not model nonlinear foundation contact. Reservoir-connected
 crack-face pressure may be enabled independently of base uplift.
 
-The root `residual_target_tensile_stress_pa` selects production wall cells by
-maximum principal tensile stress and sets the residual assessment threshold.
-It is configured in the authoritative JSON file, preserved by WPF, and not
-editable in the desktop. Material tensile strength remains the cohesive
-initiation parameter; selecting facets does not force their opening.
-A completed stage requires a converged full-load solution and
-the configured threshold to be met. New runs use a fixed bank covering the
+The cohesive controls have separate roles.
+`cohesive_selected_target_lower_pa` and
+`cohesive_selected_target_upper_pa` form an inclusive range on wall-cell
+maximum principal tensile stress for fixed-bank eligibility. Reservoir-
+filling runs select from the intact final-depth Code_Aster screen. Selected
+cells receive eligible interior cohesive interfaces, but selection does not
+force them to open. Cells outside the range, including cells above the upper
+bound, are reported and remain outside that fixed bank.
+
+`residual_target_tensile_stress_pa` is the whole-wall completion criterion. A
+completed cracking stage requires a converged accepted full-load solution
+whose maximum principal tensile stress across **all** wall cells is at or
+below this target. `cracked_baseline_target_tensile_stress_pa` is a separate
+intermediate gravity-stage target. When the intact gravity-only Aster screen is
+already at or below it, the cracked gravity solve is recorded as skipped and
+the cohesive preload starts immediately; otherwise the cracked gravity solve
+is retained. Material tensile strength and fracture energy remain unchanged.
+
+For example, 0–2,000,000 Pa selects every wall cell in that inclusive stress
+interval, while 500,000 Pa requires the final whole-wall maximum to reach
+500,000 Pa or less. New runs use a fixed bank covering the
 initially overstressed wall region plus one vertex-neighbour halo, with
 independent dormant-facet constraints. Additional bank facets are activated
 from updated wall stresses without rebuilding the mesh, and
@@ -27,7 +41,8 @@ initial model size. Results are not engineering validated.
 Historical `ENDO_FISS_EXP`, FEniCSx, seeded and painted methods are development
 records, not the current production crack solver.
 
-Production concrete remains one wall body with a mixed topology: the central
+Production concrete is split into a wall and a separate one-element crest
+body. The wall retains a mixed topology: the central
 wall is native HEXA8 and the first/last configured
 `geometry.wall.end_tetrahedral_band_m` (default 10 m) are conforming TETRA4
 created by deterministic splitting of the same smooth lattice. The transition
@@ -48,14 +63,23 @@ for the constrained TETRA4 bedrock cavity; diagonal-compatible contact faces
 are retained exactly. The production smooth concrete model contains no riser
 fill, vertical wall-seat steps, or foundation TETRA4. The transition introduces
 no separate body or material and does not add nodes.
+The crest is one effective wall element high and has no overhang in chainage
+or radius. It reuses every conforming wall-top face and fills all omitted
+station/radial footprint intervals with TETRA4 beneath one common flat top
+plane, without extending below the `z=0` wall datum.
+Wall and crest are bonded through the same nodes and material. The physical
+volume name is `CREST_BODY` (body 5);
+the exterior upper load face retains the `CREST` boundary name. Wall cracking
+inventories intentionally remain wall-only.
 Aster candidates are QUAD4 facets in the HEXA8 centre and TRI3 facets in the
 TETRA4 ends, with native HEXA8/PENTA6 cohesive joints respectively.
 The legacy `geometry.target_wall_tetrahedral_elements` key remains readable on
 old files; new saves use `geometry.target_wall_elements` as a native-cell cap.
 
 `geometry.concrete_hexahedral_order` is an opt-in 8/20 experiment switch.
-Order 20 elevates wall and foundation HEXA8 export to native HEXA20 and writes
-QUAD8 concrete faces while retaining linear TETRA4 end bands and bedrock. The
+Order 20 elevates wall, crest and foundation HEXA8 export to native HEXA20 and writes
+QUAD8 concrete faces while retaining linear TETRA4 end bands, crest gap fill
+and bedrock. The
 installed Aster runtime accepts a native HEXA20 `3D_JOINT` (`MEFI_HEXA20`),
 but mixed-order HEX20/TETRA4 hanging-edge constraints and quadratic cohesive
 activation/export remain separate acceptance work. Order 8 stays the production
@@ -66,7 +90,7 @@ New defaults explicitly use `fracture_debug.aster.loading_mode =
 `water_depth_increment_m = 0.5`. Full self-weight, condensed gravity and
 source-configured tailwater remain constant. Upstream hydrostatic pressure
 follows the moving waterline with exact clipped-triangle nodal integration;
-crest surcharge starts only above crest and connected open crack pressure
+crest surcharge starts only above the actual raised crest top and connected open crack pressure
 uses the current reservoir head without legacy scaling. For the surveyed
 datum -30 m, 27 m is 3 m below crest, 30 m reaches crest, and 33 m includes
 the 3 m surcharge. The upstream datum is not the foundation-volume minimum.

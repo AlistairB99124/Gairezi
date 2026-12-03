@@ -67,7 +67,7 @@ def audit_source_materials(source_mesh: Path) -> dict:
         diagnostic = json.loads((model / "diagnostic.json").read_text(encoding="utf-8"))
         solver_ids = diagnostic["solver_body_ids"]
         if solver_ids.get("wall") != 1 or set(solver_ids) - {
-            "wall", "foundation", "mortar_fill"
+            "wall", "crest", "foundation", "mortar_fill"
         }:
             raise ValueError("Invalid reduced concrete solver body mapping")
         mortar = "mortar_fill" in solver_ids
@@ -81,6 +81,10 @@ def audit_source_materials(source_mesh: Path) -> dict:
             assignments.append((2, 1))
             if not re.search(r"Target Bodies\(1\)\s*=\s*2", block("Body", 2)):
                 raise ValueError("Reduced foundation solver body must target converted Elmer region 2")
+        if "crest" in solver_ids:
+            if solver_ids["crest"] != 5:
+                raise ValueError("Crest must use Elmer Body 5")
+            assignments.append((5, 1))
         if mortar:
             # The fill is its own body with its own material and weight (Material 2 / Body Force 2).
             assignments.append((3, 2))
@@ -89,6 +93,8 @@ def audit_source_materials(source_mesh: Path) -> dict:
     else:
         mortar = False
         assignments = [(1, 1), (2, 2), (3, 1)]
+        if re.search(r"(?m)^Body 5\s*$", text):
+            assignments.append((5, 1))
     for body, material in assignments:
         value = block("Body", body)
         for key, number in (("Material", material), ("Body Force", material), ("Equation", 1)):

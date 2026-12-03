@@ -220,7 +220,10 @@ class ThreeBodyDiagnosticTests(unittest.TestCase):
             output = Path(directory)
             report = prepare(root, output)
             text = (output / "diagnostic.sif").read_text()
-            self.assertEqual(report["solver_body_ids"], {"wall": 1, "bedrock": 2})
+            self.assertEqual(
+                report["solver_body_ids"],
+                {"wall": 1, "crest": 5, "bedrock": 2},
+            )
             self.assertGreater(report["wall_rock_seat_triangles"], 0)
             self.assertEqual(report["wall_underside"]["profile"], "piecewise_linear_bedrock_contours")
             self.assertEqual(report["joints"], "bonded")

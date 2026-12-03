@@ -932,6 +932,8 @@ def limit_cracking_bedrock(
             for key in (
                 "hexa8_wall",
                 "tetra4_wall",
+                "hexa8_crest",
+                "tetra4_crest",
                 "hexa8_foundation",
                 "tetra4_foundation",
             )
@@ -1104,6 +1106,7 @@ def limit_cracking_bedrock(
 def _compact_array_nodes(arrays: dict) -> np.ndarray:
     volume_keys = (
         "hexa8_wall", "tetra4_wall", "tetra4_concrete",
+        "hexa8_crest", "tetra4_crest",
         "hexa8_foundation", "tetra4_foundation",
         "hexa8_bedrock", "tetra4_bedrock",
     )
@@ -1124,6 +1127,7 @@ def _compact_array_nodes(arrays: dict) -> np.ndarray:
     remap[used] = np.arange(len(used))
     connectivity_keys = (
         "hexa8_wall", "tetra4_wall", "tetra4_concrete",
+        "hexa8_crest", "tetra4_crest",
         "hexa8_foundation", "tetra4_foundation",
         "hexa8_bedrock", "tetra4_bedrock",
         "tri3_upstream", "tri3_downstream", "tri3_crest",
@@ -1802,6 +1806,8 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
     native_assignments = (
         "        _F(GROUP_MA=('WALL', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
         "        _F(GROUP_MA=('WALL', 'WALL_TETRA', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
+        "        _F(GROUP_MA=('WALL', 'CREST_BODY', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
+        "        _F(GROUP_MA=('WALL', 'WALL_TETRA', 'CREST_BODY', 'FOUNDATION'), MATER=CONCRETE_MAT),\n",
     )
     if base_comm.count(anchors["concrete_mat"]) == 0:
         matches = [value for value in native_assignments if base_comm.count(value) == 1]
@@ -2073,6 +2079,8 @@ def joint_component(field, component):
 
 
 def joint_gauss(field, component):
+    if not JOINT_CELLS:
+        return np.empty(0), np.empty(0, dtype=np.int64)
     values, description = field.toSimpleFieldOnCells().getValuesWithDescription(
         [component], ['JOINTS'])
     return np.asarray(values, dtype=float), np.asarray(description[0], dtype=np.int64)
@@ -2325,7 +2333,10 @@ FIN()
         if joint.get("reservoir_loading") is not None:
             from Aster.reservoir_continuation import render as render_reservoir
             comm = render_reservoir(comm, joint["reservoir_loading"], joint["tensile_strength_pa"],
-                                    joint["reservoir_loading"]["selection_enabled"])
+                                    joint["reservoir_loading"]["selection_enabled"],
+                                    bool(joint["continuation"].get(
+                                        "skip_cracked_baseline", False
+                                    )))
         else:
             comm = render_preload(comm, preload_factor(joint.get("solver_controls") or {}),
                                   joint["tensile_strength_pa"])
@@ -2416,11 +2427,15 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             len(split["arrays"].get("hexa8_foundation", ()))
             + len(split["arrays"].get("tetra4_foundation", ()))
         ) if native_wall else 0
+        crest_count = (
+            len(split["arrays"].get("hexa8_crest", ()))
+            + len(split["arrays"].get("tetra4_crest", ()))
+        ) if native_wall else 0
         crackable_count = (
             len(split["arrays"]["hexa8_wall"])
             + len(split["arrays"].get("tetra4_wall", ()))
         ) if native_wall else len(split["arrays"]["tetra4_concrete"])
-        body_start = crackable_count + foundation_count
+        body_start = crackable_count + crest_count + foundation_count
         concrete_count = (
             len(split["arrays"].get("tetra4_concrete", ()))
             if not native_wall else 0
@@ -3008,7 +3023,7 @@ def mixed_unjointed_overstress(
         0.5 * (stress + stress.transpose(0, 2, 1))
     )[:, -1]
     jointed = np.asarray([
-        any(tuple(sorted(cell[list(pattern)])) in joint_faces
+        any(tuple(sorted(cell[index] for index in pattern)) in joint_faces
             for pattern in face_patterns)
         for cell, face_patterns in zip(cells, patterns)
     ], dtype=bool)
@@ -3658,6 +3673,7 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
                 joint_lips = np.asarray(arrays["penta6_joints"], dtype=np.int64) \
                     if "penta6_joints" in arrays else np.empty((0, 6), dtype=np.int64)
             native_final_stress = None
+            native_crest_stress = None
             if joint.get("continuation") is not None:
                 active_faces = arrays["continuation_active_faces"].astype(bool)
                 rounds = report["continuation_rounds"]
@@ -3666,6 +3682,8 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
                         active_faces = checkpoint["active_faces"].astype(bool)
                         if "wall_cell_stress_pa" in checkpoint and len(checkpoint["wall_cell_stress_pa"]):
                             native_final_stress = checkpoint["wall_cell_stress_pa"].copy()
+                        if "crest_cell_stress_pa" in checkpoint:
+                            native_crest_stress = checkpoint["crest_cell_stress_pa"].copy()
                 report["active_candidate_faces"] = int(active_faces.sum())
                 if not mixed_concrete:
                     joint_lips = joint_lips[active_faces]
@@ -3711,10 +3729,15 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         wall_principal = np.linalg.eigvalsh(final_stress)[:, -1]
         report["residual_tension_assessment"] = {
             "threshold_pa": target,
+            "threshold_key": "residual_target_tensile_stress_pa",
+            "threshold_role": "whole-wall final-load completion criterion",
             "maximum_principal_tensile_stress_pa": float(wall_principal.max()),
             "peak_centroid_xyz_m": cracked["tensile_peak_centroid_xyz_m"],
             "wall_cells_above_threshold": int(np.count_nonzero(wall_principal > target)),
-            "scope": "all wall P1 cells at the last accepted mechanical load factor",
+            "scope": (
+                "all native wall cells at the last accepted mechanical load; "
+                "not limited to selected cohesive-bank cells"
+            ),
         }
         comparison = {"load_factor": float(factors[-1]), "scope": "wall (body 1) cells, constant P1 stress",
                       "cracked": cracked, "intact": None}
@@ -3858,6 +3881,12 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             all_wall_tet = np.asarray(export_arrays.get(
                 "tetra4_wall", np.empty((0, 4), dtype=np.int64)
             ), dtype=np.int64)
+            all_crest_hex = np.asarray(export_arrays.get(
+                "hexa8_crest", np.empty((0, 8), dtype=np.int64)
+            ), dtype=np.int64)
+            all_crest_tet = np.asarray(export_arrays.get(
+                "tetra4_crest", np.empty((0, 4), dtype=np.int64)
+            ), dtype=np.int64)
             all_foundation_hex = np.asarray(export_arrays.get(
                 "hexa8_foundation", np.empty((0, 8), dtype=np.int64)
             ), dtype=np.int64)
@@ -3866,11 +3895,24 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             ), dtype=np.int64)
             all_stress = np.full((
                 len(all_wall) + len(all_wall_tet)
+                + len(all_crest_hex) + len(all_crest_tet)
                 + len(all_foundation_hex) + len(all_foundation_tet), 3, 3
             ), np.nan)
             all_stress[
                 :len(all_wall) + len(all_wall_tet)
             ] = native_final_stress
+            crest_cells = len(all_crest_hex) + len(all_crest_tet)
+            if crest_cells:
+                if (
+                    native_crest_stress is None
+                    or native_crest_stress.shape != (crest_cells, 3, 3)
+                ):
+                    raise CorroborationError(
+                        "Native post-processing is missing Code_Aster "
+                        "crest Gauss stress"
+                    )
+                wall_end = len(all_wall) + len(all_wall_tet)
+                all_stress[wall_end:wall_end + crest_cells] = native_crest_stress
         else:
             all_concrete = np.asarray(export_arrays["tetra4_concrete"], dtype=np.int64)
             all_stress = wall_cell_stress(nodes, all_concrete, final_u, e_pa, nu)
@@ -3907,8 +3949,9 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         report["paraview"]["stress_arrays"] = {
             "names": sorted(concrete_cell_stress),
             "scope": ("wall cells have recovered native Code_Aster stress; "
+                      "crest cells have recovered native Code_Aster stress; "
                       "foundation and rock cells are NaN" if native_wall else
-                      "concrete (wall + foundation) cells; rock cells are NaN"),
+                      "concrete (wall + crest + foundation) cells; rock cells are NaN"),
             "measure": "final-state constant P1 cell stress from the solved displacement, "
                        "using each cell's assigned material (damaged or intact)",
         }

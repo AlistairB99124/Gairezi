@@ -242,7 +242,8 @@ def render(comm: str, settings: dict) -> str:
         f"continuation_settings = {settings!r}\n"
         f"with np.load({settings['arrays_path']!r}, allow_pickle=False) as stored:\n"
         "    continuation_arrays = {key: stored[key] for key in ("
-        "'nodes', 'hexa8_wall', 'tetra4_wall', 'tetra4_concrete', "
+        "'nodes', 'hexa8_wall', 'tetra4_wall', 'hexa8_crest', "
+        "'tetra4_crest', 'tetra4_concrete', "
         "'concrete_body_ids', 'penta6_joints', "
         "'hexa8_joints', 'quad8_joints', 'joint_parent_faces', 'tie_node_pairs', "
         "'continuation_active_faces', "
@@ -652,6 +653,17 @@ RUNTIME_ROUND = '''
                 continuation_settings['target_pa'],
                 continuation_settings['youngs_modulus_pa'],
                 continuation_settings['poissons_ratio'], round_stress)
+        round_crest_stress = (
+            native_wall_tensors(
+                RESU.getField('SIEF_ELGA', last),
+                list(MAIL.getCells('CREST_BODY')),
+            )
+            if (
+                'hexa8_crest' in continuation_arrays
+                or 'tetra4_crest' in continuation_arrays
+            )
+            else np.empty((0, 3, 3))
+        )
         folder = Path(STEPS_PATH).parent / f'round_{continuation_round:04d}'
         with root_archive_write() as writer:
             if writer:
@@ -662,7 +674,8 @@ RUNTIME_ROUND = '''
                          dissipated_energy_gauss=dissipation_gauss,
                          wall_cell_stress_pa=(
                              round_stress if 'hexa8_wall' in continuation_arrays
-                             else np.empty((0, 3, 3))))
+                             else np.empty((0, 3, 3))),
+                         crest_cell_stress_pa=round_crest_stress)
         DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
         IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=target,
                   NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
@@ -678,7 +691,8 @@ RUNTIME_ROUND = '''
             'result_directory': str(folder),
             'duration_s': time.perf_counter() - continuation_round_started,
             'opening_assessment': {
-                'peak_opening_m': float(max(history['normal_jump_m'][-1].max(), 0.)),
+                'peak_opening_m': float(max(
+                    history['normal_jump_m'][-1].max(initial=0.), 0.)),
                 'initiated_joint_cells': int((history['damage_state'][-1] >= 1.).sum()),
                 'separated_joint_cells': int((history['damage_state'][-1] >= 2. - 1.e-9).sum()),
             },
@@ -722,7 +736,10 @@ RUNTIME_ROUND = '''
                     + np.linalg.norm(np.cross(
                         corners[:, 2] - corners[:, 0],
                         corners[:, 3] - corners[:, 0]), axis=1)))
-        areas = np.concatenate(areas_by_kind)
+        areas = (
+            np.concatenate(areas_by_kind)
+            if areas_by_kind else np.empty(0, dtype=float)
+        )
         if len(areas) != len(continuation_active):
             parent_areas = np.zeros(len(continuation_active), dtype=float)
             np.add.at(parent_areas, continuation_arrays['joint_parent_faces'], areas)

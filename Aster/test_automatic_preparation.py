@@ -12,6 +12,87 @@ from Aster.test_automatic_cohesive import column_fixture, fixture_manifest, fixt
 
 
 class AutomaticPreparationTests(unittest.TestCase):
+    def test_cohesive_selection_range_is_inclusive_and_replaces_facets(self):
+        result = {
+            "selection": {
+                "selected_source_rows": [999],
+                "critical_quads": [[0, 1, 2, 3]],
+                "critical_triangles": [[0, 1, 2]],
+            }
+        }
+        prep.apply_cohesive_selection_range(
+            {
+                "cohesive_selected_target_lower_pa": 0.,
+                "cohesive_selected_target_upper_pa": 2000000.,
+            },
+            result,
+            np.asarray([-1., 0., 1400000., 2000000., 2000001.]),
+            np.asarray([10, 11, 12, 13, 14]),
+            {"name": "final_reservoir_depth_intact_aster_screen"},
+        )
+        self.assertEqual(result["selection"]["selected_source_rows"], [11, 12, 13])
+        self.assertEqual(result["selection"]["selected_cells"], 3)
+        self.assertEqual(result["selection"]["critical_quads"], [])
+        self.assertEqual(result["selection"]["critical_triangles"], [])
+        self.assertEqual(
+            result["cohesive_selection"]["selected_source_rows"], [11, 12, 13]
+        )
+        self.assertEqual(
+            result["cohesive_selection"]["excluded_below_lower_cells"], 1
+        )
+        self.assertEqual(
+            result["cohesive_selection"]["excluded_above_upper_cells"], 1
+        )
+        self.assertEqual(
+            result["cohesive_selection"]["source_stage"]["name"],
+            "final_reservoir_depth_intact_aster_screen",
+        )
+        self.assertIn(
+            "eligibility", result["cohesive_selection"]["purpose"]
+        )
+
+    def test_empty_fixed_bank_keeps_continuation_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model, baseline, config = self.fixture(root)
+            payload = json.loads(config.read_text())
+            payload["residual_target_tensile_stress_pa"] = 500000.
+            prep.write_json(config, payload)
+            manifest = json.loads((baseline / "mesh_manifest.json").read_text())
+            manifest["source_hashes"]["config.json"] = prep.file_hash(config)
+            prep.write_json(baseline / "mesh_manifest.json", manifest)
+            screening = root / "screening"
+
+            def zero_stress(coordinates, cells, regions, displacement, material):
+                return np.zeros((len(cells), 3, 3))
+
+            with patch.object(prep, "region_cell_stresses", side_effect=zero_stress):
+                prep.run(
+                    config,
+                    model,
+                    baseline,
+                    screening,
+                    job_id="fixture",
+                    relative_tolerance=1e-4,
+                    candidate_scope="all_overstressed",
+                )
+                result = prep.run(
+                    config,
+                    model,
+                    baseline,
+                    root / "prepared",
+                    job_id="fixture",
+                    relative_tolerance=1e-4,
+                    screening=screening,
+                    candidate_scope="all_overstressed",
+                    continuation=True,
+                )
+            self.assertEqual(result["candidate_faces"], 0)
+            self.assertEqual(result["continuation"]["initial_active_faces"], 0)
+            with np.load(root / "prepared" / "cohesive_state.npz") as state:
+                self.assertEqual(state["continuation_active_faces"].shape, (0,))
+                self.assertEqual(state["continuation_face_owners"].shape, (0, 2))
+
     def test_mixed_native_screening_emits_residual_tension_assessment(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -21,7 +21,7 @@ from vtkmodules.vtkIOXML import (
 
 DISTANCE_ARRAY = "DistanceToConcrete_m"
 EDGE_DISTANCE_ARRAY = "DistanceToSharpEdge_m"
-BODY_NAMES = {1: "wall", 3: "foundation"}
+BODY_NAMES = {1: "wall", 3: "foundation", 5: "crest"}
 # Concrete-surface edges whose faces meet at least this far from flat are
 # treated as stress singularities (90-degree steps, joint/face and rim edges);
 # 45-degree seat chamfers fall below it.
@@ -62,20 +62,29 @@ def reporting_region(mesh, distance_m: float = 5., *, wall_only: bool = False):
         raise ValueError("Reporting distance must be finite and positive")
     labels = mesh.GetCellData().GetArray("GeometryIds")
     # 4 is the optional mortar fill on the wall's steps; it is never part of the reported concrete.
-    if labels is None or not set(np.unique(vtk_to_numpy(labels))).issubset({1, 2, 3, 4}):
-        raise ValueError("Expected attributed concrete cells (wall=1, foundation=3)")
+    if labels is None or not set(np.unique(vtk_to_numpy(labels))).issubset(
+        {1, 2, 3, 4, 5}
+    ):
+        raise ValueError(
+            "Expected attributed concrete cells "
+            "(wall=1, foundation=3, crest=5)"
+        )
     concrete = select_body(mesh, 1, 1)
     if not concrete.GetNumberOfCells():
         raise ValueError("Missing reporting body: wall")
     if wall_only:
         concrete.GetPointData().RemoveArray(DISTANCE_ARRAY)
         return concrete
+    crest = select_body(mesh, 5, 5)
     foundation = select_body(mesh, 3, 3)
-    if foundation.GetNumberOfCells():
+    if crest.GetNumberOfCells() or foundation.GetNumberOfCells():
         joined = vtkAppendFilter()
         joined.MergePointsOff()
         joined.AddInputData(concrete)
-        joined.AddInputData(foundation)
+        if crest.GetNumberOfCells():
+            joined.AddInputData(crest)
+        if foundation.GetNumberOfCells():
+            joined.AddInputData(foundation)
         joined.Update()
         concrete = vtkUnstructuredGrid()
         concrete.DeepCopy(joined.GetOutput())
@@ -95,6 +104,7 @@ def sharp_concrete_edges(mesh, angle_deg: float = SHARP_EDGE_ANGLE_DEG, *, wall_
     concrete_parts.MergePointsOff()
     concrete_parts.AddInputData(select_body(mesh, 1, 1))
     if not wall_only:
+        concrete_parts.AddInputData(select_body(mesh, 5, 5))
         concrete_parts.AddInputData(select_body(mesh, 3, 3))
     concrete_parts.Update()
     concrete = vtkUnstructuredGrid()
@@ -165,7 +175,7 @@ def stress_summary(mesh, edge_exclusion_m: float | None = None) -> dict:
     for body, name in BODY_NAMES.items():
         selected = select_body(mesh, body, body)
         if not selected.GetNumberOfCells():
-            if body == 3:
+            if body in (3, 5):
                 continue
             raise ValueError(f"Missing reporting body: {name}")
         data = selected.GetPointData()
@@ -244,7 +254,10 @@ def export_region(
     report = {
         "source_full_domain_result": str(result.resolve()),
         "result": str(path.resolve()), "reporting_scope": "wall" if wall_only else "concrete",
-        "selection": "Wall only" if wall_only else "Wall and optional concrete foundation",
+        "selection": (
+            "Wall only" if wall_only
+            else "Wall, crest and optional concrete foundation"
+        ),
         "stress_method": "Principal eigenvalues of recovered nodal stress tensor",
         "reporting_cells": region.GetNumberOfCells(),
         "bodies": summary,
@@ -254,7 +267,7 @@ def export_region(
             "edges": (
                 "Wall surface edges only (undeformed)"
                 if wall_only else
-                "Wall/foundation surface edges (undeformed) where faces meet at or beyond the feature angle, "
+                "Wall/crest/foundation surface edges (undeformed) where faces meet at or beyond the feature angle, "
                 "including step corners, joint/interface perimeters and rims; 45-degree seat chamfers are not edges"
             ),
             "purpose": "Raw peaks at sharp re-entrant edges are mesh-dependent singularities in linear elasticity; "

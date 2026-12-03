@@ -1,11 +1,13 @@
 {
   "residual_target_tensile_stress_pa": 500000.0,
   "cracked_baseline_target_tensile_stress_pa": 500000.0,
+  "cohesive_selected_target_lower_pa": 0,
+  "cohesive_selected_target_upper_pa": 2000000,
   "bedrock_analysis": {
     "mode": "full_volume",
     "wall_only_body": false,
     "condense_foundation": false,
-    "cracking_bedrock_radius_m": 20.0,
+    "cracking_bedrock_radius_m": 0.0,
     "spring_n_per_m3": {
       "x": 1250000000.0,
       "y": 1250000000.0,
@@ -222,10 +224,10 @@
   },
   "material": {
     "concrete": {
-      "density": 2400,
+      "density": 2300,
       "youngs_modulus": 35000000000.0,
       "poisson_ratio": 0.2,
-      "tensile_strength_pa": 500000.0,
+      "tensile_strength_pa": 200000.0,
       "compressive_strength_pa": 30000000.0,
       "cohesive_fracture_energy_j_m2": 150.0
     },
@@ -246,7 +248,7 @@
     }
   },
   "loads": {
-    "apply_hydraulic": false,
+    "apply_hydraulic": true,
     "gravity": -9.81,
     "water_height": 30.0,
     "tailwater_head": 3.0,
@@ -290,7 +292,7 @@
       "band_width_m": 2.5,
       "softening_p": 5.0,
       "loading_mode": "reservoir_filling",
-      "water_depth_start_m": 27.0,
+      "water_depth_start_m": 30.0,
       "water_depth_increment_m": 0.5,
       "maximum_iterations": 100,
       "relative_residual_tolerance": 0.000005,

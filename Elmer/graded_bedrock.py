@@ -14,6 +14,7 @@ from .bedrock_preview import (
 )
 from .regions.bedrock_contours import bedrock_elevation
 
+HXT_CONSTRAINED_NODE_MINIMUM = 10_000
 HXT_CONSTRAINED_NODE_LIMIT = 24_000
 
 
@@ -1550,7 +1551,11 @@ def build_graded_rock(
             "Mesh.MeshSizeMax": construction_settings["far_size_m"],
             "Mesh.Algorithm3D": (
                 4
-                if lego_foundation and len(used) > HXT_CONSTRAINED_NODE_LIMIT
+                if lego_foundation and not (
+                    HXT_CONSTRAINED_NODE_MINIMUM
+                    <= len(used)
+                    <= HXT_CONSTRAINED_NODE_LIMIT
+                )
                 else 10
             ),
             "Mesh.ElementOrder": 1,
@@ -1600,7 +1605,11 @@ def build_graded_rock(
         )
         volume_algorithms = (
             ((4, "Frontal"),)
-            if lego_foundation and len(used) > HXT_CONSTRAINED_NODE_LIMIT
+            if lego_foundation and not (
+                HXT_CONSTRAINED_NODE_MINIMUM
+                <= len(used)
+                <= HXT_CONSTRAINED_NODE_LIMIT
+            )
             else ((10, "HXT"),)
         )
         volume_mesh_errors = []

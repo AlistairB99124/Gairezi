@@ -226,13 +226,16 @@ class ElmerModelTests(unittest.TestCase):
 
     def test_the_fill_is_a_fourth_body_and_leaves_wall_and_foundation_as_they_were(self):
         plain, filled = self.reports["plain"], self.reports["filled"]
-        self.assertEqual(plain["cells_by_body"].keys(), {1, 3})
-        self.assertEqual(set(filled["cells_by_body"]), {1, 3, 4})
+        self.assertEqual(plain["cells_by_body"].keys(), {1, 3, 5})
+        self.assertEqual(set(filled["cells_by_body"]), {1, 3, 4, 5})
         self.assertEqual({body: filled["cells_by_body"][body] for body in (1, 3)}, plain["cells_by_body"])
         self.assertEqual(filled["cells_by_body"][4], filled["mortar_fill"]["tetrahedra"])
-        self.assertEqual(filled["solver_body_ids"], {"wall": 1, "foundation": 2, "mortar_fill": 3})
-        self.assertEqual(filled["source_body_ids"], {"wall": 1, "foundation": 3, "mortar_fill": 4})
-        self.assertEqual(plain["solver_body_ids"], {"wall": 1, "foundation": 2})
+        self.assertEqual(filled["solver_body_ids"],
+                         {"wall": 1, "foundation": 2, "mortar_fill": 3, "crest": 5})
+        self.assertEqual(filled["source_body_ids"],
+                         {"wall": 1, "foundation": 3, "mortar_fill": 4, "crest": 5})
+        self.assertEqual(plain["solver_body_ids"],
+                         {"wall": 1, "foundation": 2, "crest": 5})
         self.assertNotIn("mortar_fill", plain)
         # Wall and foundation cells and nodes are the plain model's, in the same order.
         plain_points, plain_cells, _ = self.mesh("plain")

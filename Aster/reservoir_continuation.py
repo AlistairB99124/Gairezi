@@ -10,7 +10,13 @@ from Aster.cohesive_continuation import RUNTIME_ROUND
 from Aster.reservoir_loading import ReservoirPressure
 
 
-def render(comm: str, loading: dict, strength_pa: float, selection_enabled: bool = True) -> str:
+def render(
+    comm: str,
+    loading: dict,
+    strength_pa: float,
+    selection_enabled: bool = True,
+    skip_cracked_baseline: bool = False,
+) -> str:
     start = comm.index("EXCIT = activation_load()\n")
     end = comm.index('if history["load_factor"]:\n', start)
     collection_start = comm.index("    reached = target\n", start)
@@ -31,7 +37,13 @@ def render(comm: str, loading: dict, strength_pa: float, selection_enabled: bool
         f"reservoir_loading = {loading!r}\n"
         f"reservoir_strength = {strength_pa!r}\n"
         f"reservoir_selection_enabled = {selection_enabled!r}\n"
-        + INITIALISE + CRACKED_BASELINE + PRELOAD + SOLVE + collection + activation_runtime()
+        + INITIALISE
+        + (
+            SKIPPED_CRACKED_BASELINE
+            if skip_cracked_baseline
+            else CRACKED_BASELINE
+        )
+        + PRELOAD + SOLVE + collection + activation_runtime()
         + "\n    target_index += 1\n\n"
     ) + comm[end:]
     # Only the new mode removes proportional multipliers. Supports/ties stay unchanged.
@@ -353,6 +365,24 @@ except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError) as error:
 '''
 
 
+SKIPPED_CRACKED_BASELINE = '''
+status['phase'] = 'preload'
+status['cracked_baseline'].update(
+    status='skipped',
+    reason='Intact gravity-only screen already met the cracked-baseline target',
+    maximum_principal_tensile_stress_pa=continuation_settings.get(
+        'gravity_only_maximum_principal_tensile_stress_pa'),
+    active_faces=int(continuation_active.sum()),
+    finished_at=time.time())
+cracked_instant = -1.
+cracked_damage = None
+cracked_dissipation = None
+if tail_load is not None:
+    BASE_EXCIT += (_F(CHARGE=tail_load),)
+save()
+'''
+
+
 PRELOAD = '''
 if status['status'] != 'running':
     raise RuntimeError(status.get('message') or 'Cracked baseline was not accepted')
@@ -368,13 +398,18 @@ try:
     previous = RESU
     RESU = STAT_NON_LINE(**reservoir_options(
         preload_excit, cracked_instant, cracked_instant + 1., previous))
-    DETRUIRE(CONCEPT=_F(NOM=previous))
+    if previous is not None:
+        DETRUIRE(CONCEPT=_F(NOM=previous))
     release_loads(preload_loads)
     preload_last = RESU.getLastIndex()
     preload_vari = RESU.getField('VARI_ELGA', preload_last)
     preload_damage = joint_gauss(preload_vari, 'V3')[0]
     preload_dissipation = joint_gauss(preload_vari, 'V5')[0]
     preload_jump = joint_gauss(preload_vari, 'V7')[0]
+    if cracked_damage is None:
+        cracked_damage = np.zeros_like(preload_damage)
+    if cracked_dissipation is None:
+        cracked_dissipation = np.zeros_like(preload_dissipation)
     if len(preload_damage) == len(JOINT_PARENTS):
         dormant_gauss = ~continuation_active[JOINT_PARENTS]
     elif len(preload_damage) % len(JOINT_PARENTS) == 0:
@@ -435,9 +470,15 @@ try:
               NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
     DEFI_FICHIER(ACTION='LIBERER', UNITE=91)
     status['preload'].update(status='completed', solver_instant=cracked_instant + 1.,
-                             parent='cracked_baseline', finished_at=time.time(),
+                             parent=(
+                                 'intact_gravity'
+                                 if continuation_settings.get(
+                                     'skip_cracked_baseline')
+                                 else 'cracked_baseline'),
+                             finished_at=time.time(),
                              residual_tension_assessment=preload_assessment, warnings=warnings,
-                             maximum_damage=float(preload_damage.max()), result_directory=str(folder))
+                             maximum_damage=float(preload_damage.max(initial=0.)),
+                             result_directory=str(folder))
     with root_archive_write() as writer:
         if writer:
             with open(folder / 'manifest.json', 'w', encoding='utf-8') as stream:

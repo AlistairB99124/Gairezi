@@ -10,6 +10,7 @@ import unittest
 from Elmer.model_config import (
     CONFIG_PATH,
     ConfigurationValidationError,
+    cohesive_selected_target_range_pa,
     cracked_baseline_target_tensile_stress_pa,
     load_config,
     residual_target_tensile_stress_pa,
@@ -48,6 +49,42 @@ class ModelConfigTests(unittest.TestCase):
         from_file = load_config(CONFIG_PATH)
         from_object = load_config(copy.deepcopy(self.payload))
         self.assertEqual(from_file, from_object)
+
+    def test_cohesive_selected_stress_range_is_paired_ordered_and_optional(self):
+        self.assertEqual(
+            cohesive_selected_target_range_pa(self.payload),
+            (
+                float(self.payload["cohesive_selected_target_lower_pa"]),
+                float(self.payload["cohesive_selected_target_upper_pa"]),
+            ),
+        )
+        changed = copy.deepcopy(self.payload)
+        changed.pop("cohesive_selected_target_lower_pa")
+        self.assert_invalid_at(changed, "cohesive_selected_target_lower_pa")
+        changed = copy.deepcopy(self.payload)
+        changed.pop("cohesive_selected_target_upper_pa")
+        self.assert_invalid_at(changed, "cohesive_selected_target_upper_pa")
+        changed = copy.deepcopy(self.payload)
+        changed.pop("cohesive_selected_target_lower_pa")
+        changed.pop("cohesive_selected_target_upper_pa")
+        self.assertIsNone(cohesive_selected_target_range_pa(changed))
+        validate_config(changed)
+        for key, value in (
+            ("cohesive_selected_target_lower_pa", -1.0),
+            ("cohesive_selected_target_lower_pa", float("inf")),
+            ("cohesive_selected_target_lower_pa", True),
+            (
+                "cohesive_selected_target_lower_pa",
+                float(self.payload["cohesive_selected_target_upper_pa"]) + 1.0,
+            ),
+        ):
+            changed = copy.deepcopy(self.payload)
+            changed[key] = value
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(
+                    (ConfigurationValidationError, ValueError)
+                ):
+                    load_config(changed)
 
     def test_preload_and_increment_ranges_preserve_finer_file_values(self):
         controls = self.payload.setdefault("fracture_debug", {}).setdefault("aster", {})
@@ -119,7 +156,7 @@ class ModelConfigTests(unittest.TestCase):
                 changed, "geometry.wall.end_tetrahedral_band_m"
             )
 
-    def test_gravity_only_reservoir_loading_has_zero_hydraulic_pressure(self):
+    def test_reservoir_filling_adds_hydraulic_pressure_after_dry_baseline(self):
         from Elmer.regions.combined_structure import load_environment
         from Elmer.reservoir_loading import reservoir_loading
 
@@ -137,8 +174,8 @@ class ModelConfigTests(unittest.TestCase):
         }
         loading = reservoir_loading(self.payload, source)
         self.assertIsNotNone(loading)
-        self.assertEqual(loading.gradient_pa_per_m, 0.0)
-        self.assertEqual(loading.crest_pressure(33.0), 0.0)
+        self.assertEqual(loading.gradient_pa_per_m, 9810.0)
+        self.assertEqual(loading.crest_pressure(33.0), 29430.0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             path.write_text(json.dumps(self.payload), encoding="utf-8")
@@ -160,6 +197,14 @@ class ModelConfigTests(unittest.TestCase):
             reservoir_loading(self.payload, dict(source, upstream_water_surface_z_m=2.))
         self.assertEqual(reservoir_loading(self.payload, dict(source, tailwater_elevation_m=-27.1075))
                          .tailwater_surface_z_m, -27.1075)
+        raised_source = dict(
+            source,
+            overflow_surcharge_pa=9810.0 * (3.0 - 0.5),
+        )
+        self.assertAlmostEqual(
+            reservoir_loading(self.payload, raised_source).crest_z_m,
+            0.5,
+        )
         self.payload["geometry"]["wall"]["height_m"] = 29.
         self.assert_invalid_at(self.payload, "loads.water_height")
 

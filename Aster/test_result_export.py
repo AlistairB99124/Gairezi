@@ -55,8 +55,12 @@ class WholeModelTopologyTests(unittest.TestCase):
                 [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
                 [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.],
                 [0., 0., -1.], [1., 0., -1.], [1., 1., -1.], [0., 1., -1.],
+                [0., 0., 2.], [1., 0., 2.],
+                [1., 1., 2.], [0., 1., 2.],
             ]),
             "hexa8_wall": np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]]),
+            "hexa8_crest": np.asarray([[4, 5, 6, 7, 12, 13, 14, 15]]),
+            "tetra4_crest": np.empty((0, 4), dtype=np.int64),
             "hexa8_foundation": np.asarray([[8, 9, 10, 11, 0, 1, 2, 3]]),
             "tetra4_foundation": np.empty((0, 4), dtype=np.int64),
             "tetra4_bedrock": np.asarray([[8, 9, 10, 11]]),
@@ -69,9 +73,13 @@ class WholeModelTopologyTests(unittest.TestCase):
             result = export_mesh(
                 arrays, np.zeros_like(arrays["nodes"]), Path(directory),
                 np.empty(0), np.empty(0),
-                concrete_cell_stress={"max_principal_stress_pa": np.array([1., np.nan])},
+                concrete_cell_stress={
+                    "max_principal_stress_pa": np.array([1., 2., np.nan])
+                },
             )
             self.assertTrue(Path(result["vtu"]).is_file())
+            mesh = __import__("meshio").read(result["vtu"])
+            self.assertIn(5, set(mesh.cell_data["GeometryIds"][0]))
 
     def test_buried_bedrock_centroid_is_detected(self):
         from Aster.build_three_body_mesh_arrays import (
@@ -110,12 +118,18 @@ class WholeModelTopologyTests(unittest.TestCase):
                 [0., 1., 0.], [0., 0., 1.], [1., 0., 1.],
                 [1., 1., 1.], [0., 1., 1.], [0., 0., -1.],
                 [1., 0., -1.], [1., 1., -1.], [0., 1., -1.],
+                [0., 0., 2.], [1., 0., 2.],
+                [1., 1., 2.], [0., 1., 2.],
             ]),
             "hexa8_wall": np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]]),
             "hexa8_foundation": np.asarray([
                 [8, 9, 10, 11, 0, 1, 2, 3],
             ]),
             "tetra4_foundation": np.empty((0, 4), dtype=np.int64),
+            "hexa8_crest": np.asarray([
+                [4, 5, 6, 7, 12, 13, 14, 15],
+            ]),
+            "tetra4_crest": np.empty((0, 4), dtype=np.int64),
             "tetra4_bedrock": np.asarray([
                 [8, 9, 10, 11],
             ]),
@@ -132,12 +146,13 @@ class WholeModelTopologyTests(unittest.TestCase):
             }
             self.assertEqual(names, {
                 "Wall", "Foundation", "Bedrock",
+                "Crest",
                 "Wall Foundation Contact",
                 "Foundation Bedrock Contact",
             })
             self.assertEqual(
                 result["bodies"],
-                {"wall": 1, "foundation": 1, "bedrock": 1},
+                {"wall": 1, "crest": 1, "foundation": 1, "bedrock": 1},
             )
 
 

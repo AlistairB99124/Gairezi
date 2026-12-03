@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -20,7 +21,7 @@ from Elmer.graded_bedrock import (
 from Elmer.model_config import load_config
 from Elmer.regions.bedrock_contours import SmoothBedrockProfile
 from Elmer.regions.combined_structure import build_combined_structure
-from Elmer.regions.model_groups import FACE_GROUP_IDS
+from Elmer.regions.model_groups import CREST_REGION_ID, FACE_GROUP_IDS
 from Elmer.three_body_diagnostic import config_for_wall_element_size
 from Elmer.three_body_diagnostic import prepare
 
@@ -64,6 +65,115 @@ class NativeHexaWallTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     z, profile.elevation(float(station)), places=7
                 )
+
+    def test_crest_is_flat_and_fills_every_wall_tooth(self):
+        points = np.asarray(self.mesh.nodes)
+        crest_cells = [
+            (kind, cell)
+            for (kind, cell), region in zip(
+                self.mesh.cells, self.mesh.region_ids
+            )
+            if region == CREST_REGION_ID
+        ]
+        self.assertTrue(crest_cells)
+        self.assertGreater(
+            sum(kind == 4 for kind, _ in crest_cells), 0
+        )
+        crest_nodes = np.unique([
+            node for _, cell in crest_cells for node in cell
+        ])
+        crest = points[crest_nodes]
+        self.assertAlmostEqual(crest[:, 2].min(), 0.0, places=7)
+        self.assertAlmostEqual(
+            crest[:, 2].max(),
+            self.mesh.crest_thickness_m,
+            places=7,
+        )
+        station = 80.0 * np.arctan2(crest[:, 0], crest[:, 1])
+        self.assertEqual(self.mesh.crest_overhang_m, 0.0)
+        self.assertAlmostEqual(
+            station.min(), min(self.mesh.wall_chainages_m), places=6,
+        )
+        self.assertAlmostEqual(
+            station.max(), max(self.mesh.wall_chainages_m), places=6,
+        )
+        for left, right in zip(
+            self.mesh.wall_chainages_m,
+            self.mesh.wall_chainages_m[1:],
+        ):
+            midpoint = 0.5 * (left + right)
+            self.assertTrue(np.any(
+                (80.0 * np.arctan2(
+                    np.asarray([
+                        self.mesh.nodes[node][0]
+                        for _, cell in crest_cells
+                        for node in cell
+                    ]),
+                    np.asarray([
+                        self.mesh.nodes[node][1]
+                        for _, cell in crest_cells
+                        for node in cell
+                    ]),
+                ) >= left)
+                & (80.0 * np.arctan2(
+                    np.asarray([
+                        self.mesh.nodes[node][0]
+                        for _, cell in crest_cells
+                        for node in cell
+                    ]),
+                    np.asarray([
+                        self.mesh.nodes[node][1]
+                        for _, cell in crest_cells
+                        for node in cell
+                    ]),
+                ) <= right)
+                & (np.abs(
+                    np.asarray([
+                        self.mesh.nodes[node][2]
+                        for _, cell in crest_cells
+                        for node in cell
+                    ]) - self.mesh.crest_thickness_m
+                ) <= 1e-8)
+            ), msg=f"Missing flat crest over station interval {midpoint:g} m")
+        wall_radii = np.linalg.norm(
+            points[np.unique([
+                node
+                for (kind, cell), region in zip(
+                    self.mesh.cells, self.mesh.region_ids
+                )
+                if region == 1
+                for node in cell
+            ])][:, :2],
+            axis=1,
+        )
+        crest_radii = np.linalg.norm(crest[:, :2], axis=1)
+        self.assertAlmostEqual(crest_radii.min(), wall_radii.min(), places=7)
+        self.assertAlmostEqual(crest_radii.max(), wall_radii.max(), places=7)
+        exterior_crest = [
+            face for boundary, face in self.mesh.boundaries
+            if boundary == FACE_GROUP_IDS["CREST"]
+        ]
+        self.assertTrue(exterior_crest)
+        for face in exterior_crest:
+            np.testing.assert_allclose(
+                np.asarray(self.mesh.nodes)[list(face), 2],
+                self.mesh.crest_thickness_m,
+                atol=1e-8,
+            )
+        self.assertGreater(self.mesh.wall_crest_contact_faces, 0)
+        hydraulic = replace(self.mesh.loads, apply_hydraulic=True)
+        self.assertAlmostEqual(
+            hydraulic.crest_surcharge_pa,
+            hydraulic.water_density_kg_m3
+            * abs(hydraulic.gravity_z_m_s2)
+            * (hydraulic.upstream_surface_z_m - self.mesh.crest_thickness_m),
+            places=7,
+        )
+        self.assertAlmostEqual(
+            self.mesh.loads.crest_z_m,
+            self.mesh.crest_thickness_m,
+            places=7,
+        )
 
     def test_foundation_is_built_from_the_same_wall_seat_blocks(self):
         foundation = build_foundation(
@@ -149,6 +259,14 @@ class NativeHexaWallTests(unittest.TestCase):
 
     def test_upper_wall_rows_are_crest_truncated_to_station_teeth(self):
         points = np.asarray(self.mesh.nodes)
+        wall_nodes = np.unique([
+            node
+            for (_, cell), region in zip(
+                self.mesh.cells, self.mesh.region_ids
+            )
+            if region == 1
+            for node in cell
+        ])
         profile = SmoothBedrockProfile(
             self.config["geometry"]["bedrock"]["contours"]
         )
@@ -158,7 +276,9 @@ class NativeHexaWallTests(unittest.TestCase):
             for point, station in zip(points, station_by_node)
         ])
         course_groups = {}
-        for offset, station in zip(np.round(offsets, 6), station_by_node):
+        for index in wall_nodes:
+            offset = round(float(offsets[index]), 6)
+            station = station_by_node[index]
             if offset <= 1e-6:
                 continue
             course_groups.setdefault(float(offset), set()).add(
@@ -179,7 +299,9 @@ class NativeHexaWallTests(unittest.TestCase):
         ))
         crest_stations = {
             round(float(station), 6)
-            for station, point in zip(station_by_node, points)
+            for station, point in zip(
+                station_by_node[wall_nodes], points[wall_nodes]
+            )
             if abs(point[2]) <= 1e-8
         }
         lattice_stations = {

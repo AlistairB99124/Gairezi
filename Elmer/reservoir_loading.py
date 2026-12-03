@@ -104,8 +104,8 @@ def reservoir_loading(config: Mapping[str, object],
     if type(apply_hydraulic) is not bool:
         raise ReservoirLoadingError("loads.apply_hydraulic", "must be a boolean")
     gradient = (
-        _number(loads, "water_density", "loads") * abs(_number(loads, "gravity", "loads"))
-        if apply_hydraulic else 0.0
+        _number(loads, "water_density", "loads")
+        * abs(_number(loads, "gravity", "loads"))
     )
     result = ReservoirLoading(reference, final, start, increment, gradient,
                               reference + _number(loads, "tailwater_head", "loads"))
@@ -113,11 +113,30 @@ def reservoir_loading(config: Mapping[str, object],
         raise ReservoirLoadingError(f"{path}.water_depth_increment_m",
                                     "is too small to advance the depth schedule")
     if source_inputs is not None:
+        source_gradient = _number(
+            source_inputs, "water_pressure_gradient_pa_per_m", "source_loads"
+        )
+        source_surcharge = _number(
+            source_inputs, "overflow_surcharge_pa", "source_loads"
+        )
+        if source_gradient > 0.0:
+            crest_z_m = result.surface_z(final) - source_surcharge / source_gradient
+            if not math.isfinite(crest_z_m) or crest_z_m < 0.0 - 1e-8:
+                raise ReservoirLoadingError(
+                    "source_loads.overflow_surcharge_pa",
+                    "implies an invalid raised crest elevation",
+                )
+            result = replace(result, crest_z_m=crest_z_m)
         expected = {
             "upstream_water_surface_z_m": result.surface_z(final),
-            "water_pressure_gradient_pa_per_m": gradient,
-            "overflow_surcharge_pa": result.crest_pressure(final),
         }
+        dry_source = (
+            math.isclose(source_gradient, 0.0, rel_tol=0.0, abs_tol=1e-12)
+            and math.isclose(source_surcharge, 0.0, rel_tol=0.0, abs_tol=1e-12)
+        )
+        if apply_hydraulic or not dry_source:
+            expected["water_pressure_gradient_pa_per_m"] = gradient
+            expected["overflow_surcharge_pa"] = result.crest_pressure(final)
         for key, value in expected.items():
             actual = _number(source_inputs, key, "source_loads")
             if not math.isclose(actual, value, rel_tol=1e-10, abs_tol=1e-6):

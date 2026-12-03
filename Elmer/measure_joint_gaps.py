@@ -15,7 +15,10 @@ import numpy as np
 from vtkmodules.util.numpy_support import vtk_to_numpy
 from vtkmodules.vtkIOXML import vtkXMLUnstructuredGridReader
 
-BODY_NAMES = {1: "wall", 2: "bedrock", 3: "foundation", 4: "mortar_fill"}
+BODY_NAMES = {
+    1: "wall", 2: "bedrock", 3: "foundation", 4: "mortar_fill",
+    5: "crest",
+}
 JOINTS = {"wall_bedrock": (1, 2)}
 
 

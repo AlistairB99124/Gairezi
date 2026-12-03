@@ -4,10 +4,13 @@ This repository is the clean v2 working copy for the Gairedzi dam study.
 
 The purpose of this repo is to separate the newer surveyed-foundation geometry work from the earlier baseline model and keep the design assumptions explicit.
 
-There is no plinth. The Elmer solver optionally places the wall on a concrete-filled
-trench: wall (1), bedrock (2), foundation (3). The checked-in configuration enables
+There is no plinth. The structural model contains a curved wall (1), bedrock
+(2), foundation (3), and a separate concrete crest body (5). The crest is one
+effective wall element high and extends one element beyond each chainage end;
+its main volume is HEXA8 with TETRA4 transition/gap fill. The checked-in configuration enables
 this foundation; omitting `geometry.foundation` retains the historical two-body
-wall-on-bedrock model exactly. Historical `three_body` filenames remain compatible.
+wall-on-bedrock model's foundation behavior, while newly built production models
+still include the crest. Historical `three_body` filenames remain compatible.
 Foundation-aware API/WPF and FEniCSx integration is not included in this Elmer change.
 
 ## Integrated wall/foundation/bedrock solver
@@ -137,12 +140,25 @@ and solver startup time. It preserves the linear foundation response of the
 discretized Code_Aster model, but is not an engineering validation or a guarantee
 that nonlinear cracking converges.
 
-The root `residual_target_tensile_stress_pa` selects production wall cells whose
-maximum principal tensile stress strictly exceeds the target, and sets the
-residual assessment criterion. The default is 500,000 Pa in `config.json`.
-WPF preserves this file-configured property on load and submission but provides
-no editor for it. The material tensile strength and fracture energy remain
-unchanged; candidate insertion does not guarantee cohesive initiation.
+`cohesive_selected_target_lower_pa` and
+`cohesive_selected_target_upper_pa` are inclusive bounds on wall-cell maximum
+principal tensile stress for fixed cohesive-bank eligibility. Reservoir-
+filling runs use the final intact reservoir-depth Code_Aster screen. Selection
+does not force a joint to open, and cells above the upper bound remain outside
+the fixed bank.
+
+`residual_target_tensile_stress_pa` is a separate whole-wall completion target.
+It requires the accepted converged full-load result's maximum principal tensile
+stress over **all** wall cells, including unselected cells, to be at or below
+the target. `cracked_baseline_target_tensile_stress_pa` is the intermediate
+gravity-stage target. If intact gravity-only stress is already at or below that
+target, the cracked gravity solve is recorded as skipped and the workflow goes
+directly to preload. Material tensile strength and fracture energy remain
+unchanged.
+
+Thus 0/2,000,000 Pa selects every cell in that inclusive interval, while
+500,000 Pa requires the final whole-wall maximum to fall to 500,000 Pa or less.
+WPF preserves these file-configured properties on load and submission.
 Configurations without this property retain the legacy
 `fracture_debug.aster.whole_wall_tension_tolerance_pa` assessment value (1 Pa
 when omitted). Legacy configured-selection tools retain their original

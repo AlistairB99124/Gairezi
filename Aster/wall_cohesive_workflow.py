@@ -12,7 +12,9 @@ import math
 
 from Aster import automatic_cohesive, automatic_preparation
 from Aster import gravity_only_screening
+from Aster import reservoir_elastic_screening
 from Elmer.model_config import (
+    cohesive_selected_target_range_pa,
     cracked_baseline_target_tensile_stress_pa,
     residual_target_tensile_stress_pa,
 )
@@ -42,7 +44,8 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         time_limit_s: int | None, relative_tolerance: float = 1e-3) -> dict:
     submitted = json.loads(config.read_text(encoding="utf-8"))
     cracked_target_pa = cracked_baseline_target_tensile_stress_pa(submitted)
-    zero_tension_tolerance_pa = residual_target_tensile_stress_pa(submitted)
+    residual_target_pa = residual_target_tensile_stress_pa(submitted)
+    cohesive_selection_range_pa = cohesive_selected_target_range_pa(submitted)
     started = time.monotonic()
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = output.resolve() / OUTPUT_ROOT / timestamp
@@ -56,6 +59,33 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         "configuration_sha256": file_hash(config),
         "source_mesh_sha256": file_hash(model / "three_body.msh"),
         "started_at_utc": timestamp,
+        "cohesive_controls": {
+            "candidate_selection": {
+                "lower_pa": (
+                    cohesive_selection_range_pa[0]
+                    if cohesive_selection_range_pa is not None
+                    else None
+                ),
+                "upper_pa": (
+                    cohesive_selection_range_pa[1]
+                    if cohesive_selection_range_pa is not None
+                    else None
+                ),
+                "inclusive": True,
+                "purpose": (
+                    "fixed cohesive-bank wall-cell eligibility from intact Aster "
+                    "screening"
+                ),
+            },
+            "cracked_baseline_target_tensile_stress_pa": cracked_target_pa,
+            "cracked_baseline_target_role": (
+                "intermediate cracked gravity/preload baseline"
+            ),
+            "residual_target_tensile_stress_pa": residual_target_pa,
+            "residual_target_role": (
+                "whole-wall completion at final full load"
+            ),
+        },
     }
     write_json(run_dir / "manifest.json", manifest)
     try:
@@ -90,7 +120,7 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             not preload_requested(submitted)
             and
             baseline_maximum <= cracked_target_pa
-            and baseline_maximum <= zero_tension_tolerance_pa
+            and baseline_maximum <= residual_target_pa
             and baseline_above_target == 0
         ):
             reason = (
@@ -147,14 +177,27 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
                 "stop_reason": "baseline_already_below_target",
                 "engineering_goal": {
                     "description": reason,
-                    "whole_wall_tension_tolerance_pa": zero_tension_tolerance_pa,
-                    "residual_target_tensile_stress_pa": zero_tension_tolerance_pa,
+                    "criterion": (
+                        "accepted converged solve at full load and whole-wall "
+                        "maximum principal tensile stress <= residual target"
+                    ),
+                    "assessment_scope": "all wall cells at final full load",
+                    "whole_wall_tension_tolerance_pa": residual_target_pa,
+                    "residual_target_tensile_stress_pa": residual_target_pa,
                     "full_load": True,
-                    "no_unjointed_tensile_growth": True,
                     "maximum_principal_tensile_stress_pa": float(baseline_maximum),
-                    "zero_tension_reached": True,
                     "residual_target_reached": True,
                     "passed": True,
+                },
+                "cohesive_controls": manifest["cohesive_controls"],
+                "cohesive_selection": {
+                    "range_pa": (
+                        list(cohesive_selection_range_pa)
+                        if cohesive_selection_range_pa is not None
+                        else None
+                    ),
+                    "inclusive": True,
+                    "purpose": "Fixed cohesive-bank wall-cell eligibility only",
                 },
             }
             write_json(run_dir / REPORT_NAME, report)
@@ -183,20 +226,133 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         gravity_only_screening.run(
             baseline.resolve(), gravity_baseline_dir, time_limit_s=time_limit_s, runtime="wsl")
         gravity_screening_dir = run_dir / "screening_gravity_only"
-        automatic_preparation.run(
+        gravity_screening = automatic_preparation.run(
             config, model, gravity_baseline_dir, gravity_screening_dir, job_id=job_id,
             relative_tolerance=relative_tolerance, candidate_scope="all_overstressed",
             selection_threshold_pa=cracked_target_pa)
-        screening = automatic_preparation.merge_screenings(
-            screening_dir, gravity_screening_dir, cracked_target_pa)
+        gravity_assessment = (
+            gravity_screening.get("residual_tension_assessment")
+            if isinstance(gravity_screening, dict)
+            else None
+        )
+        gravity_only_maximum_pa = (
+            gravity_assessment.get("maximum_principal_tensile_stress_pa")
+            if isinstance(gravity_assessment, dict)
+            else None
+        )
+        if (
+            isinstance(gravity_only_maximum_pa, bool)
+            or not isinstance(gravity_only_maximum_pa, (int, float))
+            or not math.isfinite(gravity_only_maximum_pa)
+        ):
+            raise ValueError(
+                "Gravity-only screening has no finite maximum principal "
+                "tensile stress"
+            )
+        skip_cracked_baseline = (
+            float(gravity_only_maximum_pa) <= cracked_target_pa
+        )
+        manifest["gravity_only_screening"] = {
+            "maximum_principal_tensile_stress_pa": float(
+                gravity_only_maximum_pa
+            ),
+            "target_tensile_stress_pa": cracked_target_pa,
+            "skip_cracked_baseline": skip_cracked_baseline,
+            "reason": (
+                "intact gravity-only stress is already at or below target; "
+                "the cracked gravity baseline can be skipped"
+                if skip_cracked_baseline
+                else "intact gravity-only stress exceeds target; cracked "
+                "gravity baseline is required"
+            ),
+        }
+        write_json(run_dir / "manifest.json", manifest)
+        print(
+            "[2/4] "
+            + (
+                "Gravity-only stress is below target; skipping the cracked "
+                "gravity baseline and going directly to reservoir preload ..."
+                if skip_cracked_baseline
+                else "Gravity-only stress exceeds target; preparing a cracked "
+                "gravity baseline before preload ..."
+            ),
+            flush=True,
+        )
+        candidate_baseline = baseline
+        candidate_screening_dir = screening_dir
+        candidate_screening = screening
+        controls = ((submitted.get("fracture_debug") or {}).get("aster") or {})
+        if controls.get("loading_mode") == "reservoir_filling":
+            reservoir_baseline_dir = run_dir / "reservoir_elastic_screening"
+            print(
+                "[2/4] Screening the intact wall at the final reservoir depth "
+                "for the fixed cohesive bank ...",
+                flush=True,
+            )
+            reservoir_elastic_screening.run(
+                baseline.resolve(),
+                reservoir_baseline_dir,
+                submitted,
+                time_limit_s=time_limit_s,
+                runtime="wsl",
+            )
+            candidate_screening_dir = run_dir / "screening_reservoir_final"
+            candidate_screening = automatic_preparation.run(
+                config,
+                model,
+                reservoir_baseline_dir,
+                candidate_screening_dir,
+                job_id=job_id,
+                relative_tolerance=relative_tolerance,
+                candidate_scope="all_overstressed",
+                selection_threshold_pa=cracked_target_pa,
+            )
+            candidate_baseline = reservoir_baseline_dir
+        if cohesive_selection_range_pa is None:
+            screening = automatic_preparation.merge_screenings(
+                candidate_screening_dir, gravity_screening_dir, cracked_target_pa)
+        else:
+            screening = candidate_screening
+        selection_evidence = (
+            screening.get("cohesive_selection")
+            if isinstance(screening, dict)
+            else None
+        )
+        above_range_count = (
+            int(selection_evidence.get("excluded_above_upper_cells", 0))
+            if isinstance(selection_evidence, dict)
+            else 0
+        )
+        if above_range_count:
+            cell_text = (
+                "wall cell exceeds"
+                if above_range_count == 1
+                else "wall cells exceed"
+            )
+            eligibility_text = (
+                "is not eligible"
+                if above_range_count == 1
+                else "are not eligible"
+            )
+            selection_warning = (
+                f"{above_range_count} {cell_text} the "
+                f"{cohesive_selection_range_pa[1]:g} Pa cohesive selection "
+                f"upper bound and {eligibility_text} for the fixed cohesive "
+                "bank. "
+                "The final whole-wall residual target still includes them."
+            )
+            manifest["candidate_selection_warning"] = selection_warning
+            print(f"WARNING: {selection_warning}", flush=True)
         print("[3/4] Preparing a fixed bank of interior wall cohesive interfaces ...", flush=True)
         growth_warning = None
         print("[3/4] Preparing cohesive round 1 ...", flush=True)
         candidates_dir = run_dir / "prepared_candidates_1"
         preparation = automatic_preparation.run(
-            config, model, baseline, candidates_dir, job_id=job_id,
-            relative_tolerance=relative_tolerance, screening=screening_dir,
-            candidate_scope="all_overstressed", continuation=True)
+            config, model, candidate_baseline, candidates_dir, job_id=job_id,
+            relative_tolerance=relative_tolerance, screening=candidate_screening_dir,
+            candidate_scope="all_overstressed", continuation=True,
+            skip_cracked_baseline=skip_cracked_baseline,
+            gravity_only_maximum_pa=float(gravity_only_maximum_pa))
         final_round_dir = run_dir / "solve_round_1"
         manifest["candidate_faces"] = int(preparation["candidate_faces"])
         manifest["adaptive_round"] = 1
@@ -204,10 +360,14 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         print("[4/4] Solving cracked baseline, preload and history-preserving increments ...", flush=True)
         round_started = time.monotonic()
         report = automatic_cohesive.run(
-            baseline.resolve(), candidates_dir.resolve(), final_round_dir.resolve(), time_limit_s)
+            candidate_baseline.resolve(),
+            candidates_dir.resolve(),
+            final_round_dir.resolve(),
+            time_limit_s,
+        )
         cracked_baseline = report.get("cracked_baseline") or {}
         if (
-            cracked_baseline.get("status") != "completed"
+            cracked_baseline.get("status") not in ("completed", "skipped")
             or not math.isfinite(
                 cracked_baseline.get("maximum_principal_tensile_stress_pa")
             )
@@ -218,15 +378,24 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
                 f"Gravity cracked baseline did not reach the "
                 f"{cracked_target_pa:g} Pa tensile target"
             )
+        if cracked_baseline.get("status") == "skipped":
+            print(
+                "[4/4] Intact gravity-only stress already met the cracked-"
+                "baseline target; preload started without a cracked-gravity "
+                "solve.",
+                flush=True,
+            )
         growth_rows = report.get("growth_source_rows", [])
         full_load = math.isclose(report.get("reached_load_factor", 0.0), 1.0, rel_tol=0.0, abs_tol=1e-12)
         if report.get("loading_mode") == "reservoir_filling":
             full_load = (full_load and report.get("reached_water_depth_m")
                          == report["reservoir_loading"]["final_water_depth_m"])
         maximum_tension = report.get("maximum_principal_tensile_stress_pa")
-        target_reached = (isinstance(maximum_tension, (int, float))
-                          and math.isfinite(maximum_tension)
-                          and maximum_tension <= zero_tension_tolerance_pa)
+        residual_target_reached = (
+            isinstance(maximum_tension, (int, float))
+            and math.isfinite(maximum_tension)
+            and maximum_tension <= residual_target_pa
+        )
         iterations = [{
             "iteration": 1,
             "candidate_faces": int(preparation["candidate_faces"]),
@@ -254,7 +423,7 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             stop_reason = "solver_failure_or_incomplete_load"
         elif continuation_rounds:
             stop_reason = report.get("continuation_stop_reason") or "assessment_complete"
-        elif growth_rows and not target_reached:
+        elif growth_rows and not residual_target_reached:
             stop_reason = "fracture_history_transfer_unavailable"
             growth_warning = (
                 "Further overstressed wall cells require new cohesive facets, but this workflow "
@@ -272,10 +441,16 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             report["adaptive_growth_warning"] = growth_warning
         report["engineering_goal"] = {
             "description": (
-                "Assess the maximum wall-cell principal tensile stress against the configured "
-                "residual stress target without changing the material tensile strength."),
-            "whole_wall_tension_tolerance_pa": zero_tension_tolerance_pa,
-            "residual_target_tensile_stress_pa": zero_tension_tolerance_pa,
+                "Complete cracking only when the accepted full-load result has "
+                "maximum principal tensile stress at or below the residual "
+                "target for every wall cell."),
+            "criterion": (
+                "accepted converged solve at full load and whole-wall "
+                "maximum principal tensile stress <= residual target"
+            ),
+            "assessment_scope": "all wall cells at final full load",
+            "whole_wall_tension_tolerance_pa": residual_target_pa,
+            "residual_target_tensile_stress_pa": residual_target_pa,
             "full_load": full_load,
             "no_unjointed_tensile_growth": not bool(report.get("growth_source_rows")),
             "maximum_principal_tensile_stress_pa":
@@ -290,13 +465,20 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
                         "specified; all open candidate facets are reported separately and cannot "
                         "be treated as the requested near-base scenario."),
         }
-        report["engineering_goal"]["zero_tension_reached"] = target_reached
-        report["engineering_goal"]["residual_target_reached"] = report["engineering_goal"]["zero_tension_reached"]
+        report["cohesive_selection"] = (
+            screening.get("cohesive_selection")
+            if isinstance(screening, dict)
+            else None
+        )
+        report["cohesive_controls"] = manifest["cohesive_controls"]
+        report["engineering_goal"]["residual_target_reached"] = (
+            residual_target_reached
+        )
         report["engineering_goal"]["passed"] = all((
             report.get("accepted") is True,
             report.get("status") == "completed",
             report["engineering_goal"]["full_load"],
-            report["engineering_goal"]["zero_tension_reached"],
+            report["engineering_goal"]["residual_target_reached"],
         ))
         goal_passed = report["engineering_goal"]["passed"]
         if not goal_passed and stop_reason == "assessment_complete":
@@ -321,8 +503,15 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             raise RuntimeError(report.get("solve_message") or
                                "Discrete cohesive solve did not produce an accepted crack-opening result")
         manifest.update(
-            status=("completed_not_engineering_validated" if goal_passed
-                    else "partial_not_engineering_validated"),
+            status=(
+                "completed_not_engineering_validated"
+                if (
+                    report.get("accepted") is True
+                    and report.get("status") == "completed"
+                    and full_load
+                )
+                else "partial_not_engineering_validated"
+            ),
             reached_load_factor=float(report["reached_load_factor"]),
             peak_opening_m=float(report["opening_assessment"]["peak_opening_m"]),
             candidate_faces=int(preparation["candidate_faces"]),
@@ -339,6 +528,11 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
         preload_warnings = preload_warnings + report.get("activation_warnings", [])
         if preload_warnings:
             manifest["warning"] = " ".join(filter(None, (manifest.get("warning"), *preload_warnings)))
+        if manifest.get("candidate_selection_warning"):
+            manifest["warning"] = " ".join(filter(None, (
+                manifest.get("warning"),
+                manifest["candidate_selection_warning"],
+            )))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, MemoryError) as error:
         detail = str(error) or type(error).__name__
         manifest.update(status="failed", error=detail,

@@ -13,6 +13,7 @@ import numpy as np
 
 from Aster.automatic_cohesive import file_hash
 from Elmer.model_config import (
+    cohesive_selected_target_range_pa,
     cracked_baseline_target_tensile_stress_pa,
     residual_target_tensile_stress_pa,
 )
@@ -30,6 +31,81 @@ BASELINE_FILES = ("mesh_manifest.json", "run_manifest.json", "three_body_mesh_ar
 
 def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def apply_cohesive_selection_range(
+    config: dict,
+    result: dict,
+    principal_stress_pa: np.ndarray,
+    source_rows: np.ndarray,
+    source_stage: dict | None = None,
+) -> dict | None:
+    bounds = cohesive_selected_target_range_pa(config)
+    if bounds is None:
+        return None
+    lower_pa, upper_pa = bounds
+    stress = np.asarray(principal_stress_pa, dtype=float)
+    rows = np.asarray(source_rows, dtype=np.int64)
+    if stress.shape != rows.shape or not np.isfinite(stress).all():
+        raise ValueError(
+            "Cohesive selected-stress range requires one finite principal stress "
+            "per wall source row"
+        )
+    selected = (stress >= lower_pa) & (stress <= upper_pa)
+    selected_rows = rows[selected]
+    peak_index = int(np.argmax(stress))
+    selection = dict(result.get("selection") or {})
+    selection.update(
+        rule=(
+            "fixed cohesive-bank eligibility: wall-cell maximum principal "
+            "tensile stress in the inclusive configured selection range"
+        ),
+        selected_source_rows=selected_rows.tolist(),
+        selected_cells=int(selected.sum()),
+        critical_quads=[],
+        critical_triangles=[],
+        threshold_range_pa=[lower_pa, upper_pa],
+    )
+    result["selection"] = selection
+    result["cohesive_selection"] = {
+        "lower_pa": lower_pa,
+        "upper_pa": upper_pa,
+        "inclusive": True,
+        "wall_only": True,
+        "purpose": (
+            "Fixed cohesive-bank eligibility: select wall cells in range; "
+            "selection does not force crack opening"
+        ),
+        "stress_metric": "maximum principal wall-cell tensile stress (Pa)",
+        "source_stage": source_stage or {
+            "name": "accepted_intact_aster_screen",
+        },
+        "selected_cells": int(selected.sum()),
+        "excluded_below_lower_cells": int(np.count_nonzero(stress < lower_pa)),
+        "excluded_above_upper_cells": int(np.count_nonzero(stress > upper_pa)),
+        "selected_source_rows": selected_rows.tolist(),
+        "maximum_principal_tensile_stress_pa": float(stress.max()),
+        "peak_source_row": int(rows[peak_index]),
+    }
+    return result["cohesive_selection"]
+
+
+def cohesive_screening_stage(baseline: Path) -> dict:
+    manifest_path = baseline / "mesh_manifest.json"
+    if not manifest_path.is_file():
+        return {"name": "accepted_intact_aster_screen"}
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+    reservoir = manifest.get("reservoir_elastic_screening")
+    if isinstance(reservoir, dict):
+        return {
+            "name": "final_reservoir_depth_intact_aster_screen",
+            **reservoir,
+        }
+    if manifest.get("apply_hydraulic") is False:
+        return {"name": "gravity_only_intact_aster_screen"}
+    return {"name": "accepted_intact_aster_screen"}
 
 
 def merge_screenings(
@@ -144,7 +220,9 @@ def baseline_inventory(baseline: Path, configuration: Path, model: Path):
 def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
         job_id: str, relative_tolerance: float, screening: Path | None = None,
         candidate_scope: str = "configured", continuation: bool = False,
-        selection_threshold_pa: float | None = None) -> dict:
+        selection_threshold_pa: float | None = None,
+        skip_cracked_baseline: bool = False,
+        gravity_only_maximum_pa: float | None = None) -> dict:
     if (
         selection_threshold_pa is not None
         and (not np.isfinite(selection_threshold_pa) or selection_threshold_pa < 0)
@@ -170,7 +248,8 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
             return _run_mixed_native(
                 configuration, baseline, output, manifest, config, job_id,
                 relative_tolerance, candidate_scope, continuation, hashes,
-                screening, selection_threshold_pa,
+                screening, selection_threshold_pa, skip_cracked_baseline,
+                gravity_only_maximum_pa,
             )
         concrete = config["material"]["concrete"]
         target = (
@@ -253,6 +332,14 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     "selected_cells": len(selected_rows),
                     "threshold_pa": target,
                 }
+            if candidate_scope == "all_overstressed":
+                apply_cohesive_selection_range(
+                    config,
+                    result,
+                    wall_principal,
+                    rows[wall],
+                    cohesive_screening_stage(baseline),
+                )
             if lift_joints(config) is not None and result["selection"].get("lift_joints") is not None:
                 # Fail here, before any solve is spent, if the lift-joint law cannot be given a
                 # joint at least as stiff as the elements beside it (same measure as native.prepare).
@@ -332,25 +419,45 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
             eligible_regions = (1,) if candidate_scope == "all_overstressed" else (1, 3)
             if not np.all(np.isin(regions[selected], eligible_regions)):
                 raise ValueError("Aster screening selected cells outside the wall and foundation")
-            # The uncapped selection is a complete bank-to-bank band by construction;
-            # capped patches are openable by construction. No neighbour rings either way.
-            rings = 0
+            # Continuation needs dormant faces around the initial critical set. Otherwise
+            # stress redistributed after the first crack has no mesh on which to grow.
+            configured_range = result.get("cohesive_selection") is not None
+            requested_rings = 2 if continuation and not configured_range else 0
+            rings = requested_rings
             if native_wall:
                 from Aster.mixed_topology import candidate_faces as native_candidate_faces
                 from Aster.mixed_topology import candidate_region as native_candidate_region
-                membership = native_candidate_region(cells, selected, rings)
-                faces = native_candidate_faces(cells, membership)
+                initial_membership = native_candidate_region(cells, selected, 0)
+                initial_faces = native_candidate_faces(cells, initial_membership)
                 critical_quads = result["selection"].get("critical_quads")
                 if candidate_scope == "all_overstressed" and critical_quads:
-                    faces = np.asarray(critical_quads, dtype=np.int64).reshape(-1, 4)
+                    initial_faces = np.asarray(
+                        critical_quads, dtype=np.int64
+                    ).reshape(-1, 4)
+                faces = (
+                    initial_faces
+                    if rings == 0
+                    else native_candidate_faces(
+                        cells, native_candidate_region(cells, selected, rings)
+                    )
+                )
             else:
-                membership = candidate_region(cells, regions, selected, rings)
-                faces = region_candidate_faces(cells, regions, membership)
-            initial_faces = faces
+                initial_membership = candidate_region(cells, regions, selected, 0)
+                initial_faces = region_candidate_faces(
+                    cells, regions, initial_membership
+                )
+                faces = (
+                    initial_faces
+                    if rings == 0
+                    else region_candidate_faces(
+                        cells,
+                        regions,
+                        candidate_region(cells, regions, selected, rings),
+                    )
+                )
             if continuation:
                 if candidate_scope != "all_overstressed":
                     raise ValueError("Fixed-mesh continuation requires wall-only production selection")
-                faces = initial_faces
             while len(faces) > 20000 and rings > 0:
                 rings -= 1
                 membership = (native_candidate_region(cells, selected, rings) if native_wall
@@ -375,12 +482,22 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 split = (split_interior_wall_faces(coordinates, cells, regions, faces, drop_fully_tied=True)
                          if len(faces) else None)
             continuation_arrays = {}
-            if continuation and split is not None:
+            if continuation:
                 initial_keys = {tuple(sorted(face)) for face in initial_faces.tolist()}
                 continuation_arrays = {
                     "continuation_active_faces": np.asarray(
-                        [tuple(sorted(face)) in initial_keys for face in split.source_faces.tolist()], dtype=bool),
-                    "continuation_face_owners": split.adjacent_cells,
+                        (
+                            [tuple(sorted(face)) in initial_keys
+                             for face in split.source_faces.tolist()]
+                            if split is not None else []
+                        ),
+                        dtype=bool,
+                    ),
+                    "continuation_face_owners": (
+                        split.adjacent_cells
+                        if split is not None
+                        else np.empty((0, 2), dtype=np.int64)
+                    ),
                 }
             energy = concrete.get("cohesive_fracture_energy_j_m2")
             properties = ((config.get("damage_selection") or {}).get("damaged_element_properties")
@@ -418,6 +535,7 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     + np.linalg.norm(np.cross(xyz[:, 2] - xyz[:, 0], xyz[:, 3] - xyz[:, 0]), axis=1))
             else:
                 minus, plus, areas = split.faces.minus, split.faces.plus, split.faces.areas
+            cohesive_selection = result.get("cohesive_selection")
             np.savez_compressed(output / "cohesive_state.npz",
                                 coordinates_m=split.coordinates_m if split is not None else coordinates,
                                 parent_node_ids=physical[split.parent_node_ids] if split is not None else physical,
@@ -435,10 +553,16 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                       "maximum_overload_factor": overload_factor,
                       "tensile_strength_pa": float(concrete["tensile_strength_pa"]),
                       "fracture_energy_j_m2": float(energy), "candidate_faces": len(split.source_faces) if split is not None else 0,
-                      "candidate_basis": (("all wall cells whose maximum principal tensile stress exceeds "
-                                           "residual_target_tensile_stress_pa; material strength is unchanged"
-                                           if "residual_target_tensile_stress_pa" in config else
-                                           "all wall cells exceeding the configured concrete tensile strength")
+                      "candidate_basis": ((
+                          "wall cells in the configured inclusive cohesive stress "
+                          "selection range; eligibility does not force opening"
+                          if cohesive_selection is not None else
+                          "wall cells whose maximum principal tensile stress exceeds "
+                          "the residual_target_tensile_stress_pa completion threshold; "
+                          "material strength is unchanged"
+                          if "residual_target_tensile_stress_pa" in config else
+                          "all wall cells exceeding the configured concrete tensile strength"
+                      )
                                           if candidate_scope == "all_overstressed" else
                                           ("design-load screening, with neighbour rings where uncapped"
                                           if len(result["selection"]["selected_source_rows"]) else
@@ -446,18 +570,31 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                                            if result["selection"].get("enabled") is False else
                                            "proportional maximum-overload screening; no eligible facets means native elastic steps"))),
                       "outcome_basis": "Preparation only; native Aster nonlinear equilibrium is still required"}
+            if cohesive_selection is not None:
+                result["cohesive_selection"] = cohesive_selection
             if "residual_target_tensile_stress_pa" in config:
                 result["residual_target_tensile_stress_pa"] = target
-            if continuation and split is not None:
+            if continuation:
                 result["continuation"] = {
                     "maximum_rounds": int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
                         "adaptive_rounds", 1)),
                     "target_pa": residual_target_tensile_stress_pa(config),
                     "cracked_baseline_target_pa":
                         cracked_baseline_target_tensile_stress_pa(config),
-                    "initial_active_faces": int(continuation_arrays["continuation_active_faces"].sum()),
-                    "fixed_bank_cell_rings": 0,
-                    "scope": "facets owned by currently overstressed wall cells",
+                    "skip_cracked_baseline": bool(skip_cracked_baseline),
+                    "gravity_only_maximum_principal_tensile_stress_pa": (
+                        None
+                        if gravity_only_maximum_pa is None
+                        else float(gravity_only_maximum_pa)
+                    ),
+                    "initial_active_faces": int(
+                        continuation_arrays["continuation_active_faces"].sum()
+                    ),
+                    "fixed_bank_cell_rings": rings,
+                    "scope": (
+                        "fixed bank around currently overstressed wall cells; "
+                        "initially critical facets are active"
+                    ),
                 }
             result["solver_controls"] = {
                 key: value for key, value in ((config.get("fracture_debug") or {}).get("aster") or {}).items()
@@ -518,6 +655,8 @@ def _run_mixed_native(
     config: dict, job_id: str, relative_tolerance: float,
     candidate_scope: str, continuation: bool, hashes: dict,
     screening: Path | None, selection_threshold_pa: float | None,
+    skip_cracked_baseline: bool = False,
+    gravity_only_maximum_pa: float | None = None,
 ) -> dict:
     from Aster.mixed_topology import (
         MixedNativeSplit,
@@ -594,6 +733,14 @@ def _run_mixed_native(
         ),
         "scope": "all native HEXA8/TETRA4 wall cells; accepted elastic baseline at design load",
     }
+    if candidate_scope == "all_overstressed":
+        apply_cohesive_selection_range(
+            config,
+            result,
+            principal,
+            rows,
+            cohesive_screening_stage(baseline),
+        )
     result["selection"]["threshold_pa"] = (
         target
         if candidate_scope == "all_overstressed"
@@ -644,6 +791,8 @@ def _run_mixed_native(
     selected = np.asarray([lookup[int(row)] for row in selected_rows], dtype=np.int64)
     critical_quads = result["selection"].get("critical_quads", ())
     critical_triangles = result["selection"].get("critical_triangles", ())
+    configured_range = result.get("cohesive_selection") is not None
+    requested_rings = 2 if continuation and not configured_range else 0
     initial = split_mixed_wall_faces(arrays, selected, 0)
     if candidate_scope == "all_overstressed" and (
         critical_quads or critical_triangles
@@ -661,7 +810,7 @@ def _run_mixed_native(
             tuple(sorted(face)): owner
             for face, owner in zip(all_triangles, all_triangle_owners)
         }
-        split = MixedNativeSplit(
+        initial = MixedNativeSplit(
             coordinates_m=np.asarray(arrays["nodes"], dtype=float),
             parent_node_ids=np.arange(len(arrays["nodes"]), dtype=np.int64),
             quad_faces=quads,
@@ -675,10 +824,18 @@ def _run_mixed_native(
                 dtype=np.int64,
             ).reshape(-1, 2),
         )
-    else:
-        split = initial
+    rings = requested_rings
     maximum_faces = int(((config.get("fracture_debug") or {}).get("aster") or {}).get(
         "maximum_candidate_facets", 20000))
+    while True:
+        split = split_mixed_wall_faces(arrays, selected, rings)
+        if split.candidate_count <= maximum_faces:
+            break
+        if rings == 0:
+            break
+        rings -= 1
+    if requested_rings == 0:
+        split = initial
     if split.candidate_count > maximum_faces:
         raise ValueError(
             f"Cohesive candidate resource limit: {split.candidate_count} mixed "
@@ -739,7 +896,10 @@ def _run_mixed_native(
         "candidate_quads": len(split.quad_faces),
         "candidate_tris": len(split.tri_faces),
         "candidate_basis": (
-            "all wall cells above residual_target_tensile_stress_pa"
+            "wall cells in the configured inclusive cohesive stress "
+            "selection range; eligibility does not force opening"
+            if result.get("cohesive_selection") is not None
+            else "all wall cells above residual_target_tensile_stress_pa"
         ),
         "outcome_basis": (
             "Mixed wall preparation; native nonlinear equilibrium still required"
@@ -751,9 +911,18 @@ def _run_mixed_native(
             "target_pa": target,
             "cracked_baseline_target_pa":
                 cracked_baseline_target_tensile_stress_pa(config),
+            "skip_cracked_baseline": bool(skip_cracked_baseline),
+            "gravity_only_maximum_principal_tensile_stress_pa": (
+                None
+                if gravity_only_maximum_pa is None
+                else float(gravity_only_maximum_pa)
+            ),
             "initial_active_faces": int(active_faces.sum()),
-            "fixed_bank_cell_rings": 0,
-            "scope": "critical overstressed wall facets",
+            "fixed_bank_cell_rings": rings,
+            "scope": (
+                "fixed bank around selected mixed-wall stress cells; "
+                "initially critical facets are active"
+            ),
         },
         "solver_controls": {
             key: value
@@ -767,6 +936,8 @@ def _run_mixed_native(
             }
         },
     }
+    if "cohesive_selection" in saved:
+        result["cohesive_selection"] = saved["cohesive_selection"]
     from Elmer.reservoir_loading import reservoir_loading
     loading = reservoir_loading(config)
     if loading is not None:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -10,9 +10,10 @@ import struct
 
 from .bedrock_contours import load_contours
 from .uniform_wall import build_bedrock_seated_wall
+from .crest import build_crest
 from .model_groups import (
     FACE_GROUP_IDS, REGION_GROUP_IDS,
-    build_named_groups, is_wall_joint_boundary_id,
+    CREST_REGION_ID, build_named_groups, is_wall_joint_boundary_id,
 )
 from ..mesh_sizing import (
     course_compatible_size,
@@ -56,6 +57,7 @@ class EnvironmentalLoads:
     water_density_kg_m3: float
     tailwater_head_m: float
     overflow_head_m: float
+    crest_z_m: float = 0.0
     # Reservoir surface in model coordinates (crest at z=0). None keeps the legacy crest-plus-overflow datum.
     upstream_water_surface_z_m: float | None = None
 
@@ -73,7 +75,9 @@ class EnvironmentalLoads:
 
     @property
     def crest_surcharge_pa(self) -> float:
-        return self.water_pressure_gradient_pa_per_m * max(self.upstream_surface_z_m, 0.0)
+        return self.water_pressure_gradient_pa_per_m * max(
+            self.upstream_surface_z_m - self.crest_z_m, 0.0
+        )
 
     def upstream_pressure_pa(self, elevation_m: float) -> float:
         return self.water_pressure_gradient_pa_per_m * max(self.upstream_surface_z_m - elevation_m, 0.0)
@@ -113,6 +117,11 @@ class CombinedStructure:
     wall_course_spacing_m: float = 0.0
     snapped_step_contour_indices: tuple[int, ...] = ()
     snapped_step_elevation_ranges_m: tuple[tuple[float, float], ...] = ()
+    crest_thickness_m: float = 0.0
+    crest_overhang_m: float = 0.0
+    crest_hexa8_element_count: int = 0
+    crest_tetra4_element_count: int = 0
+    wall_crest_contact_faces: int = 0
 
 
 def load_material(path: Path) -> MaterialProperties:
@@ -185,6 +194,7 @@ def build_combined_structure(
     region_ids: list[int] = []
     boundary_faces: dict[tuple[int, ...], list[tuple[int, int, tuple[int, ...]]]] = {}
     region_cell_counts: dict[str, int] = {}
+    wall_local_to_global: dict[int, int] | None = None
 
     suggested_size_m = float(geometry["global_element_size_m"])
     target = wall_element_target(geometry)
@@ -233,17 +243,37 @@ def build_combined_structure(
             f"Cannot reduce the wall mesh to {target:,} native HEXA8 cells with "
             "the configured contour courses and thickness steps")
 
-    regions = [(REGION_GROUP_IDS["WALL"], "wall", wall_mesh)]
+    crest_mesh = build_crest(
+        wall_mesh,
+        centerline_radius_m=float(wall["centerline_radius_m"]),
+        upstream_radius_m=float(wall["upstream_radius_m"]),
+        downstream_radius_m=float(wall["downstream_radius_m"]),
+    )
+    loads = replace(loads, crest_z_m=crest_mesh.thickness_m)
+    print(
+        f"      Crest generated: {crest_mesh.hexahedral_cells:,} HEXA8 and "
+        f"{crest_mesh.tetrahedral_cells:,} TETRA4 cells; flat cap "
+        f"thickness {crest_mesh.thickness_m:g} m with no chainage overhang",
+        flush=True,
+    )
+    wall_crest_contact_keys = {
+        tuple(sorted(face)) for face in crest_mesh.contact_faces
+    }
+    regions = [
+        (REGION_GROUP_IDS["WALL"], "wall", wall_mesh),
+        (CREST_REGION_ID, "crest", crest_mesh),
+    ]
 
     for region_id, region_name, mesh in regions:
+        region_values = getattr(mesh, "region_ids", None)
         local_region_ids = (
-            list(mesh.region_ids) if mesh.region_ids is not None
+            list(region_values) if region_values is not None
             else [region_id] * len(mesh.cells)
         )
         if len(local_region_ids) != len(mesh.cells):
             raise ValueError("Wall mesh region IDs do not match its cells")
         local_to_global: dict[int, int] = {}
-        blocks = mesh.node_blocks or [0] * len(mesh.nodes)
+        blocks = getattr(mesh, "node_blocks", None) or [0] * len(mesh.nodes)
         for local_id, coordinate in enumerate(mesh.nodes, start=1):
             # Joint nodes have one copy per block; never merge copies of different blocks.
             key = (*(round(value, 9) for value in coordinate), blocks[local_id - 1])
@@ -254,6 +284,8 @@ def build_combined_structure(
             else:
                 node_id = coordinate_nodes[key]
             local_to_global[local_id] = node_id
+        if region_name == "wall":
+            wall_local_to_global = dict(local_to_global)
 
         for (element_type, cell), cell_region_id in zip(mesh.cells, local_region_ids):
             cells.append((element_type, tuple(local_to_global[node_id] for node_id in cell)))
@@ -274,6 +306,11 @@ def build_combined_structure(
                 owner_by_face.setdefault(tuple(sorted(face)), cell_region_id)
 
         for boundary_id, face in mesh.boundaries:
+            if (
+                region_name == "wall"
+                and tuple(sorted(face)) in wall_crest_contact_keys
+            ):
+                continue
             oriented_face = tuple(local_to_global[node_id] for node_id in face)
             global_face = set(oriented_face)
             face_key = tuple(sorted(global_face))
@@ -295,8 +332,10 @@ def build_combined_structure(
         boundaries.append((boundary_id, oriented_face))
     if any(len(entries) > 2 for entries in boundary_faces.values()):
         raise ValueError("More than two regions share a boundary face")
+    if wall_local_to_global is None:
+        raise ValueError("Combined structure did not retain the wall node map")
     foundation_faces = [
-        tuple(local_to_global[node_id] for node_id in face)
+        tuple(wall_local_to_global[node_id] for node_id in face)
         for face in (wall_mesh.foundation_faces or ())
     ]
     combined = CombinedStructure(
@@ -328,6 +367,11 @@ def build_combined_structure(
         snapped_step_elevation_ranges_m=(
             wall_mesh.snapped_step_elevation_ranges_m
         ),
+        crest_thickness_m=crest_mesh.thickness_m,
+        crest_overhang_m=crest_mesh.overhang_m,
+        crest_hexa8_element_count=crest_mesh.hexahedral_cells,
+        crest_tetra4_element_count=crest_mesh.tetrahedral_cells,
+        wall_crest_contact_faces=len(crest_mesh.contact_faces),
     )
     return combined
 
@@ -475,10 +519,11 @@ def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
         for index, ((element_type, _), region_id) in
         enumerate(zip(mesh.cells, mesh.region_ids))
         if (
-            region_id == REGION_GROUP_IDS["WALL"] and element_type not in (4, 5)
+            region_id in (
+                REGION_GROUP_IDS["WALL"], REGION_GROUP_IDS["CREST_BODY"]
+            ) and element_type not in (4, 5)
         )
         or (region_id == 3 and element_type != 4)
-        or region_id == 5
     ]
     if invalid_region_types:
         raise ValueError(

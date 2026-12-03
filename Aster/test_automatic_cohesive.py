@@ -666,14 +666,9 @@ class CaseTests(unittest.TestCase):
         self.assertIn("_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm)
         compile(comm, "reduced.comm", "exec")
 
-    def test_cohesive_patch_accepts_foundation_concrete_assignment(self):
-        base = (ROOT / "Aster" / "cases" /
-                "01_three_body_baseline.comm").read_text(encoding="utf-8")
-        base = base.replace(
-            "_F(GROUP_MA='CONCRETE', MATER=CONCRETE_MAT)",
-            "_F(GROUP_MA=('WALL', 'FOUNDATION'), "
-            "MATER=CONCRETE_MAT)",
-        )
+    def test_cohesive_patch_accepts_native_concrete_assignments(self):
+        template = (ROOT / "Aster" / "cases" /
+                    "01_three_body_baseline.comm").read_text(encoding="utf-8")
         joint = {
             "tensile_strength_pa": 8e5,
             "fracture_energy_j_m2": 200.,
@@ -682,13 +677,23 @@ class CaseTests(unittest.TestCase):
             "concrete_poissons_ratio": .2,
         }
 
-        comm = ac.render_cohesive_comm(
-            base, joint, [.5, 1.], Path("s.npz"), Path("s.json")
-        )
-
-        self.assertIn(
-            "_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm
-        )
+        for groups in (
+            ("WALL", "FOUNDATION"),
+            ("WALL", "WALL_TETRA", "FOUNDATION"),
+            ("WALL", "CREST_BODY", "FOUNDATION"),
+            ("WALL", "WALL_TETRA", "CREST_BODY", "FOUNDATION"),
+        ):
+            with self.subTest(groups=groups):
+                base = template.replace(
+                    "_F(GROUP_MA='CONCRETE', MATER=CONCRETE_MAT)",
+                    f"_F(GROUP_MA={groups!r}, MATER=CONCRETE_MAT)",
+                )
+                comm = ac.render_cohesive_comm(
+                    base, joint, [.5, 1.], Path("s.npz"), Path("s.json")
+                )
+                self.assertIn(
+                    "_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm
+                )
 
     def test_load_factors_follow_fenicsx(self):
         self.assertEqual(ac.load_factors({"load_factor": 1.0}), [0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
@@ -850,6 +855,22 @@ def fake_fenicsx(directory: Path, faces_count: int, *, initiated=None, opened=No
 
 
 class PostprocessTests(unittest.TestCase):
+    def test_mixed_unjointed_overstress_accepts_python_cell_lists(self):
+        points = np.arange(36, dtype=float).reshape(12, 3)
+        hexahedra = np.asarray([[0, 1, 2, 3, 4, 5, 6, 7]])
+        tetrahedra = np.asarray([[1, 5, 6, 8]])
+        stress = np.zeros((2, 3, 3))
+        stress[:, 0, 0] = [100., 1000.]
+        result = ac.mixed_unjointed_overstress(
+            points,
+            [hexahedra.tolist(), tetrahedra],
+            stress,
+            [[0, 1, 2, 3, 0, 1, 2, 3]],
+            500.,
+        )
+        self.assertEqual(result["jointed_wall_cells"], 1)
+        self.assertEqual(result["cells"], 1)
+
     def test_empty_reservoir_steps_report_failure_without_requiring_water_depth_field(self):
         # The archive is created before the first accepted nonlinear step.
         # Missing water-depth history must not mask the real solver failure.
@@ -1447,6 +1468,36 @@ class AsterFixtureRun(unittest.TestCase):
         self.assertIn(
             "except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError)",
             PRELOAD)
+
+    def test_reservoir_preload_can_start_from_intact_gravity(self):
+        from Aster.reservoir_continuation import (
+            PRELOAD,
+            SKIPPED_CRACKED_BASELINE,
+            SOLVE,
+        )
+
+        compile(
+            SKIPPED_CRACKED_BASELINE + PRELOAD + SOLVE,
+            "reservoir_skipped_cracked_baseline.py",
+            "exec",
+        )
+        self.assertIn("status='skipped'", SKIPPED_CRACKED_BASELINE)
+        self.assertIn("previous is not None", PRELOAD)
+        self.assertIn("'intact_gravity'", PRELOAD)
+
+    def test_continuation_round_archive_block_compiles(self):
+        from textwrap import dedent
+        from Aster.cohesive_continuation import RUNTIME_ROUND
+
+        body = dedent(RUNTIME_ROUND)
+        compile(
+            "def generated_round():\n" + "".join(
+                f"    {line}\n" for line in body.splitlines()
+            ),
+            "continuation_round.py",
+            "exec",
+        )
+        self.assertIn("crest_cell_stress_pa=round_crest_stress", RUNTIME_ROUND)
 
     def test_reservoir_hydraulics_support_one_native_joint_per_parent_face(self):
         from Aster.reservoir_continuation import INITIALISE

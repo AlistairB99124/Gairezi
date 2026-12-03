@@ -2,10 +2,12 @@
 
 REGION_GROUP_IDS = {
     "WALL": 1,
+    "CREST_BODY": 5,
 }
 
 REGION_NAMES = {
     "WALL": "wall",
+    "CREST_BODY": "crest",
 }
 
 FACE_GROUP_IDS = {
@@ -26,6 +28,7 @@ FACE_GROUP_IDS = {
 # 17/18 are the wall/foundation mortar slave/master pair. IDs in diagnostic.json
 # are semantic source IDs; boundary_id_map maps them to saved mesh/SIF IDs.
 FOUNDATION_REGION_ID = 3
+CREST_REGION_ID = REGION_GROUP_IDS["CREST_BODY"]
 WALL_FOUNDATION_BOUNDARY_IDS = (17, 18)
 # Optional mortar fill on the wall's thickness steps (material.mortar): its own body, joined
 # to the wall by springs. 19 tags the wall faces it covers, 20 its own coincident faces.

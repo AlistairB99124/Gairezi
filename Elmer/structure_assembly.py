@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ from Elmer.structural_model import (
 
 from Elmer.regions.combined_structure import write_combined_gmsh, write_combined_vtu
 from Elmer.regions.tetrahedral import tetrahedralize_structure
-from Elmer.regions.model_groups import is_wall_joint_boundary_id
+from Elmer.regions.model_groups import FACE_GROUP_IDS, is_wall_joint_boundary_id
 from Elmer.model_config import CONFIG_PATH
 from Elmer.regions.combined_structure import load_material, load_environment, load_foundation_support
 
@@ -104,7 +105,16 @@ def build_combined_region(root: Path = ROOT, output_dir: Path = OUTPUT_DIR) -> d
 def apply_load_case(mesh, path: Path) -> None:
     """Apply materials, loads and supports from the root configuration."""
     mesh.material = load_material(path)
-    mesh.loads = load_environment(path)
+    loads = load_environment(path)
+    crest_elevations = [
+        mesh.nodes[node_id][2]
+        for boundary_id, face in mesh.boundaries
+        if boundary_id == FACE_GROUP_IDS["CREST"]
+        for node_id in face
+    ]
+    if crest_elevations:
+        loads = replace(loads, crest_z_m=float(max(crest_elevations)))
+    mesh.loads = loads
     mesh.foundation_support = load_foundation_support(path)
 
 
@@ -124,7 +134,17 @@ def write_combined_solver_input(mesh, path: Path) -> None:
     foundation_elevation = min(z_m for _, _, z_m in mesh.nodes)
     tailwater_elevation = foundation_elevation + tailwater_head
     water_pressure_gradient = pressure_gradient
-    overflow_surcharge = water_pressure_gradient * max(upstream_surface, 0.0)
+    overflow_surcharge = mesh.loads.crest_surcharge_pa
+    crest_body = ""
+    if 5 in mesh.region_ids:
+        crest_body = '''Body 5
+    Name = "CrestBody"
+    Equation = 1
+    Material = 1
+    Body Force = 1
+End
+
+'''
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'''! Single wall body seated on the bedrock; foundation springs from geometry.bedrock.support.
 Header
@@ -153,7 +173,7 @@ Body 1
     Body Force = 1
 End
 
-Body Force 1
+{crest_body}Body Force 1
     Stress Bodyforce 3 = Real {gravity_bodyforce:.12g}
 End
 

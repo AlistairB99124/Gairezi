@@ -35,6 +35,8 @@ OPTIONAL_CONFIG_KEYS = {
     "crack_simulations", "cracking", "fracture_debug", "damage_selection", "bedrock_analysis",
     "custom", "residual_target_tensile_stress_pa",
     "cracked_baseline_target_tensile_stress_pa",
+    "cohesive_selected_target_lower_pa",
+    "cohesive_selected_target_upper_pa",
 }
 # The free-form "custom" section is written by the app's backend-defined Custom tab
 # (Lamb.API custom_fields.json). Solvers ignore it; it is carried for provenance.
@@ -625,6 +627,32 @@ class _ConfigValidator:
             self.number(root["cracked_baseline_target_tensile_stress_pa"],
                         "cracked_baseline_target_tensile_stress_pa",
                         nonnegative=True)
+        selected_bounds = (
+            "cohesive_selected_target_lower_pa" in root
+            or "cohesive_selected_target_upper_pa" in root
+        )
+        if selected_bounds:
+            for key in (
+                "cohesive_selected_target_lower_pa",
+                "cohesive_selected_target_upper_pa",
+            ):
+                if key not in root:
+                    self.issue(key, "requires both cohesive selected stress bounds")
+                    continue
+                self.number(root[key], key, nonnegative=True)
+            lower = root.get("cohesive_selected_target_lower_pa")
+            upper = root.get("cohesive_selected_target_upper_pa")
+            if (
+                isinstance(lower, (int, float))
+                and not isinstance(lower, bool)
+                and isinstance(upper, (int, float))
+                and not isinstance(upper, bool)
+                and lower > upper
+            ):
+                self.issue(
+                    "cohesive_selected_target_lower_pa",
+                    "must not exceed cohesive_selected_target_upper_pa",
+                )
 
         if "custom" in root:
             self.validate_custom(root["custom"])
@@ -1275,7 +1303,7 @@ class _ConfigValidator:
 
 
 def residual_target_tensile_stress_pa(config: Mapping[str, object]) -> float:
-    """Resolve the wall target, retaining the legacy assessment default when omitted."""
+    """Resolve the final whole-wall residual tensile-stress completion target."""
     if "residual_target_tensile_stress_pa" in config:
         value = config["residual_target_tensile_stress_pa"]
     else:
@@ -1302,6 +1330,7 @@ def concrete_hexahedral_order(geometry: Mapping[str, object]) -> int:
 
 
 def cracked_baseline_target_tensile_stress_pa(config: Mapping[str, object]) -> float:
+    """Resolve the intermediate cracked gravity/preload baseline target."""
     value = config.get("cracked_baseline_target_tensile_stress_pa", 500000.0)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
@@ -1313,6 +1342,40 @@ def cracked_baseline_target_tensile_stress_pa(config: Mapping[str, object]) -> f
             "cracked_baseline_target_tensile_stress_pa must be finite and nonnegative"
         )
     return result
+
+
+def cohesive_selected_target_range_pa(
+    config: Mapping[str, object],
+) -> tuple[float, float] | None:
+    """Return inclusive wall-cell stress bounds for fixed cohesive-bank eligibility."""
+    lower_key = "cohesive_selected_target_lower_pa"
+    upper_key = "cohesive_selected_target_upper_pa"
+    present = (lower_key in config, upper_key in config)
+    if not any(present):
+        return None
+    if not all(present):
+        raise ValueError(
+            "cohesive_selected_target_lower_pa and "
+            "cohesive_selected_target_upper_pa must be supplied together"
+        )
+    values = (config[lower_key], config[upper_key])
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0.0
+        for value in values
+    ):
+        raise ValueError(
+            "cohesive selected stress bounds must be finite nonnegative numbers"
+        )
+    lower, upper = (float(value) for value in values)
+    if lower > upper:
+        raise ValueError(
+            "cohesive_selected_target_lower_pa must not exceed "
+            "cohesive_selected_target_upper_pa"
+        )
+    return lower, upper
 
 
 def wall_end_tetrahedral_band_m(wall: Mapping[str, object]) -> float:

@@ -42,6 +42,8 @@ class AdaptiveGrowthTests(unittest.TestCase):
         config = root / "config.json"
         config.write_text(json.dumps({
             "residual_target_tensile_stress_pa": 500000.,
+            "cohesive_selected_target_lower_pa": 800000.,
+            "cohesive_selected_target_upper_pa": 2000000.,
         }), encoding="utf-8")
         model = root / "model"
         model.mkdir()
@@ -105,6 +107,8 @@ class AdaptiveGrowthTests(unittest.TestCase):
         config = root / "config.json"
         config.write_text(json.dumps({
             "residual_target_tensile_stress_pa": 500000.,
+            "cohesive_selected_target_lower_pa": 800000.,
+            "cohesive_selected_target_upper_pa": 2000000.,
             "fracture_debug": {
                 "aster": {
                     "loading_mode": "reservoir_filling",
@@ -142,12 +146,13 @@ class AdaptiveGrowthTests(unittest.TestCase):
         with patch.object(
             workflow.automatic_preparation,
             "run",
-            side_effect=[screening, screening, preparation],
+            side_effect=[screening, screening, screening, preparation],
         ), patch.object(
             workflow.automatic_preparation,
             "merge_screenings",
             return_value=screening,
-        ), patch.object(workflow.gravity_only_screening, "run") as gravity, \
+        ) as merge, patch.object(workflow.gravity_only_screening, "run") as gravity, \
+                patch.object(workflow.reservoir_elastic_screening, "run") as reservoir, \
                 patch.object(
                     workflow.automatic_cohesive,
                     "run",
@@ -163,9 +168,22 @@ class AdaptiveGrowthTests(unittest.TestCase):
             )
         self.assertEqual(manifest["status"], "completed_not_engineering_validated")
         gravity.assert_called_once()
+        reservoir.assert_called_once()
+        merge.assert_not_called()
         cohesive.assert_called_once()
+        self.assertEqual(
+            cohesive.call_args.args[0].name,
+            "reservoir_elastic_screening",
+        )
 
-    def run_workflow(self, result, fracture_debug=None, residual_target=None):
+    def run_workflow(
+        self,
+        result,
+        fracture_debug=None,
+        residual_target=None,
+        cohesive_selection=None,
+        gravity_only_maximum_pa=600000.,
+    ):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -173,6 +191,13 @@ class AdaptiveGrowthTests(unittest.TestCase):
         payload = {"fracture_debug": fracture_debug}
         if residual_target is not None:
             payload["residual_target_tensile_stress_pa"] = residual_target
+        if cohesive_selection is not None:
+            payload["cohesive_selected_target_lower_pa"] = cohesive_selection[
+                "lower_pa"
+            ]
+            payload["cohesive_selected_target_upper_pa"] = cohesive_selection[
+                "upper_pa"
+            ]
         config.write_text(json.dumps(payload), encoding="utf-8")
         model = root / "model"
         model.mkdir()
@@ -182,12 +207,25 @@ class AdaptiveGrowthTests(unittest.TestCase):
             if kwargs.get("screening") is None:
                 workflow.write_json(output / "screening.json", {"overstressed_source_rows": [1]})
                 workflow.write_json(output / "manifest.json", {})
-                return {
+                maximum_pa = (
+                    gravity_only_maximum_pa
+                    if output.name == "screening_gravity_only"
+                    else 600000.
+                )
+                screening = {
                     "residual_tension_assessment": {
-                        "maximum_principal_tensile_stress_pa": 600000.,
-                        "wall_cells_above_threshold": 1,
+                        "maximum_principal_tensile_stress_pa": maximum_pa,
+                        "wall_cells_above_threshold": (
+                            int(maximum_pa > 500000.)
+                        ),
                     }
                 }
+                if cohesive_selection is not None:
+                    screening["cohesive_selection"] = {
+                        **cohesive_selection,
+                        "selected_source_rows": [1],
+                    }
+                return screening
             faces = [(1, 2, 3)]
             vertices = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
             parent = vertices.ravel()
@@ -196,7 +234,12 @@ class AdaptiveGrowthTests(unittest.TestCase):
                      parent_node_ids=np.concatenate((parent, parent)),
                      minus=np.arange(count, dtype=np.int64).reshape(-1, 3),
                      plus=np.arange(count, 2 * count, dtype=np.int64).reshape(-1, 3))
-            return {"candidate_faces": len(faces)}
+            return {
+                "candidate_faces": len(faces),
+                "skip_cracked_baseline": kwargs.get(
+                    "skip_cracked_baseline", False
+                ),
+            }
 
         def solve(_baseline, _candidates, output, _time_limit):
             output.mkdir()
@@ -209,7 +252,11 @@ class AdaptiveGrowthTests(unittest.TestCase):
                 "growth_source_rows": [],
                 "maximum_principal_tensile_stress_pa": 0.,
                 "cracked_baseline": {
-                    "status": "completed",
+                    "status": (
+                        "skipped"
+                        if gravity_only_maximum_pa <= 500000.
+                        else "completed"
+                    ),
                     "maximum_principal_tensile_stress_pa": .5,
                 },
             }, **result}
@@ -283,7 +330,8 @@ class AdaptiveGrowthTests(unittest.TestCase):
         manifest, report, calls, run_dir = self.run_workflow({
             "growth_source_rows": [7], "maximum_principal_tensile_stress_pa": 2.})
         self.assertEqual(calls, 1)
-        self.assertEqual(manifest["status"], "partial_not_engineering_validated")
+        self.assertEqual(manifest["status"], "completed_not_engineering_validated")
+        self.assertFalse(manifest["engineering_goal_passed"])
         self.assertEqual(report["stop_reason"], "fracture_history_transfer_unavailable")
         self.assertIn("fracture history", report["adaptive_growth_warning"])
         self.assertFalse((run_dir / "solve_round_2").exists())
@@ -313,14 +361,78 @@ class AdaptiveGrowthTests(unittest.TestCase):
         }, residual_target=500000.)
         self.assertEqual(manifest["status"], "completed_not_engineering_validated")
         self.assertTrue(report["engineering_goal"]["passed"])
+        self.assertTrue(
+            report["engineering_goal"]["residual_target_reached"]
+        )
         self.assertEqual(report["adaptive_rounds_completed"], 2)
 
-    def test_only_full_load_below_target_is_completed(self):
+    def test_residual_target_boundary_is_inclusive_on_whole_wall(self):
+        manifest, report, _, _ = self.run_workflow({
+            "maximum_principal_tensile_stress_pa": 500000.,
+        }, residual_target=500000.)
+        self.assertTrue(manifest["engineering_goal_passed"])
+        self.assertTrue(report["engineering_goal"]["residual_target_reached"])
+
+        manifest, report, _, _ = self.run_workflow({
+            "maximum_principal_tensile_stress_pa": 500001.,
+        }, residual_target=500000.)
+        self.assertFalse(manifest["engineering_goal_passed"])
+        self.assertFalse(report["engineering_goal"]["residual_target_reached"])
+        self.assertEqual(
+            report["stop_reason"], "residual_tension_target_not_met"
+        )
+
+    def test_above_range_cells_are_reported_but_not_added_to_fixed_bank(self):
+        manifest, report, _, _ = self.run_workflow(
+            {"maximum_principal_tensile_stress_pa": 400000.},
+            residual_target=500000.,
+            cohesive_selection={
+                "lower_pa": 0.,
+                "upper_pa": 2000000.,
+                "inclusive": True,
+                "excluded_above_upper_cells": 1,
+            },
+        )
+        self.assertTrue(manifest["engineering_goal_passed"])
+        self.assertIn("1 wall cell exceeds", manifest["warning"])
+        self.assertEqual(
+            report["cohesive_controls"]["candidate_selection"]["upper_pa"],
+            2000000.,
+        )
+        self.assertEqual(
+            report["cohesive_controls"]["residual_target_tensile_stress_pa"],
+            500000.,
+        )
+        self.assertEqual(
+            report["cohesive_selection"]["excluded_above_upper_cells"], 1
+        )
+
+    def test_below_target_gravity_screen_skips_cracked_baseline(self):
+        manifest, report, _, _ = self.run_workflow(
+            {"maximum_principal_tensile_stress_pa": 400000.},
+            residual_target=500000.,
+            gravity_only_maximum_pa=80000.,
+        )
+        self.assertTrue(
+            manifest["gravity_only_screening"]["skip_cracked_baseline"]
+        )
+        self.assertEqual(
+            manifest["gravity_only_screening"][
+                "maximum_principal_tensile_stress_pa"
+            ],
+            80000.,
+        )
+        self.assertEqual(
+            report["cracked_baseline"]["status"], "skipped"
+        )
+
+    def test_full_load_completes_even_when_residual_target_is_not_met(self):
         manifest, report, _, _ = self.run_workflow({})
         self.assertEqual(manifest["status"], "completed_not_engineering_validated")
         self.assertTrue(report["engineering_goal"]["passed"])
         manifest, report, _, _ = self.run_workflow({"maximum_principal_tensile_stress_pa": 2.})
-        self.assertEqual(manifest["status"], "partial_not_engineering_validated")
+        self.assertEqual(manifest["status"], "completed_not_engineering_validated")
+        self.assertFalse(manifest["engineering_goal_passed"])
         self.assertEqual(report["stop_reason"], "residual_tension_target_not_met")
 
     def test_null_fracture_overrides_use_solver_defaults(self):

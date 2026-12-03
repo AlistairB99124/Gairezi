@@ -52,6 +52,7 @@ def find_latest_source_mesh() -> Path | None:
 WALL_VOLUME_TAG = 1
 BEDROCK_VOLUME_TAG = 2
 FOUNDATION_VOLUME_TAG = 3
+CREST_VOLUME_TAG = 5
 FOUNDATION_ROCK_CONTACT_TAG = 2000
 # Optional mortar fill on the wall's thickness steps (Elmer/regions/mortar_fill.py). It is
 # exported as its own block ("tetra4_mortar", MED group MORTAR) and never as concrete, so
@@ -550,6 +551,10 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     hex_foundation_rows = hex_rows[hex_tags == FOUNDATION_VOLUME_TAG]
     tet_foundation = tets[tet_tags == FOUNDATION_VOLUME_TAG]
     tet_foundation_rows = tet_rows[tet_tags == FOUNDATION_VOLUME_TAG]
+    hex_crest = hexes[hex_tags == CREST_VOLUME_TAG]
+    hex_crest_rows = hex_rows[hex_tags == CREST_VOLUME_TAG]
+    tet_crest = tets[tet_tags == CREST_VOLUME_TAG]
+    tet_crest_rows = tet_rows[tet_tags == CREST_VOLUME_TAG]
     tet_bedrock = tets[tet_tags == BEDROCK_VOLUME_TAG]
     tet_bedrock_rows = tet_rows[tet_tags == BEDROCK_VOLUME_TAG]
     if not len(wall) or not (len(hex_foundation) or len(tet_foundation)):
@@ -664,6 +669,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     concrete_for_support = np.concatenate((
         wall.ravel(),
         tet_wall.ravel(),
+        hex_crest.ravel(),
+        tet_crest.ravel(),
         hex_foundation.ravel(),
         tet_foundation.ravel(),
     )).reshape(-1, 1)
@@ -739,7 +746,7 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             protected_bedrock_cells = protected_bedrock_cells[~remove]
     concrete_cells = np.concatenate((
         wall.ravel(), tet_wall.ravel(), hex_foundation.ravel(),
-        tet_foundation.ravel(),
+        tet_foundation.ravel(), hex_crest.ravel(), tet_crest.ravel(),
     )).reshape(-1, 1)
     tet_bedrock, weak_bedrock_dropped, retained_bedrock = (
         _prune_weakly_supported_free_nodes(
@@ -779,19 +786,25 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             f"foundation HEXA8 cells; examples={examples}"
         )
     unknown = hex_tags[~np.isin(
-        hex_tags, (WALL_VOLUME_TAG, FOUNDATION_VOLUME_TAG, BEDROCK_VOLUME_TAG)
+        hex_tags, (
+            WALL_VOLUME_TAG, FOUNDATION_VOLUME_TAG, CREST_VOLUME_TAG,
+            BEDROCK_VOLUME_TAG,
+        )
     )]
     if len(unknown):
         raise MeshExportError(f"Unexpected hexa tags in native mixed mesh: {sorted(set(unknown))}")
     unknown = tet_tags[~np.isin(
         tet_tags, (WALL_VOLUME_TAG, FOUNDATION_VOLUME_TAG,
-                   BEDROCK_VOLUME_TAG, MORTAR_FILL_VOLUME_TAG)
+                   CREST_VOLUME_TAG, BEDROCK_VOLUME_TAG,
+                   MORTAR_FILL_VOLUME_TAG)
     )]
     if len(unknown):
         raise MeshExportError(f"Unexpected tetra tags in native mixed mesh: {sorted(set(unknown))}")
     kept = np.unique(np.concatenate((
         wall.ravel(),
         tet_wall.ravel(),
+        hex_crest.ravel(),
+        tet_crest.ravel(),
         hex_foundation.ravel(),
         tet_foundation.ravel(),
         (hex_bedrock if len(hex_bedrock) else tet_bedrock).ravel(),
@@ -801,6 +814,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     nodes = coords[kept]
     wall = dense[wall]
     tet_wall = dense[tet_wall]
+    hex_crest = dense[hex_crest]
+    tet_crest = dense[tet_crest]
     hex_foundation = dense[hex_foundation]
     tet_foundation = dense[tet_foundation]
     hex_bedrock = dense[hex_bedrock]
@@ -989,9 +1004,9 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     )
     if hexahedral_order == 20:
         from Aster.hexa20 import elevate_hexa8, elevate_quad4
-        elevated = elevate_hexa8(nodes, (wall, hex_foundation))
+        elevated = elevate_hexa8(nodes, (wall, hex_crest, hex_foundation))
         nodes = elevated.nodes
-        wall, hex_foundation = elevated.blocks
+        wall, hex_crest, hex_foundation = elevated.blocks
         elevated_faces = {}
         for name, rows in face_rows.items():
             if name in (
@@ -1012,6 +1027,7 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     arrays = {
         "nodes": nodes,
         "tetra4_wall": tet_wall,
+        "tetra4_crest": tet_crest,
         "tetra4_foundation": tet_foundation,
         "hexa8_bedrock": hex_bedrock,
         "tetra4_bedrock": tet_bedrock,
@@ -1019,11 +1035,13 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             {
                 "hexa20_wall": wall,
                 "hexa20_foundation": hex_foundation,
+                "hexa20_crest": hex_crest,
             }
             if hexahedral_order == 20
             else {
                 "hexa8_wall": wall,
                 "hexa8_foundation": hex_foundation,
+                "hexa8_crest": hex_crest,
             }
         ),
         **face_rows,
@@ -1044,6 +1062,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "source_cell_rows": np.concatenate((
             hex_rows[hex_tags == WALL_VOLUME_TAG],
             tet_wall_rows,
+            hex_crest_rows,
+            tet_crest_rows,
             hex_foundation_rows,
             tet_foundation_rows,
             hex_bedrock_rows,
@@ -1082,6 +1102,16 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             if hexahedral_order == 20 and len(hex_foundation)
             else "HEXA8" if len(hex_foundation) else "TETRA4"
         ),
+        "native_crest_topology": (
+            "MIXED_HEXA20_TETRA4"
+            if hexahedral_order == 20 and len(hex_crest) and len(tet_crest)
+            else "HEXA20"
+            if hexahedral_order == 20 and len(hex_crest)
+            else "MIXED_HEXA8_TETRA4"
+            if len(hex_crest) and len(tet_crest)
+            else "HEXA8" if len(hex_crest) else "TETRA4"
+            if len(tet_crest) else "OMITTED"
+        ),
         "native_bedrock_topology": (
             "HEXA8" if len(hex_bedrock)
             else "TETRA4" if len(tet_bedrock)
@@ -1105,6 +1135,8 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         ],
         "simplifications_vs_elmer": [
             f"Native HEXA{hexahedral_order} wall with {len(tet_wall)} TETRA4 transition wall cells, "
+            f"{len(hex_crest)} HEXA{hexahedral_order} and {len(tet_crest)} TETRA4 "
+            f"crest cells, "
             f"{len(hex_foundation)} HEXA{hexahedral_order} and {len(tet_foundation)} TETRA4 "
             f"foundation cells, "
             f"and {('HEXA8 bedrock' if len(hex_bedrock) else 'TETRA4 bedrock' if len(tet_bedrock) else 'elastic-layer support')}; "
@@ -1150,6 +1182,20 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "groups": {
             "WALL": {"cells": len(wall), "min_xyz_m": nodes[wall].min((0, 1)).tolist(),
                      "max_xyz_m": nodes[wall].max((0, 1)).tolist()},
+            "CREST_BODY": {
+                "cells": len(hex_crest) + len(tet_crest),
+                **(
+                    {
+                        "min_xyz_m": nodes[np.concatenate(
+                            (hex_crest.ravel(), tet_crest.ravel())
+                        )].min(0).tolist(),
+                        "max_xyz_m": nodes[np.concatenate(
+                            (hex_crest.ravel(), tet_crest.ravel())
+                        )].max(0).tolist(),
+                    }
+                    if len(hex_crest) + len(tet_crest) else {}
+                ),
+            },
             "FOUNDATION": {"cells": len(hex_foundation) + len(tet_foundation)},
             "BEDROCK": {"cells": len(hex_bedrock) + len(tet_bedrock)},
         },

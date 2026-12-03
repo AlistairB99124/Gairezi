@@ -7,8 +7,10 @@ neighbouring cells (and boundary faces) always agree on the shared diagonal.
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
-from Elmer.regions.combined_structure import CombinedStructure
+if TYPE_CHECKING:
+    from Elmer.regions.combined_structure import CombinedStructure
 
 GMSH_TETRAHEDRON = 4
 GMSH_HEXAHEDRON = 5

@@ -20,8 +20,8 @@ from .model_config import (
     wall_joint_support,
 )
 from .regions.model_groups import (
-    FACE_GROUP_IDS, MORTAR_FILL_REGION_ID, WALL_MORTAR_BOUNDARY_IDS, joint_boundary_ids,
-    FOUNDATION_REGION_ID,
+    CREST_REGION_ID, FACE_GROUP_IDS, MORTAR_FILL_REGION_ID,
+    WALL_MORTAR_BOUNDARY_IDS, joint_boundary_ids, FOUNDATION_REGION_ID,
 )
 from .regions.combined_structure import build_combined_structure, write_combined_gmsh
 from .mesh_sizing import config_for_wall_element_size
@@ -245,7 +245,17 @@ def prepare(
     configured_near_size_m = (config["geometry"]["bedrock"].get("mesh") or {}).get("near_size_m")
     mesh_config = config_for_wall_element_size(config, concrete.element_size_target_m)
     mesh_sizing = {
-        "scope": "wall body only; foundation and bedrock are excluded from the native HEXA8 element target",
+        "scope": (
+            "wall body only; crest, foundation and bedrock are excluded "
+            "from the native HEXA8 element target"
+        ),
+        "crest_body": {
+            "thickness_m": concrete.crest_thickness_m,
+            "end_overhang_m": concrete.crest_overhang_m,
+            "hexa8_cells": concrete.crest_hexa8_element_count,
+            "tetra4_cells": concrete.crest_tetra4_element_count,
+            "wall_contact_faces": concrete.wall_crest_contact_faces,
+        },
         "suggested_global_element_size_m": concrete.suggested_global_element_size_m,
         "effective_wall_element_size_m": concrete.element_size_target_m,
         "target_wall_elements": concrete.target_wall_elements,
@@ -263,6 +273,8 @@ def prepare(
             if "mesh" in mesh_config["geometry"]["bedrock"] else None
         ),
         "interface_policy": (
+            "Crest cells reuse the exact wall-top nodes and exclude that "
+            "contact from exterior crest loads. "
             "Foundation and bedrock reuse the wall's exact boundary facets and node coordinates; "
             "foundation spacing and near-seat bedrock target follow the effective wall size. "
             "Bedrock far-field grading remains configured independently, but is never finer than "
@@ -340,6 +352,12 @@ def prepare(
             f"      Native wall preserved: {wall_hexa8_cells:,} HEXA8 cells; "
             f"{wall_tetra4_cells:,} transition-wall TETRA4 cells; "
             f"{foundation_wedge_tetra4_cells:,} foundation wedge TETRA4 cells",
+            flush=True,
+        )
+        print(
+            f"      Crest preserved: {concrete.crest_hexa8_element_count:,} "
+            f"HEXA8 and {concrete.crest_tetra4_element_count:,} TETRA4 cells; "
+            f"{concrete.wall_crest_contact_faces:,} exact wall contact faces",
             flush=True,
         )
         wall_refinement = {
@@ -1187,6 +1205,7 @@ End
         "mesh_sizing": mesh_sizing,
         "solver_body_ids": {
             "wall": WALL_BODY,
+            "crest": CREST_REGION_ID,
             "bedrock": BEDROCK_BODY,
             **({"foundation": 3} if foundation_present else {}),
         },
@@ -1451,6 +1470,7 @@ def _prepare_elastic_layer(
         },
         "source_body_ids": {
             "wall": WALL_BODY,
+            "crest": CREST_REGION_ID,
             **({"foundation": 3} if foundation is not None else {}),
             **({"mortar_fill": MORTAR_FILL_REGION_ID} if fill is not None else {}),
         },

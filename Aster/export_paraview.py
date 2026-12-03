@@ -53,6 +53,30 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         body_ids.append(np.full(len(wall_tet), 1, dtype=np.int32))
         body_labels.append(("wall_transition", len(wall_tet)))
         named_bodies["wall_transition"] = ("tetra", wall_tet, 1)
+    crest_hex20 = np.asarray(arrays.get(
+        "hexa20_crest", np.empty((0, 20), dtype=np.int64)
+    ), dtype=np.int64)
+    crest_hex = np.asarray(arrays.get(
+        "hexa8_crest", np.empty((0, 8), dtype=np.int64)
+    ), dtype=np.int64)
+    crest_tet = np.asarray(arrays.get(
+        "tetra4_crest", np.empty((0, 4), dtype=np.int64)
+    ), dtype=np.int64)
+    if len(crest_hex20):
+        blocks.append(("hexahedron20", crest_hex20))
+        body_ids.append(np.full(len(crest_hex20), 5, dtype=np.int32))
+        body_labels.append(("crest", len(crest_hex20)))
+        named_bodies["crest"] = ("hexahedron20", crest_hex20, 5)
+    elif len(crest_hex):
+        blocks.append(("hexahedron", crest_hex))
+        body_ids.append(np.full(len(crest_hex), 5, dtype=np.int32))
+        body_labels.append(("crest", len(crest_hex)))
+        named_bodies["crest"] = ("hexahedron", crest_hex, 5)
+    if len(crest_tet):
+        blocks.append(("tetra", crest_tet))
+        body_ids.append(np.full(len(crest_tet), 5, dtype=np.int32))
+        body_labels.append(("crest_fill", len(crest_tet)))
+        named_bodies["crest_fill"] = ("tetra", crest_tet, 5)
     foundation_hex20 = np.asarray(arrays.get(
         "hexa20_foundation", np.empty((0, 20), dtype=np.int64)
     ), dtype=np.int64)
@@ -129,7 +153,8 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     collection = ET.SubElement(vtm_root, "vtkMultiBlockDataSet")
     body_files = []
     for index, name in enumerate((
-        "wall", "wall_transition", "foundation", "foundation_wedge",
+        "wall", "wall_transition", "crest", "crest_fill",
+        "foundation", "foundation_wedge",
         "bedrock",
         "wall_foundation_contact", "foundation_bedrock_contact",
     )):
@@ -164,6 +189,8 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         "geometry_ids": {
             "wall": 1,
             "wall_transition": 1,
+            "crest": 5,
+            "crest_fill": 5,
             "bedrock": 2,
             "foundation": 3,
             "foundation_wedge": 3,
@@ -185,6 +212,14 @@ def export_mesh(arrays: dict, displacement: np.ndarray, output: Path,
     tet_wall = np.asarray(arrays.get(
         "tetra4_wall", np.empty((0, 4), dtype=np.int64)
     ), dtype=np.int64) if native_wall else np.empty((0, 4), dtype=np.int64)
+    hex_crest = np.asarray(
+        arrays.get("hexa8_crest", np.empty((0, 8), dtype=np.int64)),
+        dtype=np.int64,
+    ) if native_wall else np.empty((0, 8), dtype=np.int64)
+    tet_crest = np.asarray(
+        arrays.get("tetra4_crest", np.empty((0, 4), dtype=np.int64)),
+        dtype=np.int64,
+    ) if native_wall else np.empty((0, 4), dtype=np.int64)
     hex_foundation = np.asarray(
         arrays.get("hexa8_foundation", np.empty((0, 8), dtype=np.int64)),
         dtype=np.int64,
@@ -199,16 +234,21 @@ def export_mesh(arrays: dict, displacement: np.ndarray, output: Path,
         dtype=np.int64,
     )
     rock_count = len(tet_rock) + len(hex_rock)
-    tetra = (np.vstack((tet_wall, tet_foundation, tet_rock))
-             if native_wall and (len(tet_wall) or len(tet_foundation) or len(tet_rock))
+    tetra = (np.vstack((tet_wall, tet_crest, tet_foundation, tet_rock))
+             if native_wall and (
+                 len(tet_wall) or len(tet_crest)
+                 or len(tet_foundation) or len(tet_rock)
+             )
              else np.vstack((concrete, tet_rock)) if not native_wall and (len(concrete) or len(tet_rock))
              else np.empty((0, 4), dtype=int))
     if native_wall:
         regions = np.concatenate((
             np.ones(len(concrete), int),
+            np.full(len(hex_crest), 5, int),
             np.full(len(hex_foundation), 3, int),
             np.full(len(hex_rock), 2, int),
             np.ones(len(tet_wall), int),
+            np.full(len(tet_crest), 5, int),
             np.full(len(tet_foundation), 3, int),
             np.full(len(tet_rock), 2, int),
         ))
@@ -218,8 +258,8 @@ def export_mesh(arrays: dict, displacement: np.ndarray, output: Path,
         raise ValueError("Aster ParaView export requires a finite full nodal displacement field")
     output.mkdir(parents=True, exist_ok=True)
     path = output / "aster_final.vtu"
-    hexa = np.vstack((concrete, hex_foundation, hex_rock)) if native_wall and (
-        len(concrete) or len(hex_foundation) or len(hex_rock)
+    hexa = np.vstack((concrete, hex_crest, hex_foundation, hex_rock)) if native_wall and (
+        len(concrete) or len(hex_crest) or len(hex_foundation) or len(hex_rock)
     ) else concrete if native_wall else np.empty((0, 8), dtype=np.int64)
     blocks = ([("hexahedron", hexa)] if len(hexa) else [])
     block_lengths = [len(hexa)] if blocks else []
@@ -244,20 +284,23 @@ def export_mesh(arrays: dict, displacement: np.ndarray, output: Path,
         for name, values in concrete_cell_stress.items():
             values = np.asarray(values, dtype=float)
             if values.shape != (
-                len(concrete) + len(tet_wall)
-                + len(tet_foundation) + len(hex_foundation),
+                len(concrete) + len(tet_wall) + len(hex_crest)
+                + len(tet_crest) + len(tet_foundation)
+                + len(hex_foundation),
             ):
                 raise ValueError(f"Concrete cell stress array {name} does not match the concrete cells")
             positions = np.cumsum((
-                0, len(concrete), len(tet_wall),
-                len(hex_foundation), len(tet_foundation),
+                0, len(concrete), len(tet_wall), len(hex_crest),
+                len(tet_crest), len(hex_foundation), len(tet_foundation),
             ))
             ordered = np.concatenate((
                 values[positions[0]:positions[1]],
                 values[positions[2]:positions[3]],
+                values[positions[4]:positions[5]],
                 np.full(len(hex_rock), np.nan),
                 values[positions[1]:positions[2]],
                 values[positions[3]:positions[4]],
+                values[positions[5]:positions[6]],
                 np.full(len(tet_rock), np.nan),
             ))
             cell_data[name] = by_block(ordered)
