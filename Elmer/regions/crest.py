@@ -145,7 +145,6 @@ def build_crest(
 
     cells: list[tuple[int, tuple[int, ...]]] = []
     contact_quad_keys: set[tuple[int, ...]] = set()
-    missing_intervals = 0
     for station in range(len(wall.chainages_m) - 1):
         for radial in range(len(radii_m) - 1):
             left_inner = crest_node(station, radii_m[radial])
@@ -171,10 +170,6 @@ def build_crest(
                 contact_quad_keys.add(tuple(sorted(slab_lower)))
             else:
                 append_split(5, slab)
-                missing_intervals += 1
-
-    if missing_intervals == 0:
-        raise ValueError("Crest found no wall tooth intervals to fill")
 
     face_counts: dict[tuple[int, ...], int] = {}
     oriented_faces: dict[tuple[int, ...], tuple[int, ...]] = {}

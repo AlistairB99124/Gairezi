@@ -572,6 +572,56 @@ class SourceContractTests(unittest.TestCase):
                         run_three_body_pipeline.main()
                     self.assertEqual(error.exception.code, 2)
 
+    def test_aster_only_comparison_reports_elastic_layer_as_wall(self):
+        from Aster.run_three_body_pipeline import aster_only_comparison
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "run").mkdir()
+            (output / "mesh_manifest.json").write_text(json.dumps({
+                "bedrock_analysis_mode": "elastic_layer",
+            }), encoding="utf-8")
+            np.savez(
+                output / "run" / "aster_result_fields.npz",
+                points_m=np.zeros((1, 3)),
+                displacement_m=np.asarray([[0., 0., .001]]),
+                stress_pa=np.asarray([[1., 2., 3., 0., 0., 0.]]),
+                body_1_mask=np.asarray([True]),
+            )
+            report = aster_only_comparison(output, {
+                "result_med_path": str(output / "result.med"),
+                "result_vtu_path": str(output / "result.vtu"),
+            })
+            self.assertEqual(report["reporting_scope"], "wall")
+            self.assertEqual(
+                json.loads(
+                    (output / "comparison_report.json").read_text(
+                        encoding="utf-8"
+                    )
+                )["reporting_scope"],
+                "wall",
+            )
+
+    def test_pipeline_records_mesh_export_failure_manifest(self):
+        from Aster import run_three_body_pipeline
+        from Aster.build_three_body_mesh_arrays import MeshExportError
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            run_three_body_pipeline,
+            "export",
+            side_effect=MeshExportError("contact surface hole"),
+        ):
+            output = Path(directory) / "baseline"
+            report = run_three_body_pipeline.run_pipeline(
+                Path("source.msh"), output
+            )
+            self.assertEqual(report["status"], "solve_failed")
+            manifest = json.loads(
+                (output / "run_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["phase"], "mesh_export")
+            self.assertIn("contact surface hole", manifest["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

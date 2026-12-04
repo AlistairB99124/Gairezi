@@ -657,6 +657,7 @@ RUNTIME_ROUND = '''
             native_wall_tensors(
                 RESU.getField('SIEF_ELGA', last),
                 list(MAIL.getCells('CREST_BODY')),
+                group='CREST_BODY',
             )
             if (
                 'hexa8_crest' in continuation_arrays

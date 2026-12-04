@@ -14,6 +14,37 @@ from pathlib import Path
 
 
 class HydraulicTests(unittest.TestCase):
+    def test_hydraulic_force_update_is_damped_before_acceptance(self):
+        current = np.asarray([[10., 0., 0.]])
+        updated = np.asarray([[20., 0., 0.]])
+        damped = water.relax_hydraulic_forces(current, updated)
+        np.testing.assert_allclose(damped, [[15., 0., 0.]])
+        self.assertAlmostEqual(
+            water.hydraulic_force_relative_difference(damped, updated), .25
+        )
+
+    def test_reservoir_pressure_accepts_crest_tetra4_loaded_surface(self):
+        from Aster.reservoir_loading import ReservoirPressure
+
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [.5, 1., 0.],
+                [0., 0., 1.],
+            ]),
+            "source_node_ids": np.arange(4, dtype=np.int64),
+            "hexa8_wall": np.empty((0, 8), dtype=np.int64),
+            "tetra4_crest": np.asarray([[0, 1, 2, 3]], dtype=np.int64),
+            "tri3_upstream": np.asarray([[0, 1, 2]], dtype=np.int64),
+            "tri3_downstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_crest": np.empty((0, 3), dtype=np.int64),
+        }
+
+        pressure = ReservoirPressure(arrays, 9810.)
+        forces = pressure.forces(1., ("tri3_upstream",))
+        self.assertGreater(np.linalg.norm(forces), 0.)
+
     def test_reservoir_pressure_accepts_native_quad4_upstream_surface(self):
         from Aster.reservoir_loading import ReservoirPressure
         arrays = {
@@ -300,6 +331,10 @@ class HydraulicTests(unittest.TestCase):
         self.assertIn("trial_options['ETAT_INIT'] = _F(EVOL_NOLI=previous, INST=reached)", comm)
         self.assertNotIn("reuse=RESU, ETAT_INIT", comm)
         self.assertIn("Crack-water active set did not converge", comm)
+        self.assertIn(
+            "HYDRAULIC_ACTIVE_SET_FORCE_TOLERANCE", comm
+        )
+        self.assertIn("relax_hydraulic_forces", comm)
         self.assertIn('status["hydraulic_steps"] = hydraulic_history', comm)
         # Trials keep the dry path's DECOUPE sub-stepping: the trial's last archived instant is
         # still the target and ETAT_INIT(INST=reached) is unaffected by archived sub-instants.

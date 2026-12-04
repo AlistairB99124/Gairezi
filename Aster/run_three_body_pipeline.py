@@ -9,7 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from Aster.build_three_body_mesh_arrays import DEFAULT_OUTPUT_DIR, export, find_latest_source_mesh
+from Aster.build_three_body_mesh_arrays import (
+    DEFAULT_OUTPUT_DIR,
+    MeshExportError,
+    export,
+    find_latest_source_mesh,
+)
 from Aster.freeze_three_body_elmer_baseline import freeze
 from Aster.generate_three_body_case import generate
 from Aster.postprocess_baseline import compare
@@ -29,10 +34,18 @@ def aster_only_comparison(output_dir: Path, run_manifest: dict) -> dict:
         points, displacement, stress = points[wall], displacement[wall], stress[wall]
     tension, compression = _peak_principal_stresses(points, stress)
     maximum_displacement = float(np.linalg.norm(displacement, axis=1).max())
+    manifest = json.loads(
+        (output_dir / "mesh_manifest.json").read_text(encoding="utf-8")
+    )
+    reporting_scope = (
+        "wall"
+        if manifest.get("bedrock_analysis_mode") == "elastic_layer"
+        else "concrete"
+    )
     report = {
         "schema_version": 1,
         "status": "ok",
-        "reporting_scope": "concrete",
+        "reporting_scope": reporting_scope,
         "node_count": int(len(points)),
         "regions": {
             "wall": {
@@ -73,7 +86,25 @@ def run_pipeline(source_mesh: Path | None = None, output_dir: Path = DEFAULT_OUT
             ),
         }
     print(f"[1/6] Exporting mesh from {source_mesh} ...", file=sys.stderr)
-    export(source_mesh=source_mesh, output_dir=output_dir)
+    try:
+        export(source_mesh=source_mesh, output_dir=output_dir)
+    except (MeshExportError, OSError, ValueError) as error:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        detail = str(error) or type(error).__name__
+        (output_dir / "run_manifest.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "status": "failed",
+                "phase": "mesh_export",
+                "message": detail,
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return {
+            "status": "solve_failed",
+            "message": detail,
+            "phase": "mesh_export",
+        }
     import numpy as np
     from Aster.export_paraview import export_whole_model_topology
     with np.load(output_dir / "three_body_mesh_arrays.npz") as arrays:

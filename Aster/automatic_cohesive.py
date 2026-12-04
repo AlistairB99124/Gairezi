@@ -777,23 +777,25 @@ def _split_mixed_wall_for_joints(
                                              else ("t", face_key)]))
             if not owners:
                 source = set(map(int, rows[row].tolist()))
-                foundation_owners = sum(
+                exterior_owners = sum(
                     source.issubset(set(map(int, cell.tolist())))
-                    for key in ("hexa8_foundation", "tetra4_foundation")
+                    for key, width in (
+                        ("hexa8_foundation", 8),
+                        ("hexa20_foundation", 20),
+                        ("tetra4_foundation", 4),
+                        ("hexa8_crest", 8),
+                        ("hexa20_crest", 20),
+                        ("tetra4_crest", 4),
+                    )
                     for cell in np.asarray(
                         arrays.get(
                             key,
-                            np.empty(
-                                (0, 8 if key.startswith("hexa") else 4),
-                                dtype=np.int64,
-                            ),
+                            np.empty((0, width), dtype=np.int64),
                         ),
                         dtype=np.int64,
-                    ).reshape(
-                        -1, 8 if key.startswith("hexa") else 4
-                    )
+                    ).reshape(-1, width)
                 )
-                if foundation_owners == 1:
+                if exterior_owners == 1:
                     continue
                 raise CorroborationError(
                     f"Loaded face {key}[{row}] is not attached to one exterior "

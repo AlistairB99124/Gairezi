@@ -1,7 +1,7 @@
 {
   "residual_target_tensile_stress_pa": 500000.0,
   "cracked_baseline_target_tensile_stress_pa": 500000.0,
-  "cohesive_selected_target_lower_pa": 0,
+  "cohesive_selected_target_lower_pa": 500000,
   "cohesive_selected_target_upper_pa": 2000000,
   "bedrock_analysis": {
     "mode": "full_volume",
@@ -29,7 +29,7 @@
     },
     "global_element_size_m": 0.5,
     "local_element_size_m": 0.1,
-    "target_wall_elements": 50000,
+    "target_wall_elements": 20000,
     "concrete_hexahedral_order": 8,
     "wall": {
       "radial_width_m": 4.5,
@@ -38,7 +38,7 @@
       "centerline_radius_m": 77.75,
       "downstream_radius_m": 75.5,
       "step_end_taper_ratio": 1,
-      "end_tetrahedral_band_m": 20.0,
+      "end_tetrahedral_band_m": 0,
       "joint_support": {
         "model": "spring",
         "spring_n_per_m3": {

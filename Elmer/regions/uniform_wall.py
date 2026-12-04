@@ -444,11 +444,12 @@ def build_uniform_wall(
             ) in enumerate(layer_pairs):
                 lower_m = min(left_lower_m, right_lower_m)
                 upper_m = max(left_upper_m, right_upper_m)
-                if (
-                    upper_m - lower_m <= tolerance
-                    or left_upper_m - left_lower_m <= tolerance
-                    or right_upper_m - right_lower_m <= tolerance
-                ):
+                # A course may collapse at one station when the surveyed seat
+                # reaches the crest. Keep that interval as a collapsed HEXA
+                # construction cell; expansion turns it into a conforming
+                # triangular-prism split and closes the wall before the crest
+                # is attached.
+                if upper_m - lower_m <= tolerance:
                     continue
                 if (
                     step_levels_m and

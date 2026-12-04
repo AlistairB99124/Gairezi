@@ -15,6 +15,9 @@ class ReservoirPressure:
         if "hexa8_wall" in arrays:
             volumes = [
                 np.asarray(arrays["hexa8_wall"], dtype=np.int64),
+                np.asarray(arrays.get("tetra4_wall", ()), dtype=np.int64).reshape(-1, 4),
+                np.asarray(arrays.get("hexa8_crest", ()), dtype=np.int64).reshape(-1, 8),
+                np.asarray(arrays.get("tetra4_crest", ()), dtype=np.int64).reshape(-1, 4),
                 np.asarray(arrays.get("hexa8_foundation", ()), dtype=np.int64).reshape(-1, 8),
                 np.asarray(arrays.get("hexa8_bedrock", ()), dtype=np.int64).reshape(-1, 8),
                 np.asarray(arrays.get("tetra4_foundation", ()), dtype=np.int64).reshape(-1, 4),

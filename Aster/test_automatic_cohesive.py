@@ -53,6 +53,33 @@ class NativeWallStressTests(unittest.TestCase):
              [5., 6., 3.]],
         )
 
+    def test_native_wall_tensors_queries_crest_group_for_crest_cells(self):
+        class CrestField:
+            def toSimpleFieldOnCells(self):
+                return self
+
+            def getValuesWithDescription(self, components, groups):
+                if groups != ["CREST_BODY"]:
+                    return np.empty(0), (np.empty(0, dtype=np.int64), groups)
+                component, = components
+                value = float(
+                    ("SIXX", "SIYY", "SIZZ", "SIXY", "SIXZ", "SIYZ").index(
+                        component
+                    ) + 1
+                )
+                return np.asarray([value]), (
+                    np.asarray([55], dtype=np.int64), groups
+                )
+
+        stress = native_wall_tensors(
+            CrestField(), [55], group="CREST_BODY"
+        )
+        np.testing.assert_allclose(stress[0], np.eye(3) * [1., 2., 3.] + np.array([
+            [0., 4., 5.],
+            [4., 0., 6.],
+            [5., 6., 0.],
+        ]))
+
     def test_archive_replace_retries_transient_windows_lock(self):
         attempts = 0
 
@@ -300,6 +327,40 @@ class SplitTests(unittest.TestCase):
         for tri in upstream.tolist():
             self.assertTrue(any(set(tri) <= nodes for nodes in tet_nodes))
         self.assertGreater(len(np.setdiff1d(upstream, self.arrays["tri3_upstream"])), 0)
+
+    def test_loaded_crest_face_survives_wall_node_splitting(self):
+        arrays = {
+            "nodes": np.asarray([
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [.5, 1., 0.],
+                [.5, .5, 1.],
+                [.5, .5, -1.],
+                [0., 0., 1.],
+                [1., 0., 1.],
+            ]),
+            "tetra4_wall": np.asarray([
+                [0, 1, 2, 3],
+                [0, 2, 1, 4],
+            ], dtype=np.int64),
+            "tetra4_crest": np.asarray([
+                [0, 1, 5, 6],
+            ], dtype=np.int64),
+            "tri3_upstream": np.asarray([[0, 1, 5]], dtype=np.int64),
+            "source_node_ids": np.arange(7, dtype=np.int64),
+        }
+        split = ac.split_for_joints(
+            arrays,
+            {
+                "quad": np.empty((0, 4), dtype=np.int64),
+                "tri": np.asarray([[0, 1, 2]], dtype=np.int64),
+            },
+        )
+        np.testing.assert_array_equal(
+            split["arrays"]["tri3_upstream"], [[0, 1, 5]]
+        )
+        self.assertEqual(split["split_nodes"], 3)
+        self.assertEqual(len(split["tri_joints"]), 1)
 
     def test_interface_springs_are_shared_between_node_copies(self):
         faces = plane_faces(self.arrays, 0, 0.5, lambda p: p[:, 2].min() >= 1.0 - 1e-9 and p[:, 2].max() <= 2.0 + 1e-9)
@@ -1465,6 +1526,9 @@ class AsterFixtureRun(unittest.TestCase):
             "native_wall_tensors(RESU.getField('SIEF_ELGA', preload_last),",
             PRELOAD)
         self.assertIn("wall_cell_stress_pa=(", PRELOAD)
+        self.assertIn("joint_index = {", PRELOAD)
+        self.assertIn("gauss_parents = JOINT_PARENTS[gauss_joint_rows]", PRELOAD)
+        self.assertNotIn("len(preload_damage) % len(JOINT_PARENTS)", PRELOAD)
         self.assertIn(
             "except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError)",
             PRELOAD)
@@ -1498,6 +1562,10 @@ class AsterFixtureRun(unittest.TestCase):
             "exec",
         )
         self.assertIn("crest_cell_stress_pa=round_crest_stress", RUNTIME_ROUND)
+        self.assertIn(
+            "list(MAIL.getCells('CREST_BODY')),\n                group='CREST_BODY',",
+            RUNTIME_ROUND,
+        )
 
     def test_reservoir_hydraulics_support_one_native_joint_per_parent_face(self):
         from Aster.reservoir_continuation import INITIALISE

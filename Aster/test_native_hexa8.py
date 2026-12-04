@@ -74,6 +74,53 @@ class NativeHexa8Tests(unittest.TestCase):
         np.testing.assert_array_equal(retained, [False, False, True, True])
         self.assertEqual(dropped, 2)
 
+    def test_weak_bedrock_pruning_keeps_contact_owner_cells(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _prune_weakly_supported_free_nodes,
+        )
+        bedrock = np.array([
+            [0, 1, 2, 3],
+            [1, 2, 3, 4],
+        ], dtype=np.int64)
+        kept, dropped, retained = _prune_weakly_supported_free_nodes(
+            bedrock,
+            np.empty((0, 1), dtype=np.int64),
+            np.zeros(5, dtype=bool),
+            min_support=3,
+            node_count=5,
+            protected_cells=np.asarray([True, False]),
+        )
+        np.testing.assert_array_equal(kept, bedrock[:1])
+        np.testing.assert_array_equal(retained, [True, False])
+        self.assertEqual(dropped, 1)
+
+    def test_contact_surface_accepts_coincident_opposite_diagonal(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _matching_contact_surface,
+        )
+        points = np.asarray([
+            [0., 0., 0.], [1., 0., 0.],
+            [1., 1., 0.], [0., 1., 0.],
+            [0., 0., 0.], [1., 0., 0.],
+            [1., 1., 0.], [0., 1., 0.],
+        ])
+        matches, diagnostics = _matching_contact_surface(
+            points,
+            np.asarray([[0, 1, 2], [0, 2, 3]]),
+            np.asarray([[4, 5, 7], [5, 6, 7]]),
+        )
+        self.assertTrue(matches, diagnostics)
+        self.assertGreaterEqual(diagnostics["area_coverage"], .999)
+        self.assertEqual(diagnostics["missing_nodes"], 0)
+
+        matches, diagnostics = _matching_contact_surface(
+            points,
+            np.asarray([[0, 1, 2], [0, 2, 3]]),
+            np.asarray([[4, 5, 7]]),
+        )
+        self.assertFalse(matches)
+        self.assertLess(diagnostics["area_coverage"], .6)
+
     def test_mixed_wall_inventory_has_quad_and_tri_interfaces(self):
         arrays = two_hexes()
         arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]

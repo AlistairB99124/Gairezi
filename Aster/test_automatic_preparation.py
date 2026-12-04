@@ -32,8 +32,12 @@ class AutomaticPreparationTests(unittest.TestCase):
         )
         self.assertEqual(result["selection"]["selected_source_rows"], [11, 12, 13])
         self.assertEqual(result["selection"]["selected_cells"], 3)
-        self.assertEqual(result["selection"]["critical_quads"], [])
-        self.assertEqual(result["selection"]["critical_triangles"], [])
+        self.assertEqual(
+            result["selection"]["critical_quads"], [[0, 1, 2, 3]]
+        )
+        self.assertEqual(
+            result["selection"]["critical_triangles"], [[0, 1, 2]]
+        )
         self.assertEqual(
             result["cohesive_selection"]["selected_source_rows"], [11, 12, 13]
         )

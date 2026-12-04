@@ -403,22 +403,39 @@ try:
     release_loads(preload_loads)
     preload_last = RESU.getLastIndex()
     preload_vari = RESU.getField('VARI_ELGA', preload_last)
-    preload_damage = joint_gauss(preload_vari, 'V3')[0]
-    preload_dissipation = joint_gauss(preload_vari, 'V5')[0]
-    preload_jump = joint_gauss(preload_vari, 'V7')[0]
+    preload_damage, preload_gauss_cells = joint_gauss(
+        preload_vari, 'V3')
+    preload_dissipation, dissipation_gauss_cells = joint_gauss(
+        preload_vari, 'V5')
+    preload_jump, jump_gauss_cells = joint_gauss(
+        preload_vari, 'V7')
     if cracked_damage is None:
         cracked_damage = np.zeros_like(preload_damage)
     if cracked_dissipation is None:
         cracked_dissipation = np.zeros_like(preload_dissipation)
-    if len(preload_damage) == len(JOINT_PARENTS):
-        dormant_gauss = ~continuation_active[JOINT_PARENTS]
-    elif len(preload_damage) % len(JOINT_PARENTS) == 0:
-        dormant_gauss = np.repeat(
-            ~continuation_active[JOINT_PARENTS],
-            len(preload_damage) // len(JOINT_PARENTS))
-    else:
+    if (
+        not np.array_equal(preload_gauss_cells, dissipation_gauss_cells)
+        or not np.array_equal(preload_gauss_cells, jump_gauss_cells)
+    ):
         raise RuntimeError(
-            'Preload cohesive Gauss points do not map to candidate parent faces')
+            'Preload cohesive Gauss descriptions differ between result '
+            'components')
+    joint_index = {
+        int(cell): index for index, cell in enumerate(JOINT_CELLS)
+    }
+    try:
+        gauss_joint_rows = np.asarray([
+            joint_index[int(cell)] for cell in preload_gauss_cells
+        ], dtype=np.int64)
+    except KeyError:
+        raise RuntimeError(
+            'Preload cohesive Gauss cell is absent from JOINTS')
+    gauss_parents = JOINT_PARENTS[gauss_joint_rows]
+    if len(gauss_parents) != len(preload_damage):
+        raise RuntimeError(
+            'Preload cohesive Gauss points do not map to candidate '
+            'parent faces')
+    dormant_gauss = ~continuation_active[gauss_parents]
     if (np.any(preload_damage[dormant_gauss] > 1.e-9)
             or np.any(np.abs(preload_jump[dormant_gauss]) > 1.e-12)):
         raise RuntimeError(
@@ -564,7 +581,18 @@ SOLVE = '''
                     nodal_displacement(trial.getField('DEPL', trial.getLastIndex())), hydraulic_open_faces(trial))
             else:
                 updated_wet, updated_forces = wet, water_forces
-            if np.array_equal(wet, updated_wet):
+            force_relative_difference = hydraulic_force_relative_difference(
+                water_forces, updated_forces)
+            print(
+                f'ASTER_HYDRAULIC_UPDATE water_depth_m={trial_depth:.6g} '
+                f'iteration={hydraulic_iteration} wet_faces={int(updated_wet.sum())} '
+                f'force_relative_difference={force_relative_difference:.6g}',
+                flush=True)
+            if (
+                np.array_equal(wet, updated_wet)
+                and force_relative_difference
+                <= HYDRAULIC_ACTIVE_SET_FORCE_TOLERANCE
+            ):
                 if crack_water is not None:
                     hydraulic_history.append({
                         'load_factor': trial_depth / final_depth, 'water_depth_m': trial_depth,
@@ -595,7 +623,9 @@ SOLVE = '''
             trial = None
             release_loads(concepts)
             concepts = []
-            wet, water_forces = updated_wet, updated_forces
+            wet = updated_wet
+            water_forces = relax_hydraulic_forces(
+                water_forces, updated_forces)
         else:
             raise RuntimeError('Crack-water active set did not converge; no hydraulic step accepted')
     except (CA.AsterError, RuntimeError, OSError, MemoryError) as error:

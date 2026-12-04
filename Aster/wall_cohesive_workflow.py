@@ -374,6 +374,15 @@ def run(*, config: Path, model: Path, baseline: Path, output: Path, job_id: str,
             or cracked_baseline["maximum_principal_tensile_stress_pa"]
             > cracked_target_pa
         ):
+            solve_failure = (
+                report.get("solve_message")
+                or (cracked_baseline.get("message") or None)
+            )
+            if solve_failure:
+                raise RuntimeError(
+                    "Cohesive solve failed before a gravity-baseline "
+                    f"assessment was available: {solve_failure}"
+                )
             raise RuntimeError(
                 f"Gravity cracked baseline did not reach the "
                 f"{cracked_target_pa:g} Pa tensile target"

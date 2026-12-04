@@ -63,10 +63,13 @@ for the constrained TETRA4 bedrock cavity; diagonal-compatible contact faces
 are retained exactly. The production smooth concrete model contains no riser
 fill, vertical wall-seat steps, or foundation TETRA4. The transition introduces
 no separate body or material and does not add nodes.
+Wall courses that terminate at one station are retained as collapsed
+construction HEXA cells and split into conforming TETRA4 triangular prisms.
+They close every tooth below the `z=0` wall datum before Crest is built, leaving
+no void at the wall/Crest interface.
 The crest is one effective wall element high and has no overhang in chainage
-or radius. It reuses every conforming wall-top face and fills all omitted
-station/radial footprint intervals with TETRA4 beneath one common flat top
-plane, without extending below the `z=0` wall datum.
+or radius. It reuses every resulting wall-top face beneath one common flat
+top plane and remains above the `z=0` wall datum.
 Wall and crest are bonded through the same nodes and material. The physical
 volume name is `CREST_BODY` (body 5);
 the exterior upper load face retains the `CREST` boundary name. Wall cracking
@@ -78,8 +81,8 @@ old files; new saves use `geometry.target_wall_elements` as a native-cell cap.
 
 `geometry.concrete_hexahedral_order` is an opt-in 8/20 experiment switch.
 Order 20 elevates wall, crest and foundation HEXA8 export to native HEXA20 and writes
-QUAD8 concrete faces while retaining linear TETRA4 end bands, crest gap fill
-and bedrock. The
+QUAD8 concrete faces while retaining linear TETRA4 end bands, wall-tooth
+closure and bedrock. The
 installed Aster runtime accepts a native HEXA20 `3D_JOINT` (`MEFI_HEXA20`),
 but mixed-order HEX20/TETRA4 hanging-edge constraints and quadratic cohesive
 activation/export remain separate acceptance work. Order 8 stays the production

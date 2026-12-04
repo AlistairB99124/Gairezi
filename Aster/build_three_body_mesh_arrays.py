@@ -498,6 +498,7 @@ def _drop_sliver_tetrahedra(coords: np.ndarray, cells: np.ndarray, quality_thres
 def _prune_weakly_supported_free_nodes(
     bedrock_cells: np.ndarray, concrete_cells: np.ndarray, protected_mask: np.ndarray,
     min_support: int, node_count: int,
+    protected_cells: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int, np.ndarray]:
     """Iteratively drop bedrock tetrahedra that are the sole/near-sole
     support of a free (non-boundary, non-concrete) node. See
@@ -508,6 +509,14 @@ def _prune_weakly_supported_free_nodes(
     concrete_mask[np.unique(concrete_cells.ravel())] = True
     total_dropped = 0
     retained = np.ones(len(bedrock_cells), dtype=bool)
+    if protected_cells is None:
+        protected_cells = np.zeros(len(bedrock_cells), dtype=bool)
+    else:
+        protected_cells = np.asarray(protected_cells, dtype=bool).copy()
+        if protected_cells.shape != (len(bedrock_cells),):
+            raise ValueError(
+                "Protected bedrock cells must match the input cell count"
+            )
     while True:
         counts = np.zeros(node_count, dtype=np.int64)
         for col in range(4):
@@ -516,11 +525,104 @@ def _prune_weakly_supported_free_nodes(
         weak_nodes = free & (counts < min_support)
         if not weak_nodes.any():
             return bedrock_cells, total_dropped, retained
-        touches_weak = np.any(weak_nodes[bedrock_cells], axis=1)
+        touches_weak = (
+            np.any(weak_nodes[bedrock_cells], axis=1)
+            & ~protected_cells
+        )
+        if not touches_weak.any():
+            return bedrock_cells, total_dropped, retained
         total_dropped += int(touches_weak.sum())
         live_indices = np.flatnonzero(retained)
         retained[live_indices[touches_weak]] = False
         bedrock_cells = bedrock_cells[~touches_weak]
+        protected_cells = protected_cells[~touches_weak]
+
+
+def _coordinate_face_key(
+    points: np.ndarray, face
+) -> tuple[tuple[float, float, float], ...]:
+    return tuple(sorted(
+        tuple(np.round(np.asarray(points[int(node)], dtype=float), 9))
+        for node in face
+    ))
+
+
+def _matching_contact_surface(
+    points: np.ndarray,
+    expected_faces: np.ndarray,
+    bedrock_faces: np.ndarray,
+    *,
+    relative_area_tolerance: float = 5.0e-3,
+    relative_missing_node_tolerance: float = 1.0e-3,
+) -> tuple[bool, dict[str, object]]:
+    expected = {
+        _coordinate_face_key(points, face)
+        for face in np.asarray(expected_faces, dtype=np.int64)
+    }
+    actual_faces = np.asarray(bedrock_faces, dtype=np.int64)
+    actual = {
+        _coordinate_face_key(points, face)
+        for face in actual_faces
+    }
+    resolved = expected & actual
+    by_edge = {}
+    for face in expected:
+        for edge in (
+            tuple(sorted((face[0], face[1]))),
+            tuple(sorted((face[0], face[2]))),
+            tuple(sorted((face[1], face[2]))),
+        ):
+            by_edge.setdefault(edge, []).append(face)
+    for faces in by_edge.values():
+        for left_index, left in enumerate(faces):
+            for right in faces[left_index + 1:]:
+                quad = set(left) | set(right)
+                if len(quad) != 4:
+                    continue
+                alternative = {
+                    tuple(sorted(candidate))
+                    for candidate in (
+                        tuple(quad - {omitted})
+                        for omitted in quad
+                    )
+                } - {left, right}
+                if alternative <= actual:
+                    resolved.update((left, right))
+
+    expected_nodes = {node for face in expected for node in face}
+    actual_nodes = {node for face in actual for node in face}
+    missing_nodes = expected_nodes - actual_nodes
+
+    def area(faces):
+        return sum(
+            0.5 * float(np.linalg.norm(np.cross(
+                np.asarray(face[1]) - np.asarray(face[0]),
+                np.asarray(face[2]) - np.asarray(face[0]),
+            )))
+            for face in faces
+        )
+
+    expected_area = area(expected)
+    actual_area = area(resolved)
+    area_coverage = actual_area / max(expected_area, 1.0e-12)
+    missing_node_fraction = len(missing_nodes) / max(
+        len(expected_nodes), 1
+    )
+    return (
+        area_coverage >= 1.0 - relative_area_tolerance
+        and area_coverage <= 1.0 + relative_area_tolerance
+        and missing_node_fraction <= relative_missing_node_tolerance,
+        {
+        "expected_faces": len(expected),
+        "resolved_faces": len(resolved),
+        "bedrock_faces": len(actual),
+        "missing_nodes": len(missing_nodes),
+        "missing_node_fraction": missing_node_fraction,
+        "expected_area_m2": expected_area,
+        "bedrock_area_m2": actual_area,
+        "area_coverage": area_coverage,
+        },
+    )
 
 
 def _retained_support(
@@ -653,12 +755,24 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         for face in locked_contact_faces
         for node_id in face
     }
+    locked_contact_coordinates = {
+        tuple(np.round(coords[int(node_id)], 9))
+        for node_id in locked_contact_nodes
+    }
+    locked_contact_coordinate_nodes = {
+        int(node_id)
+        for node_id, point in enumerate(coords)
+        if tuple(np.round(point, 9)) in locked_contact_coordinates
+    }
     protected_bedrock_cells = np.asarray([
         any(
             frozenset(map(int, cell[list(pattern)])) in locked_contact_faces
             for pattern in locked_face_patterns
         )
-        or any(int(node_id) in locked_contact_nodes for node_id in cell)
+        or any(
+            int(node_id) in locked_contact_coordinate_nodes
+            for node_id in cell
+        )
         for cell in tet_bedrock
     ], dtype=bool)
     removed_foundation_connectors = 0
@@ -676,6 +790,9 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     )).reshape(-1, 1)
     protected_mask = np.zeros(len(coords), dtype=bool)
     protected_mask[np.unique(concrete_for_support)] = True
+    protected_mask[np.asarray(
+        sorted(locked_contact_coordinate_nodes), dtype=np.int64
+    )] = True
     if rock_bottom_tag is not None:
         outer_tags = (rock_bottom_tag, *rock_side_tags)
         protected_mask[np.unique(tris[np.isin(tri_tags, outer_tags)])] = True
@@ -755,6 +872,7 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             protected_mask,
             MIN_FREE_NODE_SUPPORT,
             len(coords),
+            protected_bedrock_cells,
         )
     )
     tet_bedrock_rows = tet_bedrock_rows[retained_bedrock]
@@ -913,47 +1031,26 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         ).tolist()))),
         dtype=np.int64,
     ).reshape(-1, 3)
+    foundation_bedrock_contact_coverage = None
     if len(foundation_boundary) and len(bedrock_boundary):
-        foundation_keys = set(map(tuple, foundation_boundary.tolist()))
-        bedrock_keys = set(map(tuple, bedrock_boundary.tolist()))
         retained_contact_keys = set(map(
             tuple, foundation_boundary.tolist()
         )) & set(map(tuple, source_contact.tolist()))
         expected_keys = retained_contact_keys
-        missing = expected_keys - (foundation_keys & bedrock_keys)
-        unresolved = set(missing)
-        for face in sorted(missing):
-            if face not in unresolved:
-                continue
-            face_nodes = set(face)
-            mate = next((
-                other for other in sorted(unresolved - {face})
-                if len(face_nodes & set(other)) == 2
-                and len(face_nodes | set(other)) == 4
-                and sum(
-                    frozenset(candidate).issubset(
-                        face_nodes | set(other)
-                    )
-                    for candidate in bedrock_keys
-                ) >= 2
-            ), None)
-            if mate is not None:
-                unresolved.remove(face)
-                unresolved.remove(mate)
-        retained_bedrock_nodes = set(map(int, tet_bedrock.ravel()))
-        unresolved = {
-            face for face in unresolved
-            if not set(face).issubset(retained_bedrock_nodes)
-        }
-        missing = unresolved
-        if missing:
+        contact_matches, contact_diagnostics = _matching_contact_surface(
+            nodes,
+            np.asarray(sorted(expected_keys), dtype=np.int64).reshape(-1, 3),
+            bedrock_boundary,
+        )
+        if not contact_matches:
             raise MeshExportError(
                 "Trench cutting removed a tagged foundation/bedrock contact "
-                f"face; missing={len(missing)}, "
+                "surface; "
                 f"bedrock_cells_removed={trench_bedrock_dropped}, "
                 f"weak_cells_removed={weak_bedrock_dropped}, "
-                f"examples={sorted(missing)[:4]}"
+                f"contact_diagnostics={contact_diagnostics}"
             )
+        foundation_bedrock_contact_coverage = contact_diagnostics
         foundation_rock_contact = np.asarray(
             sorted(expected_keys), dtype=np.int64
         ).reshape(-1, 3)
@@ -1149,6 +1246,9 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
         "wall_bedrock_shared_faces": len(wall_bedrock_faces),
         "foundation_bedrock_contact_faces": int(
             len(foundation_rock_contact)
+        ),
+        "foundation_bedrock_contact_coverage": (
+            foundation_bedrock_contact_coverage
         ),
         "foundation_bedrock_shared_nodes": len(
             foundation_bedrock_nodes

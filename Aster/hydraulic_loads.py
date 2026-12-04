@@ -10,6 +10,8 @@ SETTINGS = {
     "maximum_iterations": 20,
 }
 CRACK_WATER_SETTINGS = dict(SETTINGS, base_uplift="none")
+HYDRAULIC_ACTIVE_SET_RELAXATION = 0.5
+HYDRAULIC_ACTIVE_SET_FORCE_TOLERANCE = 1.0e-4
 MAX_LOAD_INTERVAL_BISECTIONS = 4
 TET_FACES = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
 HEX_FACES = np.array([
@@ -387,6 +389,36 @@ def force_entries(forces: np.ndarray) -> list[dict]:
             for row, value in enumerate(forces) if np.any(value != 0)]
 
 
+def hydraulic_force_relative_difference(
+    current: np.ndarray, updated: np.ndarray
+) -> float:
+    current = np.asarray(current, dtype=float)
+    updated = np.asarray(updated, dtype=float)
+    if current.shape != updated.shape or not (
+        np.isfinite(current).all() and np.isfinite(updated).all()
+    ):
+        raise ValueError(
+            "Crack-water force iterates must have equal finite shapes"
+        )
+    return float(np.linalg.norm(updated - current) / max(
+        np.linalg.norm(updated), 1.0
+    ))
+
+
+def relax_hydraulic_forces(
+    current: np.ndarray,
+    updated: np.ndarray,
+    relaxation: float = HYDRAULIC_ACTIVE_SET_RELAXATION,
+) -> np.ndarray:
+    if not 0.0 < relaxation <= 1.0:
+        raise ValueError("Crack-water force relaxation must lie in (0, 1]")
+    current = np.asarray(current, dtype=float)
+    updated = np.asarray(updated, dtype=float)
+    if current.shape != updated.shape:
+        raise ValueError("Crack-water force iterates must have equal shapes")
+    return current + relaxation * (updated - current)
+
+
 def render_uplift(arrays: dict, upstream_z: float, downstream_z: float, gradient: float) -> tuple[str, dict]:
     forces, report = uplift_forces(arrays, upstream_z, downstream_z, gradient)
     entries = force_entries(forces)
@@ -415,9 +447,14 @@ COUPLED_SOLVE = '''    try:
             mechanical_s += time.perf_counter() - mechanical_started
             trial_displacement = nodal_displacement(trial.getField('DEPL', trial.getLastIndex()))
             updated_wet, updated_forces = crack_water.evaluate(trial_displacement, hydraulic_open_faces(trial))
+            force_relative_difference = hydraulic_force_relative_difference(
+                water_forces, updated_forces)
             print(f"ASTER_HYDRAULIC_UPDATE load_factor={target:.6g} iteration={hydraulic_iteration} "
-                  f"wet_faces={int(updated_wet.sum())}", flush=True)
-            if np.array_equal(wet, updated_wet):
+                  f"wet_faces={int(updated_wet.sum())} "
+                  f"force_relative_difference={force_relative_difference:.6g}", flush=True)
+            if (np.array_equal(wet, updated_wet)
+                    and force_relative_difference
+                    <= HYDRAULIC_ACTIVE_SET_FORCE_TOLERANCE):
                 RESU = trial
                 hydraulic_history.append({
                     'load_factor': target, 'iterations': hydraulic_iteration,
@@ -450,7 +487,9 @@ COUPLED_SOLVE = '''    try:
             if water_load is not None:
                 DETRUIRE(CONCEPT=_F(NOM=water_load))
                 water_load = None
-            wet, water_forces = updated_wet, updated_forces
+            wet = updated_wet
+            water_forces = relax_hydraulic_forces(
+                water_forces, updated_forces)
         else:
             raise RuntimeError("Crack-water active set did not converge; no hydraulic step accepted")
     except (CA.AsterError, RuntimeError) as error:

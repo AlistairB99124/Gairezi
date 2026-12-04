@@ -76,9 +76,14 @@ class NativeHexaWallTests(unittest.TestCase):
             if region == CREST_REGION_ID
         ]
         self.assertTrue(crest_cells)
-        self.assertGreater(
-            sum(kind == 4 for kind, _ in crest_cells), 0
-        )
+        wall_tooth_tetrahedra = [
+            cell
+            for (kind, cell), region in zip(
+                self.mesh.cells, self.mesh.region_ids
+            )
+            if region == 1 and kind == 4
+        ]
+        self.assertGreater(len(wall_tooth_tetrahedra), 0)
         crest_nodes = np.unique([
             node for _, cell in crest_cells for node in cell
         ])
@@ -310,14 +315,24 @@ class NativeHexaWallTests(unittest.TestCase):
         }
         self.assertTrue(crest_stations <= lattice_stations)
 
-    def test_zero_end_band_keeps_the_wall_all_hexahedral(self):
+    def test_zero_end_band_limits_tetrahedra_to_crest_tooth_closure(self):
         config = json.loads(json.dumps(self.config))
         config["geometry"]["wall"]["end_tetrahedral_band_m"] = 0.0
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "config.json").write_text(json.dumps(config))
             mesh = build_combined_structure(root, split_wall_joints=False)
-        self.assertTrue(all(kind == 5 for kind, _ in mesh.cells))
+        tetrahedra = [
+            (cell, region)
+            for (kind, cell), region in zip(mesh.cells, mesh.region_ids)
+            if kind == 4
+        ]
+        self.assertTrue(tetrahedra)
+        self.assertTrue(all(region == 1 for _, region in tetrahedra))
+        self.assertTrue(all(
+            any(abs(mesh.nodes[node][2]) <= 1e-8 for node in cell)
+            for cell, _ in tetrahedra
+        ))
 
     def test_foundation_and_wall_interfaces_follow_smooth_slopes(self):
         foundation = build_foundation(

@@ -62,8 +62,6 @@ def apply_cohesive_selection_range(
         ),
         selected_source_rows=selected_rows.tolist(),
         selected_cells=int(selected.sum()),
-        critical_quads=[],
-        critical_triangles=[],
         threshold_range_pa=[lower_pa, upper_pa],
     )
     result["selection"] = selection
@@ -428,7 +426,10 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                 from Aster.mixed_topology import candidate_faces as native_candidate_faces
                 from Aster.mixed_topology import candidate_region as native_candidate_region
                 initial_membership = native_candidate_region(cells, selected, 0)
-                initial_faces = native_candidate_faces(cells, initial_membership)
+                selected_faces = native_candidate_faces(
+                    cells, initial_membership
+                )
+                initial_faces = selected_faces
                 critical_quads = result["selection"].get("critical_quads")
                 if candidate_scope == "all_overstressed" and critical_quads:
                     initial_faces = np.asarray(
@@ -436,23 +437,33 @@ def run(configuration: Path, model: Path, baseline: Path, output: Path, *,
                     ).reshape(-1, 4)
                 faces = (
                     initial_faces
-                    if rings == 0
+                    if rings == 0 and not configured_range
                     else native_candidate_faces(
-                        cells, native_candidate_region(cells, selected, rings)
+                        cells,
+                        initial_membership
+                        if rings == 0
+                        else native_candidate_region(
+                            cells, selected, rings
+                        ),
                     )
                 )
             else:
                 initial_membership = candidate_region(cells, regions, selected, 0)
-                initial_faces = region_candidate_faces(
+                selected_faces = region_candidate_faces(
                     cells, regions, initial_membership
                 )
+                initial_faces = selected_faces
                 faces = (
                     initial_faces
-                    if rings == 0
+                    if rings == 0 and not configured_range
                     else region_candidate_faces(
                         cells,
                         regions,
-                        candidate_region(cells, regions, selected, rings),
+                        initial_membership
+                        if rings == 0
+                        else candidate_region(
+                            cells, regions, selected, rings
+                        ),
                     )
                 )
             if continuation:
@@ -834,7 +845,7 @@ def _run_mixed_native(
         if rings == 0:
             break
         rings -= 1
-    if requested_rings == 0:
+    if requested_rings == 0 and not configured_range:
         split = initial
     if split.candidate_count > maximum_faces:
         raise ValueError(
