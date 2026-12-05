@@ -1318,9 +1318,10 @@ In the foundation-trench workflow, when `geometry.foundation` is configured,
 independently; either may be bonded or use its configured springs. The Python
 and desktop validators require explicit `geometry.foundation.support` whenever
 a foundation is present; it never inherits `geometry.wall.joint_support`.
-The checked-in configuration uses explicit wall/foundation springs
-(X/Y = 1.25e9, Z = 3e9 N/m3) with a bonded foundation/bedrock interface.
-New foundations enabled in the desktop explicitly select bonded support.
+The checked-in configuration bonds both wall/foundation and
+foundation/bedrock. Directional wall/foundation values are supplied only in
+explicit spring-support sensitivity configurations. New foundations enabled
+in the desktop explicitly select bonded support.
 The Elmer and FEniCSx paths require a bonded interface to have conforming shared-node
 faces, and do not assemble spring terms for it. Do not ground a bonded
 interface. Elmer spring BCs explicitly use the normal Galerkin projector

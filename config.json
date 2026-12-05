@@ -1,8 +1,8 @@
 {
   "residual_target_tensile_stress_pa": 500000.0,
   "cracked_baseline_target_tensile_stress_pa": 500000.0,
-  "cohesive_selected_target_lower_pa": 500000,
-  "cohesive_selected_target_upper_pa": 2000000,
+  "cohesive_selected_target_lower_pa": 1000000,
+  "cohesive_selected_target_upper_pa": 4000000,
   "bedrock_analysis": {
     "mode": "full_volume",
     "wall_only_body": false,
@@ -16,20 +16,20 @@
   },
   "geometry": {
     "foundation": {
-      "depth_elements": 2,
-      "side_margin_elements": 1,
+      "depth_elements": 4,
+      "side_margin_elements": 2,
       "support": {
         "model": "spring",
         "spring_n_per_m3": {
-          "x": 1250000000.0,
-          "y": 1250000000.0,
+          "x": 125000000.0,
+          "y": 125000000.0,
           "z": 3000000000.0
         }
       }
     },
     "global_element_size_m": 0.5,
     "local_element_size_m": 0.1,
-    "target_wall_elements": 20000,
+    "target_wall_elements": 150000,
     "concrete_hexahedral_order": 8,
     "wall": {
       "radial_width_m": 4.5,
@@ -263,6 +263,7 @@
   },
   "cracking": [],
   "damage_selection": {
+    "use_compression_only": true,
     "enabled": true,
     "crack_water_pressure": true,
     "crack_base": false,
@@ -292,7 +293,7 @@
       "band_width_m": 2.5,
       "softening_p": 5.0,
       "loading_mode": "reservoir_filling",
-      "water_depth_start_m": 30.0,
+      "water_depth_start_m": 32.0,
       "water_depth_increment_m": 0.5,
       "maximum_iterations": 100,
       "relative_residual_tolerance": 0.000005,

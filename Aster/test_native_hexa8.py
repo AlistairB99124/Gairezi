@@ -121,6 +121,48 @@ class NativeHexa8Tests(unittest.TestCase):
         self.assertFalse(matches)
         self.assertLess(diagnostics["area_coverage"], .6)
 
+    def test_high_refinement_contact_tolerance_keeps_zero_missing_nodes(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _matching_contact_surface,
+        )
+        quads = 85
+        points = np.asarray([
+            [float(index), 0., 0.]
+            for index in range(quads + 1)
+        ] + [
+            [float(index), 1., 0.]
+            for index in range(quads + 1)
+        ])
+        points = np.vstack((points, points))
+        count = quads + 1
+        expected = []
+        actual = []
+        for index in range(quads):
+            expected.extend((
+                [index, index + 1, index + count + 1],
+                [index, index + count + 1, index + count],
+            ))
+            actual.extend((
+                [index + count * 2, index + 1 + count * 2,
+                 index + count + 1 + count * 2],
+                [index + count * 2, index + count + 1 + count * 2,
+                 index + count + count * 2],
+            ))
+        del actual[0]
+        strict, diagnostics = _matching_contact_surface(
+            points, np.asarray(expected), np.asarray(actual)
+        )
+        relaxed, _ = _matching_contact_surface(
+            points,
+            np.asarray(expected),
+            np.asarray(actual),
+            relative_area_tolerance=1.0e-2,
+        )
+        self.assertFalse(strict)
+        self.assertTrue(relaxed)
+        self.assertEqual(diagnostics["missing_nodes"], 0)
+        self.assertGreater(diagnostics["area_coverage"], .994)
+
     def test_mixed_wall_inventory_has_quad_and_tri_interfaces(self):
         arrays = two_hexes()
         arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]

@@ -8,12 +8,30 @@ import numpy as np
 
 from Elmer.graded_bedrock import (
     audit_hexahedral_boundary, audit_tetrahedral_boundary, build_graded_rock,
-    hexa8_scaled_jacobians, tetrahedra_to_hexa8,
+    hexa8_scaled_jacobians, tetrahedra_to_hexa8, volume_algorithm_order,
 )
 from Elmer.model_config import ConfigurationValidationError, load_config, validate_config
 
 
 class GradedBedrockTests(unittest.TestCase):
+    def test_locked_contact_mesh_uses_refinement_appropriate_algorithm(self):
+        self.assertEqual(
+            volume_algorithm_order(True, 21_281),
+            ((4, "Frontal"),),
+        )
+        self.assertEqual(
+            volume_algorithm_order(True, 50_000),
+            ((4, "Frontal"),),
+        )
+        self.assertEqual(
+            volume_algorithm_order(False, 21_281),
+            ((10, "HXT"),),
+        )
+        self.assertEqual(
+            volume_algorithm_order(True, 21_281, high_refinement=True),
+            ((4, "Frontal"),),
+        )
+
     def test_tetrahedral_construction_is_converted_to_four_positive_hexa8_cells(self):
         points = np.asarray([
             [0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.],

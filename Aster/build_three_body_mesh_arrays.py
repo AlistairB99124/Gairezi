@@ -592,6 +592,21 @@ def _matching_contact_surface(
     expected_nodes = {node for face in expected for node in face}
     actual_nodes = {node for face in actual for node in face}
     missing_nodes = expected_nodes - actual_nodes
+    actual_coordinates = np.asarray(list(actual_nodes), dtype=float)
+    missing_coordinates = [
+        np.asarray(node, dtype=float) for node in sorted(missing_nodes)
+    ]
+    nearest = []
+    for coordinate in missing_coordinates:
+        if not len(actual_coordinates):
+            nearest.append({"coordinate": coordinate.tolist(), "distance_m": None})
+            continue
+        distances = np.linalg.norm(actual_coordinates - coordinate, axis=1)
+        nearest.append({
+            "coordinate": coordinate.tolist(),
+            "nearest_coordinate": actual_coordinates[int(distances.argmin())].tolist(),
+            "distance_m": float(distances.min()),
+        })
 
     def area(faces):
         return sum(
@@ -618,6 +633,7 @@ def _matching_contact_surface(
         "bedrock_faces": len(actual),
         "missing_nodes": len(missing_nodes),
         "missing_node_fraction": missing_node_fraction,
+        "missing_node_geometry": nearest,
         "expected_area_m2": expected_area,
         "bedrock_area_m2": actual_area,
         "area_coverage": area_coverage,
@@ -1041,6 +1057,7 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             nodes,
             np.asarray(sorted(expected_keys), dtype=np.int64).reshape(-1, 3),
             bedrock_boundary,
+            relative_area_tolerance=1.0e-2,
         )
         if not contact_matches:
             raise MeshExportError(

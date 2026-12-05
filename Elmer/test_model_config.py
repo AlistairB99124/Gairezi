@@ -560,6 +560,17 @@ class ModelConfigTests(unittest.TestCase):
             self.payload["damage_selection"] = {"crack_water_pressure": value}
             self.assert_invalid_at(self.payload, "damage_selection.crack_water_pressure")
 
+    def test_compression_only_is_an_explicit_optional_boolean(self):
+        self.payload["outputs"]["cracking_risk"] = False
+        for value in (True, False):
+            self.payload["damage_selection"] = {"use_compression_only": value}
+            validate_config(self.payload)
+        for value in (None, 0, 1, "true", {}, []):
+            self.payload["damage_selection"] = {"use_compression_only": value}
+            self.assert_invalid_at(
+                self.payload, "damage_selection.use_compression_only"
+            )
+
     def test_support_degradation_is_optional_and_validated(self):
         self.payload["outputs"]["cracking_risk"] = False
         for degradation in (None, {"interface_scale": 0.01}, {"interface_scale": 1},

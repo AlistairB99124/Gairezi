@@ -320,7 +320,12 @@ class CrackWater:
                 if edge in reservoir_edges:
                     self.seeds.append((row, i, j))
 
-    def evaluate(self, displacement: np.ndarray, eligible_faces: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def evaluate(
+        self,
+        displacement: np.ndarray,
+        eligible_faces: np.ndarray | None = None,
+        retained_wet: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         minus, plus = self.faces[:, :4], self.faces[:, 4:]
         opening = np.einsum("fki,fi->fk", displacement[minus] - displacement[plus], self.normals)
         available = (opening.mean(axis=1) > self.tolerance) & (self.head.max(axis=1) > 0)
@@ -329,13 +334,22 @@ class CrackWater:
             if eligible.shape != available.shape or eligible.dtype.kind != "b":
                 raise ValueError("Crack-water eligibility must be one boolean per original facet")
             available &= eligible
+        if retained_wet is not None:
+            retained = np.asarray(retained_wet)
+            if retained.shape != available.shape or retained.dtype.kind != "b":
+                raise ValueError("Retained crack-water mask must be one boolean per original facet")
+            if eligible_faces is not None:
+                retained = retained & eligible
+            retained = retained & (self.head.max(axis=1) > 0)
+        else:
+            retained = np.zeros_like(available)
 
         def edge_open(row, i, j):
             return available[row] and (opening[row, i] + opening[row, j]) / 2 > self.tolerance \
                 and max(self.head[row, i], self.head[row, j]) > 0
 
-        wet = np.zeros(len(self.faces), dtype=bool)
-        stack = []
+        wet = retained.copy()
+        stack = np.flatnonzero(wet).tolist()
         for row, i, j in self.seeds:
             if edge_open(row, i, j) and not wet[row]:
                 wet[row] = True
@@ -433,7 +447,9 @@ COUPLED_SOLVE = '''    try:
         previous = RESU
         displacement = (nodal_displacement(previous.getField('DEPL', previous.getLastIndex()))
                         if previous is not None else np.zeros_like(hydraulic_arrays['nodes']))
-        wet, water_forces = crack_water.evaluate(displacement, hydraulic_open_faces(previous))
+        retained_wet = hydraulic_masks[-1] if hydraulic_masks else None
+        wet, water_forces = crack_water.evaluate(
+            displacement, hydraulic_open_faces(previous), retained_wet=retained_wet)
         for hydraulic_iteration in range(1, hydraulic_settings['maximum_iterations'] + 1):
             entries = force_entries(water_forces)
             water_load = (AFFE_CHAR_MECA(MODELE=MODELE, FORCE_NODALE=tuple(_F(**entry) for entry in entries))
@@ -446,7 +462,8 @@ COUPLED_SOLVE = '''    try:
             trial = STAT_NON_LINE(**trial_options)
             mechanical_s += time.perf_counter() - mechanical_started
             trial_displacement = nodal_displacement(trial.getField('DEPL', trial.getLastIndex()))
-            updated_wet, updated_forces = crack_water.evaluate(trial_displacement, hydraulic_open_faces(trial))
+            updated_wet, updated_forces = crack_water.evaluate(
+                trial_displacement, hydraulic_open_faces(trial), retained_wet=wet)
             force_relative_difference = hydraulic_force_relative_difference(
                 water_forces, updated_forces)
             print(f"ASTER_HYDRAULIC_UPDATE load_factor={target:.6g} iteration={hydraulic_iteration} "

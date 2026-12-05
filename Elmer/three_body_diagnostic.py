@@ -593,6 +593,14 @@ def prepare(
     nodes, concrete_cells, concrete_boundaries = (
         list(concrete.nodes), concrete.cells, concrete.boundaries,
     )
+    concrete_wall_nodes = {
+        node
+        for (kind, cell), region in zip(
+            concrete_cells, concrete.region_ids, strict=True
+        )
+        if region == WALL_BODY
+        for node in cell
+    }
     spring_seat = joints == "spring" and not bonded_seat
     # A spring seat gives the rock its own copies. A bonded foundation must
     # merge only its lower/side excavation contact, never wall-seat/top nodes.
@@ -603,6 +611,10 @@ def prepare(
             node_id
             for tag, face in concrete_boundaries if tag == 1
             for node_id in face
+            if (
+                not bonded_foundation
+                or node_id not in concrete_wall_nodes
+            )
         }
         index = {
             tuple(round(v, 8) for v in nodes[node_id]): node_id
@@ -873,14 +885,21 @@ def prepare(
             raise ValueError(
                 "Foundation/bedrock production faces do not conform"
             )
-        if bonded_bedrock and {
-            tuple(sorted(face)) for face in foundation_contact
-        } != {
-            tuple(sorted(face)) for face in rock_contact
-        }:
-            raise ValueError(
-                "Bonded foundation/bedrock interfaces do not share node IDs"
-            )
+        if bonded_bedrock:
+            bondable_foundation_contact = {
+                tuple(sorted(face))
+                for face in foundation_contact
+                if not (set(face) & concrete_wall_nodes)
+            }
+            bondable_rock_contact = {
+                tuple(sorted(face))
+                for face in rock_contact
+                if set(face) <= foundation_node_ids
+            }
+            if bondable_foundation_contact != bondable_rock_contact:
+                raise ValueError(
+                    "Bonded foundation/bedrock interfaces do not share node IDs"
+                )
         shared_foundation_bedrock_nodes = (
             len(
                 {node for face in foundation_contact for node in face}

@@ -115,6 +115,7 @@ def activation_runtime() -> str:
                 round_stress, continuation_settings['maximum_rounds'],
                 activation_batch_size)
             continuation_active |= selected
+            last_activation_faces = selected.copy()
             row['newly_activated_faces'] = int(selected.sum())
             DEPTHS.insert(target_index + 1, accepted_depth)
             TARGET_LEVELS.insert(target_index + 1, 0)
@@ -533,6 +534,8 @@ except (CA.AsterError, RuntimeError, ValueError, OSError, MemoryError) as error:
 target_index = 0
 level_round = 0
 previous_depth = None
+last_activation_faces = np.zeros_like(
+    continuation_active, dtype=bool)
 while status['status'] == 'running' and target_index < len(DEPTHS):
 '''
 
@@ -552,17 +555,22 @@ SOLVE = '''
                       reference_z + trial_depth - reservoir_loading['crest_z_m'], 0.))
     save()
     print(f"ASTER_COHESIVE_STEP start water_depth_m={trial_depth:.6g} solver_instant={target:g}", flush=True)
+    retained_wet = hydraulic_masks[-1] if hydraulic_masks else None
     initial_forces = pressure.forces(reference_z + accepted_depth, ('tri3_upstream', 'tri3_crest'))
     final_forces = pressure.forces(reference_z + trial_depth, ('tri3_upstream', 'tri3_crest'))
     previous = RESU
     if crack_water is not None:
         crack_water.set_surface(reference_z + accepted_depth)
         _, accepted_water = crack_water.evaluate(
-            nodal_displacement(previous.getField('DEPL', previous.getLastIndex())), hydraulic_open_faces(previous))
+            nodal_displacement(previous.getField('DEPL', previous.getLastIndex())),
+            hydraulic_open_faces(previous),
+            retained_wet=retained_wet)
         initial_forces += accepted_water
         crack_water.set_surface(reference_z + trial_depth)
         wet, water_forces = crack_water.evaluate(
-            nodal_displacement(previous.getField('DEPL', previous.getLastIndex())), hydraulic_open_faces(previous))
+            nodal_displacement(previous.getField('DEPL', previous.getLastIndex())),
+            hydraulic_open_faces(previous),
+            retained_wet=retained_wet)
     else:
         wet = np.zeros(len(reservoir_arrays['penta6_joints']), dtype=bool)
         water_forces = np.zeros_like(final_forces)
@@ -578,7 +586,9 @@ SOLVE = '''
             mechanical_s += time.perf_counter() - mechanical_started
             if crack_water is not None:
                 updated_wet, updated_forces = crack_water.evaluate(
-                    nodal_displacement(trial.getField('DEPL', trial.getLastIndex())), hydraulic_open_faces(trial))
+                    nodal_displacement(trial.getField('DEPL', trial.getLastIndex())),
+                    hydraulic_open_faces(trial),
+                    retained_wet=wet)
             else:
                 updated_wet, updated_forces = wet, water_forces
             force_relative_difference = hydraulic_force_relative_difference(
@@ -637,6 +647,33 @@ SOLVE = '''
             DETRUIRE(CONCEPT=_F(NOM=trial))
         release_loads(concepts)
         detail = str(error).strip() or type(error).__name__
+        if (
+            'MECANONLINE' in detail
+            and trial_depth == accepted_depth
+            and int(last_activation_faces.sum()) > 1
+        ):
+            failed_batch = np.flatnonzero(last_activation_faces)
+            retry_size = max(1, len(failed_batch) // 2)
+            continuation_active[last_activation_faces] = False
+            retry_batch = failed_batch[:retry_size]
+            last_activation_faces[:] = False
+            last_activation_faces[retry_batch] = True
+            continuation_active[retry_batch] = True
+            activation_batch_size = max(
+                1, min(activation_batch_size, retry_size)
+            )
+            status.setdefault('activation_retries', []).append({
+                'water_depth_m': accepted_depth,
+                'failed_faces': int(len(failed_batch)),
+                'retry_faces': int(retry_size),
+                'reason': 'Newton nonconvergence; retrying smaller activation batch',
+            })
+            save()
+            print(
+                f'ASTER_ACTIVATION_BACKOFF water_depth_m={accepted_depth:g} '
+                f'failed_faces={len(failed_batch)} retry_faces={retry_size}',
+                flush=True)
+            continue
         retry = (bisect_load_interval(accepted_depth, trial_depth, target_level, MAX_LOAD_INTERVAL_BISECTIONS)
                  if trial_depth > accepted_depth else None)
         if retry is not None:

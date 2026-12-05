@@ -1548,6 +1548,9 @@ class AsterFixtureRun(unittest.TestCase):
         self.assertIn("status='skipped'", SKIPPED_CRACKED_BASELINE)
         self.assertIn("previous is not None", PRELOAD)
         self.assertIn("'intact_gravity'", PRELOAD)
+        self.assertIn("last_activation_faces = np.zeros_like", PRELOAD)
+        self.assertIn("'MECANONLINE' in detail", SOLVE)
+        self.assertIn("ASTER_ACTIVATION_BACKOFF", SOLVE)
 
     def test_continuation_round_archive_block_compiles(self):
         from textwrap import dedent

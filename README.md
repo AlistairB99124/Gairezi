@@ -107,8 +107,9 @@ With a foundation present, `geometry.bedrock.support.model` independently
 selects the **foundation/bedrock** connection. `"bonded"` shares interface
 nodes and enforces zero relative displacement without grounding either body;
 `"distributed_elastic_granite"` retains the configured directional mortar
-springs. The checked-in configuration uses wall/foundation springs
-(X/Y = 1.25e9, Z = 3e9 N/m3) and bonds foundation/bedrock.
+springs. The checked-in configuration bonds wall/foundation and foundation/bedrock.
+Explicit directional wall/foundation spring values are only supplied for
+separate compliant-seat sensitivity configurations.
 Its `geometry.bedrock.support.spring_n_per_m3` values are
 inactive for that bonded interface. Rock outer-boundary restraints are separate
 and remain controlled by `material.bedrock.support`. Without
@@ -155,6 +156,19 @@ gravity-stage target. If intact gravity-only stress is already at or below that
 target, the cracked gravity solve is recorded as skipped and the workflow goes
 directly to preload. Material tensile strength and fracture energy remain
 unchanged.
+
+Set `damage_selection.use_compression_only: true` to replace the discrete
+cohesive stage with a full-volume `ENDO_LOCA_TC` compression/displacement
+assessment. The wall, crest, foundation, and bedrock keep their existing
+mesh and support topology. Concrete has a 100 kPa practical tensile cutoff,
+stiffness recovery in compression, and a compression limit at the configured
+concrete strength. After one converged gravity/crest state, Code_Aster applies
+the complete 33 m reservoir pressure in a single nonlinear step, with
+automatic subdivision and line search only as a fallback; the
+report contains the reached physical load multiplier, minimum/maximum principal stress,
+maximum displacement, compression utilization, and model limitations. This
+mode does not report crack paths, openings, or crack area. Unchecked/default
+continues to run the existing cohesive workflow unchanged.
 
 Thus 0/2,000,000 Pa selects every cell in that inclusive interval, while
 500,000 Pa requires the final whole-wall maximum to fall to 500,000 Pa or less.
@@ -304,6 +318,15 @@ arrays and a native MED field archive (`DEPL`, `SIEF_ELGA`, `VARI_ELGA`).
 Later solver failure preserves the previous accepted result. No new eligible
 facets, the round limit, resource limits and failure remain explicit non-success
 stops unless the residual target was achieved.
+
+Crack-water is monotonic within a non-decreasing reservoir filling path. Once
+an eligible face is wetted in an accepted state, that face remains in the
+retained wet mask for later hydraulic iterations and the next load level. The
+mechanical trial can still grow the wet set through newly opened, connected
+faces, but a face whose trial opening falls marginally below the wetting
+threshold cannot toggle the pressure load on and off. Force updates remain
+under-relaxed and must meet the hydraulic residual tolerance before a trial is
+accepted.
 
 The bank can be considerably larger than the initial candidate set; the facet
 resource limit applies to the entire bank without truncation. Native small

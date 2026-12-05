@@ -23,6 +23,27 @@ class HydraulicTests(unittest.TestCase):
             water.hydraulic_force_relative_difference(damped, updated), .25
         )
 
+    def test_previously_wet_face_is_retained_during_reservoir_fill(self):
+        arrays = HydraulicTests.network()
+        system = water.CrackWater(arrays, 2., 100., 1e-9)
+        displacement = np.zeros_like(arrays["nodes"])
+        displacement[:7, 2] = .001
+        previous_wet, _ = system.evaluate(displacement)
+        displacement[:7, 2] = 0.
+
+        wet, force = system.evaluate(displacement, retained_wet=previous_wet)
+
+        np.testing.assert_array_equal(wet, previous_wet)
+        self.assertGreater(np.linalg.norm(force), 0.)
+
+    def test_retained_hydraulic_mask_requires_matching_boolean_shape(self):
+        arrays = HydraulicTests.network()
+        system = water.CrackWater(arrays, 2., 100., 1e-9)
+        displacement = np.zeros_like(arrays["nodes"])
+        for invalid in (np.ones(2, dtype=bool), np.ones(3)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                system.evaluate(displacement, retained_wet=invalid)
+
     def test_reservoir_pressure_accepts_crest_tetra4_loaded_surface(self):
         from Aster.reservoir_loading import ReservoirPressure
 
@@ -99,9 +120,11 @@ class HydraulicTests(unittest.TestCase):
         scope = {
             "np": np, "time": time, "RESU": None, "options": {}, "EXCIT": (), "RAMP": object(),
             "MODELE": object(), "reached": 0., "target": .5, "target_level": 0, "mechanical_s": 0.,
+            "hydraulic_masks": [],
             "hydraulic_arrays": {"nodes": np.zeros((1, 3))},
             "hydraulic_settings": {"maximum_iterations": 1}, "hydraulic_subdivision_levels": 4,
-            "crack_water": SimpleNamespace(evaluate=lambda *_: (np.ones(1, dtype=bool), np.ones((1, 3)))),
+            "crack_water": SimpleNamespace(
+                evaluate=lambda *_, **__: (np.ones(1, dtype=bool), np.ones((1, 3)))),
             "hydraulic_open_faces": lambda _: None, "force_entries": lambda _: [{"NOEUD": "N1", "FX": 1.}],
             "_F": lambda **kwargs: kwargs, "AFFE_CHAR_MECA": lambda **_: load,
             "STAT_NON_LINE": MagicMock(side_effect=RuntimeError("mechanical convergence failed")),
@@ -335,6 +358,8 @@ class HydraulicTests(unittest.TestCase):
             "HYDRAULIC_ACTIVE_SET_FORCE_TOLERANCE", comm
         )
         self.assertIn("relax_hydraulic_forces", comm)
+        self.assertIn("retained_wet=wet", comm)
+        self.assertIn("hydraulic_masks[-1] if hydraulic_masks else None", comm)
         self.assertIn('status["hydraulic_steps"] = hydraulic_history', comm)
         # Trials keep the dry path's DECOUPE sub-stepping: the trial's last archived instant is
         # still the target and ETAT_INIT(INST=reached) is unaffected by archived sub-instants.

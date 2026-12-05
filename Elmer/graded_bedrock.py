@@ -18,6 +18,15 @@ HXT_CONSTRAINED_NODE_MINIMUM = 10_000
 HXT_CONSTRAINED_NODE_LIMIT = 24_000
 
 
+def volume_algorithm_order(
+    lego_foundation: bool, constrained_nodes: int, high_refinement: bool = False
+):
+    # Frontal is deterministic on the exact locked LEGO foundation shell.
+    if lego_foundation:
+        return ((4, "Frontal"),)
+    return ((10, "HXT"),)
+
+
 @dataclass
 class RockMesh:
     points: np.ndarray
@@ -1549,15 +1558,9 @@ def build_graded_rock(
             "Mesh.MeshSizeExtendFromBoundary": 0,
             "Mesh.MeshSizeMin": construction_settings["near_size_m"],
             "Mesh.MeshSizeMax": construction_settings["far_size_m"],
-            "Mesh.Algorithm3D": (
-                4
-                if lego_foundation and not (
-                    HXT_CONSTRAINED_NODE_MINIMUM
-                    <= len(used)
-                    <= HXT_CONSTRAINED_NODE_LIMIT
-                )
-                else 10
-            ),
+            "Mesh.Algorithm3D": volume_algorithm_order(
+                lego_foundation, len(used)
+            )[0][0],
             "Mesh.ElementOrder": 1,
             "Mesh.OptimizeNetgen": 0,
             "Mesh.Optimize": 0,
@@ -1603,14 +1606,11 @@ def build_graded_rock(
             len(np.unique(np.asarray(foundation.contact_faces)))
             if lego_foundation else 0
         )
-        volume_algorithms = (
-            ((4, "Frontal"),)
-            if lego_foundation and not (
-                HXT_CONSTRAINED_NODE_MINIMUM
-                <= len(used)
-                <= HXT_CONSTRAINED_NODE_LIMIT
-            )
-            else ((10, "HXT"),)
+        volume_algorithms = volume_algorithm_order(
+            lego_foundation,
+            len(used),
+            int(config.get("geometry", {}).get("target_wall_elements", 0))
+            > 50_000,
         )
         volume_mesh_errors = []
         for attempt, (algorithm, algorithm_name) in enumerate(volume_algorithms):
@@ -1855,18 +1855,12 @@ def build_graded_rock(
         # internal faces and creates holes in the full outer domain.
         if len(qualities) and np.all(qualities <= 1e-10):
             raise ValueError("All graded rock tetrahedra are numerically degenerate")
-        locked_face_keys = {
-            tuple(sorted(int(node_id) for node_id in face))
-            for face in locked_contact
-        }
-        protects_locked_contact = np.asarray([
-            any(
-                tuple(sorted(int(node_id) for node_id in cell[list(pattern)]))
-                in locked_face_keys
-                for pattern in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
-            )
-            for cell in tetrahedra
-        ])
+        locked_contact_nodes = np.unique(
+            np.asarray(locked_contact, dtype=np.int64)
+        )
+        protects_locked_contact = np.isin(
+            tetrahedra, locked_contact_nodes
+        ).any(axis=1)
         quality_valid = (qualities > 1e-3) | protects_locked_contact
         removed_low_quality_cells = int((~quality_valid).sum())
         tetrahedra = tetrahedra[quality_valid]

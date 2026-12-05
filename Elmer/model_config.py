@@ -45,7 +45,7 @@ OPTIONAL_CONFIG_KEYS = {
 CUSTOM_STRING_MAX_LENGTH = 4000
 BEDROCK_ANALYSIS_MODES = {"full_volume", "elastic_layer"}
 # Automatic element selection (see FEniCSx/automatic_screening.select_damage_cells).
-DAMAGE_SELECTION_KEYS = {"max_damage_count", "maximum_overload_factor", "damaged_element_properties",
+DAMAGE_SELECTION_KEYS = {"use_compression_only", "max_damage_count", "maximum_overload_factor", "damaged_element_properties",
                          "damaged_joint_friction", "crack_base", "enabled", "support_degradation",
                          "crack_thickness", "crack_water_pressure", "lift_joints", "vertical_joint"}
 # Vertical crack path on the radial plane through the tensile peak (Aster/automatic_cohesive
@@ -1014,6 +1014,9 @@ class _ConfigValidator:
             # False = control run: nothing is selected and automatic cracking has no candidates.
             if type(selection["enabled"]) is not bool:
                 self.issue("damage_selection.enabled", "must be a boolean")
+        if selection is not None and "use_compression_only" in selection:
+            if type(selection["use_compression_only"]) is not bool:
+                self.issue("damage_selection.use_compression_only", "must be a boolean")
         if selection is not None and "crack_water_pressure" in selection:
             if type(selection["crack_water_pressure"]) is not bool:
                 self.issue("damage_selection.crack_water_pressure", "must be a boolean")
