@@ -1,5 +1,5 @@
 {
-  "residual_target_tensile_stress_pa": 500000.0,
+  "residual_target_tensile_stress_pa": 800000.0,
   "cracked_baseline_target_tensile_stress_pa": 500000.0,
   "cohesive_selected_target_lower_pa": 1000000,
   "cohesive_selected_target_upper_pa": 4000000,
@@ -32,11 +32,11 @@
     "target_wall_elements": 150000,
     "concrete_hexahedral_order": 8,
     "wall": {
-      "radial_width_m": 4.5,
+      "radial_width_m": 4.0,
       "height_m": 30.0,
       "upstream_radius_m": 80.0,
-      "centerline_radius_m": 77.75,
-      "downstream_radius_m": 75.5,
+      "centerline_radius_m": 78,
+      "downstream_radius_m": 76,
       "step_end_taper_ratio": 1,
       "end_tetrahedral_band_m": 0,
       "joint_support": {
@@ -227,7 +227,7 @@
       "density": 2300,
       "youngs_modulus": 35000000000.0,
       "poisson_ratio": 0.2,
-      "tensile_strength_pa": 200000.0,
+      "tensile_strength_pa": 2000000.0,
       "compressive_strength_pa": 30000000.0,
       "cohesive_fracture_energy_j_m2": 150.0
     },
@@ -264,6 +264,25 @@
   "cracking": [],
   "damage_selection": {
     "use_compression_only": true,
+    "use_wall_foundation_joint": true,
+    "wall_foundation_crack_mode": "upstream_heel_depth",
+    "heel_crack_depth_m": 4.0,
+    "use_downstream_wall_cracking": true,
+    "use_all_downstream_element_edges": false,
+    "use_downstream_z_crack": true,
+    "downstream_crack_radial_depth_m": 4.0,
+    "downstream_crack_spacing_m": 10.0,
+    "downstream_crack_z_m": -25.0,
+    "downstream_lattice_elevation_anchor_m": -20.0,
+    "compression_constitutive_law": "ENDO_ORTH_BETON",
+    "endo_orth_beton": {
+      "alpha": 0.87,
+      "k0_pa": 64.03878406749661,
+      "k1_pa": 9689062.134414412,
+      "k2": 0.0006,
+      "ecrob_pa": 798.4057099665678,
+      "ecrod_pa": 55366.06933951093
+    },
     "enabled": true,
     "crack_water_pressure": true,
     "crack_base": false,

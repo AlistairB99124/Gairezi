@@ -808,7 +808,9 @@ def _split_mixed_wall_for_joints(
             rows[row] = remap(rows[row], owners[0])
         result[key] = rows
     result_keys = [
-        key for key in ("hexa8_wall", "tetra4_wall")
+        key for key in (
+            "hexa8_wall", "tetra4_wall", "hexa8_crest", "tetra4_crest"
+        )
         if len(arrays.get(key, ()))
     ]
     for key, changed_rows in zip(result_keys, changed):
@@ -1309,7 +1311,11 @@ def _neighbour_counts(cells: list[np.ndarray], node_count: int, threshold: int) 
     return np.asarray(over, dtype=np.int64), (order, starts, owner, valence)
 
 
-def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> int:
+def relieve_neighbourhoods(
+    split: dict,
+    threshold: int = NEIGHBOUR_TARGET,
+    loaded_tri_keys: tuple[str, ...] = LOADED_TRI_KEYS,
+) -> int:
     """Keep every cell's vertex-neighbour count within Code_Aster's ``3D_JOINT`` limit.
 
     Joint elements need a cell neighbourhood, which Code_Aster refuses above 200
@@ -1340,7 +1346,10 @@ def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> in
         if split.get("mixed") else
         [np.asarray(split["joints"], dtype=np.int64)]
     )
-    others += [np.asarray(arrays[key], dtype=np.int64).reshape(-1, 3) for key in LOADED_TRI_KEYS]
+    others += [
+        np.asarray(arrays[key], dtype=np.int64).reshape(-1, 3)
+        for key in loaded_tri_keys
+    ]
     others += [np.asarray(arrays["seg2_wall_foundation_springs"], dtype=np.int64).reshape(-1, 2),
                np.asarray(arrays["support_nodes"], dtype=np.int64).reshape(-1, 1)]
     # Point springs can remain on the original node: any relief copy is tied

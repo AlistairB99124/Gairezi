@@ -266,13 +266,29 @@ _TET_FACES = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
 
 
 def _body_nodes(arrays: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Which nodes belong to wall tetrahedra and which to foundation tetrahedra."""
-    cells = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
-    is_wall = np.asarray(arrays["concrete_body_ids"]) == 1
-    in_wall = np.zeros(len(arrays["nodes"]), dtype=bool)
-    in_foundation = np.zeros(len(arrays["nodes"]), dtype=bool)
-    in_wall[cells[is_wall]] = True
-    in_foundation[cells[~is_wall]] = True
+    """Which nodes belong to wall/crest cells and which to foundation cells."""
+    node_count = len(arrays["nodes"])
+    in_wall = np.zeros(node_count, dtype=bool)
+    in_foundation = np.zeros(node_count, dtype=bool)
+    if "tetra4_concrete" in arrays:
+        cells = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
+        is_wall = np.asarray(arrays["concrete_body_ids"]) == 1
+        in_wall[cells[is_wall]] = True
+        in_foundation[cells[~is_wall]] = True
+        return in_wall, in_foundation
+    wall_keys = (
+        "tetra4_wall", "hexa8_wall", "hexa20_wall",
+        "tetra4_crest", "hexa8_crest", "hexa20_crest",
+    )
+    foundation_keys = ("tetra4_foundation", "hexa8_foundation", "hexa20_foundation")
+    for key in wall_keys:
+        if key in arrays:
+            in_wall[np.asarray(arrays[key], dtype=np.int64)] = True
+    for key in foundation_keys:
+        if key in arrays:
+            in_foundation[np.asarray(arrays[key], dtype=np.int64)] = True
+    if not in_wall.any() or not in_foundation.any():
+        raise JointCaseError("The mesh arrays do not identify wall and foundation volume cells")
     return in_wall, in_foundation
 
 
@@ -315,25 +331,37 @@ def joint_cells(arrays: dict) -> np.ndarray:
     wall, foundation = wall[on_foundation], other[on_foundation]
     if np.intersect1d(wall, foundation).size:
         raise JointCaseError("Wall and foundation contact triangles share nodes")
-    cells = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
-    body = np.asarray(arrays["concrete_body_ids"])
-    wall_cells = cells[body == 1]
-    base = len(nodes) + 1
-
-    def codes(triples: np.ndarray) -> np.ndarray:
-        ordered = np.sort(triples, axis=1)
-        return (ordered[:, 0] * base + ordered[:, 1]) * base + ordered[:, 2]
-
-    face_codes = codes(wall_cells[:, _TET_FACES].reshape(-1, 3))
-    order = np.argsort(face_codes, kind="stable")
-    position = np.searchsorted(face_codes[order], codes(wall))
-    if np.any(position >= len(order)) or np.any(face_codes[order][np.minimum(position, len(order) - 1)] != codes(wall)):
-        raise JointCaseError("A wall contact triangle is not a face of a wall tetrahedron")
-    owners = wall_cells[order[position] // 4]
     a, b, c = (nodes[foundation[:, k]] for k in range(3))
     normal = np.cross(b - a, c - a)
-    toward_wall = nodes[owners].mean(axis=1) - (a + b + c) / 3.0
-    flip = np.einsum("ij,ij->i", toward_wall, normal) > 0
+    if "tetra4_concrete" in arrays:
+        cells = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
+        body = np.asarray(arrays["concrete_body_ids"])
+        wall_cells = cells[body == 1]
+        base = len(nodes) + 1
+
+        def codes(triples: np.ndarray) -> np.ndarray:
+            ordered = np.sort(triples, axis=1)
+            return (ordered[:, 0] * base + ordered[:, 1]) * base + ordered[:, 2]
+
+        face_codes = codes(wall_cells[:, _TET_FACES].reshape(-1, 3))
+        order = np.argsort(face_codes, kind="stable")
+        position = np.searchsorted(face_codes[order], codes(wall))
+        if np.any(position >= len(order)) or np.any(
+            face_codes[order][np.minimum(position, len(order) - 1)] != codes(wall)
+        ):
+            raise JointCaseError("A wall contact triangle is not a face of a wall tetrahedron")
+        owners = wall_cells[order[position] // 4]
+        toward_wall = nodes[owners].mean(axis=1) - (a + b + c) / 3.0
+        flip = np.einsum("ij,ij->i", toward_wall, normal) > 0
+    else:
+        # A mixed HEXA/TETRA wall has triangulated quadrilateral seat faces rather
+        # than one triangle owned by a tetrahedron. The bedrock foundation is
+        # below those faces, so the joint normal must always point upward.
+        flip = normal[:, 2] > 0.0
+        if np.any(np.abs(normal[:, 2]) < 1.0e-10):
+            raise JointCaseError(
+                "A wall/foundation contact triangle has no vertical normal component"
+            )
     foundation, wall = foundation.copy(), wall.copy()
     foundation[flip] = foundation[flip][:, [0, 2, 1]]
     wall[flip] = wall[flip][:, [0, 2, 1]]
@@ -394,14 +422,1933 @@ def with_joints(arrays: dict) -> dict:
     return result
 
 
+def with_heel_joints(
+    arrays: dict,
+    target_xyz_m: np.ndarray | tuple[float, float, float],
+    crack_length_m: float,
+) -> dict:
+    """Replace a short upstream-edge base patch centred on a tensile hotspot."""
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    result = {key: np.asarray(value) for key, value in arrays.items()}
+    wall, unused, on_foundation = contact_sides(arrays)
+    all_cells = joint_cells(arrays)
+    foundation_contacts = np.flatnonzero(on_foundation)
+    upstream = np.unique(
+        np.concatenate(
+            [
+                np.asarray(arrays[key], dtype=np.int64).ravel()
+                for key in ("tri3_upstream", "quad4_upstream")
+                if key in arrays
+            ]
+        )
+    )
+    heel = np.any(np.isin(wall[on_foundation], upstream), axis=1)
+    if not heel.any():
+        raise JointCaseError("The wall/foundation contact has no upstream heel triangles")
+    target = np.asarray(target_xyz_m, dtype=float)
+    centroids = np.mean(nodes[wall[on_foundation]], axis=1)
+    distance = np.linalg.norm(centroids - target, axis=1)
+    local_heel = heel & (distance <= 0.5 * float(crack_length_m))
+    if not local_heel.any():
+        nearest = int(np.argmin(np.where(heel, distance, np.inf)))
+        local_heel[nearest] = True
+    result["penta6_joints"] = all_cells[local_heel]
+    result["heel_joint_contact_rows"] = foundation_contacts[local_heel]
+    pairs = np.asarray(arrays["seg2_wall_foundation_springs"], dtype=np.int64)
+    keep_pairs = np.ones(len(pairs), dtype=bool)
+    keep_pairs[np.asarray(foundation_contacts[local_heel], dtype=np.int64)] = False
+    internal_pairs = ~_body_nodes(arrays)[1][pairs].any(axis=1)
+    result["internal_wall_joint_pairs"] = np.asarray(
+        int(np.count_nonzero(keep_pairs & internal_pairs))
+    )
+    for key in _SPRING_PAIR_KEYS:
+        if key in result:
+            result[key] = result[key][keep_pairs]
+    return result
+
+
+def with_heel_contact(
+    arrays: dict,
+    target_xyz_m: np.ndarray | tuple[float, float, float],
+    crack_length_m: float,
+) -> dict:
+    """Keep the mesh split locally and define matching heel contact faces."""
+    result = {key: np.asarray(value) for key, value in arrays.items()}
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    wall, other, on_foundation = contact_sides(arrays)
+    foundation_contacts = np.flatnonzero(on_foundation)
+    upstream = np.unique(
+        np.concatenate(
+            [
+                np.asarray(arrays[key], dtype=np.int64).ravel()
+                for key in ("tri3_upstream", "quad4_upstream")
+                if key in arrays
+            ]
+        )
+    )
+    candidates = np.asarray(wall[on_foundation], dtype=np.int64)
+    heel = np.any(np.isin(candidates, upstream), axis=1)
+    target = np.asarray(target_xyz_m, dtype=float)
+    centroids = nodes[candidates].mean(axis=1)
+    distance = np.linalg.norm(centroids - target, axis=1)
+    selected = heel & (distance <= 0.5 * float(crack_length_m))
+    if not selected.any():
+        nearest = int(np.argmin(np.where(heel, distance, np.inf)))
+        selected[nearest] = True
+    slave = candidates[selected]
+    master = np.asarray(other[on_foundation][selected], dtype=np.int64)
+    a, b, c = (nodes[master[:, column]] for column in range(3))
+    cross = np.cross(b - a, c - a)
+    area = np.linalg.norm(cross, axis=1) / 2.0
+    normal = -cross / (2.0 * area[:, None])
+    flip = normal[:, 2] < 0.0
+    normal[flip] *= -1.0
+    pair_rows, pair_keys = [], {}
+    normal_rows = []
+    for slave_row, master_row, row_normal in zip(slave, master, normal):
+        for wall_node, foundation_node in zip(slave_row, master_row):
+            key = (int(wall_node), int(foundation_node))
+            if key not in pair_keys:
+                pair_keys[key] = len(pair_rows)
+                pair_rows.append(key)
+                normal_rows.append(row_normal)
+    result["tri3_heel_wall"] = slave
+    result["tri3_heel_foundation"] = master
+    result["heel_contact_pairs"] = np.asarray(pair_rows, dtype=np.int64)
+    result["heel_contact_normals"] = np.asarray(normal_rows, dtype=float)
+    result["heel_joint_contact_rows"] = foundation_contacts[selected]
+    result["controlled_crack_spring_rows"] = foundation_contacts[selected]
+    result["compact_interface_spring_groups"] = np.asarray(False)
+    return result
+
+
+def upstream_heel_depth_mask(
+    faces: np.ndarray,
+    nodes_m: np.ndarray,
+    upstream_nodes: np.ndarray,
+    downstream_nodes: np.ndarray,
+    depth_m: float,
+) -> tuple[np.ndarray, float]:
+    """Select base faces from the full upstream heel inward to a radial depth."""
+    faces = np.asarray(faces, dtype=np.int64)
+    nodes = np.asarray(nodes_m, dtype=float)
+    depth = float(depth_m)
+    if faces.ndim != 2 or faces.shape[1] != 3:
+        raise JointCaseError("Upstream heel contact faces must be triangles")
+    if not math.isfinite(depth) or depth < 0.0:
+        raise JointCaseError("Heel crack depth must be finite and nonnegative")
+    selected = np.zeros(len(faces), dtype=bool)
+    if depth == 0.0:
+        return selected, 0.0
+
+    upstream = nodes[np.unique(np.asarray(upstream_nodes, dtype=np.int64)), :2]
+    downstream = nodes[
+        np.unique(np.asarray(downstream_nodes, dtype=np.int64)), :2
+    ]
+    if len(upstream) < 2 or not len(downstream):
+        raise JointCaseError("Upstream heel depth needs both wall edge surfaces")
+
+    upstream_mean = upstream.mean(axis=0)
+    unused_u, singular, vh = np.linalg.svd(upstream - upstream_mean, full_matrices=False)
+    vertex_depths = None
+    is_curved = len(singular) > 1 and singular[1] > max(
+        1.0e-9, singular[0] * 1.0e-6
+    )
+    if is_curved:
+        try:
+            centre, upstream_radius, misfit = _fit_circle(upstream)
+            if misfit <= 0.05:
+                vertex_depths = upstream_radius - np.linalg.norm(
+                    nodes[faces, :2] - centre, axis=2
+                )
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            pass
+    if vertex_depths is None:
+        tangent = vh[0]
+        normal = np.asarray([-tangent[1], tangent[0]], dtype=float)
+        downstream_mean = downstream.mean(axis=0)
+        if np.dot(downstream_mean - upstream_mean, normal) < 0.0:
+            normal *= -1.0
+        vertex_depths = np.einsum(
+            "ijk,k->ij",
+            nodes[faces, :2] - upstream_mean,
+            normal,
+        )
+
+    tolerance = 1.0e-7
+    maximum_depth = max(0.0, float(np.nanmax(vertex_depths)))
+    if depth > maximum_depth + 1.0e-6:
+        raise JointCaseError(
+            "Heel crack depth "
+            f"{depth:.6g} m exceeds the contact radial width "
+            f"{maximum_depth:.6g} m"
+        )
+    selected = vertex_depths.min(axis=1) <= depth + tolerance
+    if not selected.any():
+        raise JointCaseError("Heel crack depth does not select any upstream contact faces")
+    return selected, maximum_depth
+
+
+def with_upstream_heel_depth_contact(arrays: dict, depth_m: float) -> dict:
+    """Define one full-axis upstream heel crack with a radial depth control."""
+    depth = float(depth_m)
+    wall, other, on_foundation = contact_sides(arrays)
+    wall_faces = np.asarray(wall[on_foundation], dtype=np.int64)
+    master_faces = np.asarray(other[on_foundation], dtype=np.int64)
+    if not len(wall_faces):
+        raise JointCaseError("The controlled heel crack has no foundation contact faces")
+    upstream = np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_upstream", "quad4_upstream")
+        if key in arrays
+    ])
+    downstream = np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_downstream", "quad4_downstream")
+        if key in arrays
+    ])
+    selected, maximum_depth = upstream_heel_depth_mask(
+        wall_faces,
+        arrays["nodes"],
+        upstream,
+        downstream,
+        depth,
+    )
+    if depth == 0.0:
+        selected_rows = np.empty(0, dtype=np.int64)
+    else:
+        selected_face_rows = np.flatnonzero(selected)
+        spring_pairs = np.asarray(
+            arrays["seg2_wall_foundation_springs"], dtype=np.int64
+        ).reshape(-1, 2)
+        spring_row_by_pair = {
+            (int(pair[0]), int(pair[1])): row
+            for row, pair in enumerate(spring_pairs)
+        }
+        mapped_rows = {
+            spring_row_by_pair[pair]
+            for face_row in selected_face_rows
+            for pair in zip(
+                wall_faces[face_row].tolist(),
+                master_faces[face_row].tolist(),
+            )
+            if pair in spring_row_by_pair
+        }
+        selected_node_pairs = {
+            tuple(map(int, pair))
+            for face_row in selected_face_rows
+            for pair in zip(
+                wall_faces[face_row].tolist(),
+                master_faces[face_row].tolist(),
+            )
+        }
+        if len(mapped_rows) != len(selected_node_pairs):
+            missing = sorted(
+                selected_node_pairs - set(spring_row_by_pair)
+            )
+            raise JointCaseError(
+                "Upstream heel selection cannot be mapped to base contact "
+                f"springs; {len(missing)} selected node pairs are missing"
+            )
+        selected_rows = np.asarray(
+            sorted(mapped_rows), dtype=np.int64
+        )
+
+    result = {key: np.asarray(value) for key, value in arrays.items()}
+    slave = wall_faces[selected]
+    master = master_faces[selected]
+    result["tri3_controlled_crack_wall"] = slave
+    result["tri3_controlled_crack_foundation"] = master
+    result["controlled_crack_contact_rows"] = selected_rows
+    result["heel_joint_contact_rows"] = selected_rows
+    result["controlled_crack_spring_rows"] = selected_rows
+    result["compact_interface_spring_groups"] = np.asarray(False)
+    result["controlled_crack_depth_m"] = np.asarray(depth)
+    result["controlled_crack_max_depth_m"] = np.asarray(maximum_depth)
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    if len(master):
+        first, second, third = (nodes[master[:, column]] for column in range(3))
+        cross = np.cross(second - first, third - first)
+        area = np.linalg.norm(cross, axis=1) / 2.0
+        if np.any(area <= 0.0):
+            raise JointCaseError("Controlled heel crack contains a zero-area face")
+        normals = -cross / (2.0 * area[:, None])
+        flip = normals[:, 2] < 0.0
+        normals[flip] *= -1.0
+    else:
+        normals = np.empty((0, 3), dtype=float)
+    pair_rows, pair_keys = [], {}
+    normal_rows = []
+    for slave_row, master_row, row_normal in zip(slave, master, normals):
+        for wall_node, foundation_node in zip(slave_row, master_row):
+            key = (int(wall_node), int(foundation_node))
+            if key not in pair_keys:
+                pair_keys[key] = len(pair_rows)
+                pair_rows.append(key)
+                normal_rows.append(row_normal)
+    result["controlled_crack_pairs"] = np.asarray(pair_rows, dtype=np.int64).reshape(-1, 2)
+    result["controlled_crack_pair_normals"] = np.asarray(
+        normal_rows, dtype=float
+    ).reshape(-1, 3)
+    result["tri3_heel_wall"] = result["tri3_controlled_crack_wall"]
+    result["tri3_heel_foundation"] = result["tri3_controlled_crack_foundation"]
+    result["heel_contact_pairs"] = result["controlled_crack_pairs"]
+    result["heel_contact_normals"] = result["controlled_crack_pair_normals"]
+    result["controlled_crack_pair_interfaces"] = np.full(
+        len(result["controlled_crack_pairs"]), "upstream_heel", dtype=object
+    )
+    result["controlled_crack_pair_interface_ids"] = np.ones(
+        len(result["controlled_crack_pairs"]), dtype=np.int64
+    )
+    result["controlled_crack_face_interfaces"] = np.full(
+        len(result["tri3_heel_wall"]), "upstream_heel", dtype=object
+    )
+    result["controlled_crack_face_interface_ids"] = np.ones(
+        len(result["tri3_heel_wall"]), dtype=np.int64
+    )
+    return result
+
+
+def vertical_crack_chainages(
+    center_chainage_m: float,
+    additional_count: int,
+    spacing_m: float,
+) -> np.ndarray:
+    """Requested center crack plus symmetric additional pairs."""
+    if (
+        isinstance(additional_count, bool)
+        or not isinstance(additional_count, (int, np.integer))
+        or int(additional_count) < 0
+        or int(additional_count) % 2
+    ):
+        raise JointCaseError(
+            "Vertical crack count must be an even nonnegative integer"
+        )
+    center = float(center_chainage_m)
+    spacing = float(spacing_m)
+    if not math.isfinite(center):
+        raise JointCaseError("Vertical crack chainage must be finite")
+    if int(additional_count) and (
+        not math.isfinite(spacing) or spacing <= 0.0
+    ):
+        raise JointCaseError(
+            "Vertical crack spacing must be positive when additional "
+            "cracks are configured"
+        )
+    if not math.isfinite(spacing) or spacing < 0.0:
+        raise JointCaseError("Vertical crack spacing must be nonnegative")
+    pairs = int(additional_count) // 2
+    offsets = np.arange(-pairs, pairs + 1, dtype=float) * spacing
+    return center + offsets
+
+
+def lattice_axis_values(
+    anchor: float,
+    spacing: float,
+    minimum: float,
+    maximum: float,
+) -> np.ndarray:
+    """Evenly spaced axis values from a fixed anchor through the domain."""
+    center = float(anchor)
+    step = float(spacing)
+    lower = float(minimum)
+    upper = float(maximum)
+    if not math.isfinite(center) or not math.isfinite(step):
+        raise JointCaseError("Lattice anchor and spacing must be finite")
+    if step <= 0.0:
+        raise JointCaseError("Downstream lattice spacing must be positive")
+    if not math.isfinite(lower) or not math.isfinite(upper) or lower > upper:
+        raise JointCaseError("Lattice bounds must be finite and ordered")
+    if center < lower - 1.0e-9 or center > upper + 1.0e-9:
+        raise JointCaseError("Lattice anchor must lie inside the wall extent")
+    negative = np.arange(
+        math.floor((center - lower) / step),
+        0,
+        -1,
+        dtype=float,
+    ) * -step
+    positive = np.arange(
+        0,
+        math.floor((upper - center) / step) + 1,
+        dtype=float,
+    ) * step
+    return center + np.concatenate([negative, positive])
+
+
+def downstream_wall_lattice_bounds(
+    arrays: dict,
+    *,
+    reference_radius_m: float = 80.0,
+) -> tuple[float, float, float, float]:
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    downstream = np.unique(np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_downstream", "quad4_downstream")
+        if key in arrays
+    ]))
+    wall_nodes = np.unique(np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in (
+            "hexa8_wall", "tetra4_wall", "hexa8_crest", "tetra4_crest"
+        )
+        if key in arrays and len(arrays[key])
+    ]))
+    if not len(downstream) or not len(wall_nodes):
+        raise JointCaseError(
+            "Downstream lattice needs downstream and wall mesh nodes"
+        )
+    chainage = float(reference_radius_m) * np.arctan2(
+        nodes[downstream, 0], nodes[downstream, 1]
+    )
+    elevation = nodes[wall_nodes, 2]
+    return (
+        float(chainage.min()),
+        float(chainage.max()),
+        float(elevation.min()),
+        float(elevation.max()),
+    )
+
+
+def _single_downstream_vertical_crack_faces(
+    arrays: dict,
+    chainage_m: float,
+    depth_m: float,
+    *,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    """Select native interior faces on the nearest exact radial wall station."""
+    from Aster.mixed_topology import mixed_interior_faces, mixed_facet_normals
+
+    requested_chainage = float(chainage_m)
+    depth = float(depth_m)
+    if not math.isfinite(requested_chainage):
+        raise JointCaseError("Vertical crack chainage must be finite")
+    if not math.isfinite(depth) or depth <= 0.0:
+        raise JointCaseError("Vertical crack depth must be positive and finite")
+
+    quads, quad_owners, triangles, tri_owners, unused = mixed_interior_faces(
+        arrays
+    )
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    planar_faces: list[tuple[str, np.ndarray, np.ndarray, float]] = []
+    for kind, faces, owners in (
+        ("quad", quads, quad_owners),
+        ("tri", triangles, tri_owners),
+    ):
+        if not len(faces):
+            continue
+        points = nodes[faces]
+        station = float(reference_radius_m) * np.arctan2(
+            points[..., 0], points[..., 1]
+        )
+        spread = np.ptp(station, axis=1)
+        planar = np.flatnonzero(spread <= 1.0e-6)
+        for row in planar:
+            planar_faces.append(
+                (
+                    kind,
+                    np.asarray(faces[row], dtype=np.int64),
+                    np.asarray(owners[row], dtype=np.int64),
+                    float(station[row].mean()),
+                )
+            )
+    if not planar_faces:
+        raise JointCaseError("The wall has no exact radial interior face planes")
+    planes = np.unique(
+        np.round(
+            np.asarray([row[3] for row in planar_faces], dtype=float),
+            6,
+        )
+    )
+    actual_chainage = float(planes[np.argmin(np.abs(planes - requested_chainage))])
+
+    downstream = np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_downstream", "quad4_downstream")
+        if key in arrays
+    ])
+    downstream_points = nodes[np.unique(downstream)]
+    downstream_station = (
+        float(reference_radius_m)
+        * np.arctan2(
+            downstream_points[:, 0],
+            downstream_points[:, 1],
+        )
+    )
+    station_downstream = downstream_points[
+        np.abs(downstream_station - actual_chainage) <= 1.0e-5
+    ]
+    if not len(station_downstream):
+        raise JointCaseError(
+            "The snapped vertical crack plane has no downstream wall edge"
+        )
+    downstream_radius = float(
+        np.median(np.linalg.norm(station_downstream[:, :2], axis=1))
+    )
+
+    selected_quads: list[np.ndarray] = []
+    selected_quad_owners: list[np.ndarray] = []
+    selected_tris: list[np.ndarray] = []
+    selected_tri_owners: list[np.ndarray] = []
+    for kind, face, owners, station in planar_faces:
+        if abs(station - actual_chainage) > 1.0e-5:
+            continue
+        radial = np.linalg.norm(nodes[face, :2], axis=1)
+        face_minimum_depth = float(radial.min() - downstream_radius)
+        if face_minimum_depth > depth + 1.0e-7:
+            continue
+        if kind == "quad":
+            selected_quads.append(face)
+            selected_quad_owners.append(owners)
+        else:
+            selected_tris.append(face)
+            selected_tri_owners.append(owners)
+    if not selected_quads and not selected_tris:
+        raise JointCaseError(
+            "Vertical crack depth selects no interior wall faces"
+        )
+
+    quad = np.asarray(selected_quads, dtype=np.int64).reshape(-1, 4)
+    tri = np.asarray(selected_tris, dtype=np.int64).reshape(-1, 3)
+    quad_owner = np.asarray(selected_quad_owners, dtype=np.int64).reshape(-1, 2)
+    tri_owner = np.asarray(selected_tri_owners, dtype=np.int64).reshape(-1, 2)
+    normals = np.concatenate([
+        mixed_facet_normals(nodes, quad)
+        if len(quad)
+        else np.empty((0, 3), dtype=float),
+        mixed_facet_normals(nodes, tri)
+        if len(tri)
+        else np.empty((0, 3), dtype=float),
+    ])
+    return {
+        "quads": quad,
+        "quad_owners": quad_owner,
+        "triangles": tri,
+        "triangle_owners": tri_owner,
+        "normals": normals,
+        "requested_chainage_m": requested_chainage,
+        "actual_chainage_m": actual_chainage,
+        "chainage_snap_m": actual_chainage - requested_chainage,
+        "depth_m": depth,
+        "maximum_contact_depth_m": float(
+            max(
+                np.linalg.norm(nodes[face, :2], axis=1).max()
+                - downstream_radius
+                for face in list(quad) + list(tri)
+            )
+        ),
+        "minimum_z_m": float(
+            min(
+                nodes[face, 2].min()
+                for face in list(quad) + list(tri)
+            )
+        ),
+        "maximum_z_m": float(
+            max(
+                nodes[face, 2].max()
+                for face in list(quad) + list(tri)
+            )
+        ),
+    }
+
+
+def _single_downstream_horizontal_crack_faces(
+    arrays: dict,
+    elevation_m: float,
+    radial_depth_m: float,
+    *,
+    reference_radius_m: float = 80.0,
+    reference_chainage_m: float = 97.0,
+    height_relative: bool = False,
+) -> dict:
+    """Select one nearest-elevation native face per downstream wall column."""
+    from Aster.mixed_topology import mixed_interior_faces, mixed_facet_normals
+
+    elevation = float(elevation_m)
+    depth = float(radial_depth_m)
+    if not math.isfinite(elevation):
+        raise JointCaseError("Horizontal crack elevation must be finite")
+    if not math.isfinite(depth) or depth <= 0.0:
+        raise JointCaseError(
+            "Horizontal crack radial depth must be positive and finite"
+        )
+
+    quads, quad_owners, triangles, triangle_owners, unused = (
+        mixed_interior_faces(arrays)
+    )
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    downstream = np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_downstream", "quad4_downstream")
+        if key in arrays
+    ])
+    downstream_points = nodes[np.unique(downstream)]
+    downstream_radius = float(
+        np.median(np.linalg.norm(downstream_points[:, :2], axis=1))
+    )
+
+    selected_quads: list[np.ndarray] = []
+    selected_quad_owners: list[np.ndarray] = []
+    selected_triangles: list[np.ndarray] = []
+    selected_triangle_owners: list[np.ndarray] = []
+    candidate_records: list[tuple[
+        str, np.ndarray, np.ndarray, np.ndarray, float
+    ]] = []
+
+    for kind, faces, owners in (
+        ("quad", quads, quad_owners),
+        ("tri", triangles, triangle_owners),
+    ):
+        if not len(faces):
+            continue
+        points = nodes[faces]
+        face_normals = mixed_facet_normals(nodes, faces)
+        chainage = (
+            float(reference_radius_m)
+            * np.arctan2(points[..., 0], points[..., 1])
+        ).mean(axis=1)
+        radial = np.linalg.norm(points[..., :2], axis=2)
+        horizontal = np.abs(face_normals[:, 2]) >= 0.75
+        eligible = (
+            horizontal
+            & (radial.min(axis=1) - downstream_radius <= depth + 1.0e-7)
+        )
+        for row in np.flatnonzero(eligible):
+            candidate_records.append((
+                kind,
+                np.asarray(faces[row], dtype=np.int64),
+                np.asarray(owners[row], dtype=np.int64),
+                np.asarray(face_normals[row], dtype=float),
+                float(points[row, :, 2].mean()),
+            ))
+    if not candidate_records:
+        raise JointCaseError(
+            "Horizontal crack limits select no native elevation interfaces"
+        )
+
+    columns: dict[tuple[float, float], list[tuple[
+        str, np.ndarray, np.ndarray, np.ndarray, float
+    ]]] = {}
+    for record in candidate_records:
+        face = record[1]
+        points = nodes[face]
+        centroid = points.mean(axis=0)
+        face_chainage = (
+            float(reference_radius_m)
+            * math.atan2(float(centroid[0]), float(centroid[1]))
+        )
+        radial_minimum = float(
+            np.linalg.norm(points[:, :2], axis=1).min()
+        )
+        key = (round(face_chainage, 5), round(radial_minimum, 5))
+        columns.setdefault(key, []).append(record)
+
+    chosen_rows: list[tuple[
+        str, np.ndarray, np.ndarray, np.ndarray, float
+    ]] = []
+    reference_height_fraction: float | None = None
+    if height_relative:
+        column_records = [
+            (
+                chainage,
+                sorted(
+                    records,
+                    key=lambda row: (
+                        row[4],
+                        tuple(sorted(map(int, row[1]))),
+                    ),
+                ),
+            )
+            for (chainage, unused_radial), records in columns.items()
+        ]
+        nearest_chainage = min(
+            (row[0] for row in column_records),
+            key=lambda value: abs(value - reference_chainage_m),
+        )
+        fractions = []
+        for chainage, records in column_records:
+            if abs(chainage - nearest_chainage) > 1.0e-5:
+                continue
+            chosen_position = min(
+                range(len(records)),
+                key=lambda index: (
+                    abs(records[index][4] - elevation),
+                    tuple(sorted(map(int, records[index][1]))),
+                ),
+            )
+            fractions.append(
+                chosen_position / (len(records) - 1)
+                if len(records) > 1
+                else 0.0
+            )
+        if not fractions:
+            raise JointCaseError(
+                "Height-relative crack reference has no native columns"
+            )
+        reference_height_fraction = float(np.median(fractions))
+        for unused_chainage, records in column_records:
+            chosen_position = int(round(
+                reference_height_fraction * (len(records) - 1)
+            ))
+            chosen_rows.append(records[chosen_position])
+    else:
+        for records in columns.values():
+            chosen_rows.append(min(
+                records,
+                key=lambda row: (
+                    abs(row[4] - elevation),
+                    tuple(sorted(map(int, row[1]))),
+                ),
+            ))
+
+    for chosen in chosen_rows:
+        kind, face, owners, normal, face_z = chosen
+        if kind == "quad":
+            selected_quads.append(face)
+            selected_quad_owners.append(owners)
+        else:
+            selected_triangles.append(face)
+            selected_triangle_owners.append(owners)
+
+    quad = np.asarray(selected_quads, dtype=np.int64).reshape(-1, 4)
+    triangle = np.asarray(selected_triangles, dtype=np.int64).reshape(-1, 3)
+    quad_normals = np.asarray([
+        normal
+        for kind, face, owners, normal, face_z in chosen_rows
+        if kind == "quad"
+    ], dtype=float).reshape(-1, 3)
+    triangle_normals = np.asarray([
+        normal
+        for kind, face, owners, normal, face_z in chosen_rows
+        if kind == "tri"
+    ], dtype=float).reshape(-1, 3)
+    selected_faces = list(quad) + list(triangle)
+    return {
+        "quads": quad,
+        "quad_owners": np.asarray(
+            selected_quad_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "triangles": triangle,
+        "triangle_owners": np.asarray(
+            selected_triangle_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "normals": np.vstack([quad_normals, triangle_normals])
+        if len(quad_normals) or len(triangle_normals)
+        else np.empty((0, 3), dtype=float),
+        "requested_elevation_m": elevation,
+        "height_relative": bool(height_relative),
+        "reference_chainage_m": float(reference_chainage_m),
+        "reference_height_fraction": reference_height_fraction,
+        "minimum_actual_elevation_m": float(
+            min(nodes[face, 2].min() for face in selected_faces)
+        ),
+        "maximum_actual_elevation_m": float(
+            max(nodes[face, 2].max() for face in selected_faces)
+        ),
+        "mean_actual_elevation_m": float(
+            np.mean([
+                nodes[face, 2].mean() for face in selected_faces
+            ])
+        ),
+        "maximum_contact_depth_m": float(
+            max(
+                np.linalg.norm(nodes[face, :2], axis=1).max()
+                - downstream_radius
+                for face in selected_faces
+            )
+        ),
+        "depth_m": depth,
+    }
+
+
+def downstream_vertical_crack_faces(
+    arrays: dict,
+    chainage_m: float,
+    depth_m: float,
+    additional_count: int = 0,
+    spacing_m: float = 0.0,
+    *,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    """Select all symmetric vertical crack planes, snapping each independently."""
+    requested = vertical_crack_chainages(
+        chainage_m,
+        additional_count,
+        spacing_m,
+    )
+    selections = [
+        _single_downstream_vertical_crack_faces(
+            arrays,
+            value,
+            depth_m,
+            reference_radius_m=reference_radius_m,
+        )
+        for value in requested
+    ]
+    actual = np.asarray(
+        [selection["actual_chainage_m"] for selection in selections],
+        dtype=float,
+    )
+    if len(np.unique(np.round(actual, 6))) != len(actual):
+        raise JointCaseError(
+            "Multiple requested vertical cracks snap to the same native "
+            "mesh interface"
+        )
+    quads, quad_owners, quad_planes = [], [], []
+    triangles, triangle_owners, triangle_planes = [], [], []
+    quad_normals, triangle_normals = [], []
+    for plane_index, selection in enumerate(selections):
+        quad = np.asarray(selection["quads"], dtype=np.int64)
+        tri = np.asarray(selection["triangles"], dtype=np.int64)
+        quad_count = len(quad)
+        quad_planes.extend([plane_index] * quad_count)
+        triangle_planes.extend([plane_index] * len(tri))
+        quad_normals.extend(selection["normals"][:quad_count])
+        triangle_normals.extend(selection["normals"][quad_count:])
+        if quad_count:
+            quads.extend(quad)
+            quad_owners.extend(selection["quad_owners"])
+        if len(tri):
+            triangles.extend(tri)
+            triangle_owners.extend(selection["triangle_owners"])
+    quad_faces = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    triangle_faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    return {
+        "quads": quad_faces,
+        "quad_owners": np.asarray(
+            quad_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "triangles": triangle_faces,
+        "triangle_owners": np.asarray(
+            triangle_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "normals": np.asarray(
+            quad_normals + triangle_normals, dtype=float
+        ).reshape(-1, 3),
+        "quad_plane_indices": np.asarray(
+            quad_planes, dtype=np.int64
+        ),
+        "triangle_plane_indices": np.asarray(
+            triangle_planes, dtype=np.int64
+        ),
+        "requested_chainages_m": requested,
+        "actual_chainages_m": actual,
+        "chainage_snaps_m": np.asarray([
+            selection["chainage_snap_m"] for selection in selections
+        ], dtype=float),
+        "requested_chainage_m": float(chainage_m),
+        "additional_count": int(additional_count),
+        "spacing_m": float(spacing_m),
+        "actual_chainage_m": float(
+            actual[len(actual) // 2]
+        ),
+        "chainage_snap_m": float(
+            selections[len(selections) // 2]["chainage_snap_m"]
+        ),
+        "depth_m": float(depth_m),
+        "maximum_contact_depth_m": float(max(
+            selection["maximum_contact_depth_m"]
+            for selection in selections
+        )),
+        "minimum_z_m": float(min(
+            selection["minimum_z_m"] for selection in selections
+        )),
+        "maximum_z_m": float(max(
+            selection["maximum_z_m"] for selection in selections
+        )),
+        "native_face_counts": np.asarray([
+            len(selection["quads"]) + len(selection["triangles"])
+            for selection in selections
+        ], dtype=np.int64),
+    }
+
+
+def _deduplicate_facet_rows(
+    faces: np.ndarray,
+    owners: np.ndarray,
+    line_indices: np.ndarray,
+    normals: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    width = faces.shape[1]
+    retained: list[int] = []
+    seen: set[tuple[int, ...]] = set()
+    for row, face in enumerate(faces):
+        key = tuple(sorted(map(int, face)))
+        if key in seen:
+            continue
+        seen.add(key)
+        retained.append(row)
+    indexes = np.asarray(retained, dtype=np.int64)
+    return (
+        faces[indexes].reshape(-1, width),
+        owners[indexes].reshape(-1, 2),
+        line_indices[indexes],
+        normals[indexes].reshape(-1, 3),
+    )
+
+
+def downstream_z_contour_crack_faces(
+    arrays: dict,
+    elevation_m: float,
+    radial_depth_m: float,
+    *,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    selected = _single_downstream_horizontal_crack_faces(
+        arrays,
+        elevation_m,
+        radial_depth_m,
+        reference_radius_m=reference_radius_m,
+        reference_chainage_m=97.0,
+        height_relative=True,
+    )
+    face_count = len(selected["quads"]) + len(selected["triangles"])
+    return {
+        **selected,
+        "quad_line_indices": np.zeros(
+            len(selected["quads"]), dtype=np.int64
+        ),
+        "triangle_line_indices": np.zeros(
+            len(selected["triangles"]), dtype=np.int64
+        ),
+        "line_orientations": np.asarray(["z_contour"], dtype=object),
+        "line_indices_within_orientation": np.asarray([0], dtype=np.int64),
+        "requested_chainages_m": np.empty(0, dtype=float),
+        "actual_chainages_m": np.empty(0, dtype=float),
+        "requested_chainage_m": 97.0,
+        "actual_chainage_m": 97.0,
+        "chainage_snaps_m": np.empty(0, dtype=float),
+        "chainage_snap_m": 0.0,
+        "requested_elevations_m": np.asarray(
+            [float(elevation_m)], dtype=float
+        ),
+        "minimum_actual_elevations_m": np.asarray(
+            [selected["minimum_actual_elevation_m"]], dtype=float
+        ),
+        "maximum_actual_elevations_m": np.asarray(
+            [selected["maximum_actual_elevation_m"]], dtype=float
+        ),
+        "mean_actual_elevations_m": np.asarray(
+            [selected["mean_actual_elevation_m"]], dtype=float
+        ),
+        "minimum_z_m": float(selected["minimum_actual_elevation_m"]),
+        "maximum_z_m": float(selected["maximum_actual_elevation_m"]),
+        "native_face_counts": np.asarray([face_count], dtype=np.int64),
+        "spacing_m": 0.0,
+        "additional_count": 0,
+        "z_contour": True,
+        "height_relative": True,
+        "reference_height_fraction": selected[
+            "reference_height_fraction"
+        ],
+    }
+
+
+def downstream_wall_lattice_faces(
+    arrays: dict,
+    depth_m: float,
+    spacing_m: float,
+    *,
+    chainage_anchor_m: float = 97.0,
+    elevation_anchor_m: float = -20.0,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    """Select vertical and horizontal lines through the full downstream wall."""
+    minimum_chainage, maximum_chainage, minimum_z, maximum_z = (
+        downstream_wall_lattice_bounds(
+            arrays,
+            reference_radius_m=reference_radius_m,
+        )
+    )
+    requested_chainages = lattice_axis_values(
+        chainage_anchor_m,
+        spacing_m,
+        minimum_chainage,
+        maximum_chainage,
+    )
+    requested_elevations = lattice_axis_values(
+        elevation_anchor_m,
+        spacing_m,
+        minimum_z,
+        maximum_z,
+    )
+    vertical_selections = [
+        _single_downstream_vertical_crack_faces(
+            arrays,
+            value,
+            depth_m,
+            reference_radius_m=reference_radius_m,
+        )
+        for value in requested_chainages
+    ]
+    actual_chainages = np.asarray(
+        [value["actual_chainage_m"] for value in vertical_selections],
+        dtype=float,
+    )
+    if len(np.unique(np.round(actual_chainages, 6))) != len(actual_chainages):
+        raise JointCaseError(
+            "Multiple downstream lattice chainages snap to the same native "
+            "mesh interface"
+        )
+    horizontal_selections = [
+        _single_downstream_horizontal_crack_faces(
+            arrays,
+            value,
+            depth_m,
+            reference_radius_m=reference_radius_m,
+        )
+        for value in requested_elevations
+    ]
+
+    selections = [
+        *vertical_selections,
+        *horizontal_selections,
+    ]
+    orientations = [
+        *(("vertical", index) for index in range(len(vertical_selections))),
+        *(("horizontal", index) for index in range(len(horizontal_selections))),
+    ]
+    quads, quad_owners, quad_lines = [], [], []
+    triangles, triangle_owners, triangle_lines = [], [], []
+    quad_normals, triangle_normals = [], []
+    for line_index, (selection, unused_orientation) in enumerate(
+        zip(selections, orientations)
+    ):
+        quad = np.asarray(selection["quads"], dtype=np.int64)
+        tri = np.asarray(selection["triangles"], dtype=np.int64)
+        quad_count = len(quad)
+        quad_lines.extend([line_index] * quad_count)
+        triangle_lines.extend([line_index] * len(tri))
+        quad_normals.extend(selection["normals"][:quad_count])
+        triangle_normals.extend(selection["normals"][quad_count:])
+        if quad_count:
+            quads.extend(quad)
+            quad_owners.extend(selection["quad_owners"])
+        if len(tri):
+            triangles.extend(tri)
+            triangle_owners.extend(selection["triangle_owners"])
+    quad_result = _deduplicate_facet_rows(
+        np.asarray(quads, dtype=np.int64).reshape(-1, 4),
+        np.asarray(quad_owners, dtype=np.int64).reshape(-1, 2),
+        np.asarray(quad_lines, dtype=np.int64),
+        np.asarray(quad_normals, dtype=float).reshape(-1, 3),
+    )
+    triangle_result = _deduplicate_facet_rows(
+        np.asarray(triangles, dtype=np.int64).reshape(-1, 3),
+        np.asarray(triangle_owners, dtype=np.int64).reshape(-1, 2),
+        np.asarray(triangle_lines, dtype=np.int64),
+        np.asarray(triangle_normals, dtype=float).reshape(-1, 3),
+    )
+    native_face_counts = np.zeros(len(selections), dtype=np.int64)
+    for face_lines in (quad_result[2], triangle_result[2]):
+        native_face_counts += np.bincount(
+            face_lines, minlength=len(selections)
+        )
+    return {
+        "quads": quad_result[0],
+        "quad_owners": quad_result[1],
+        "triangles": triangle_result[0],
+        "triangle_owners": triangle_result[1],
+        "normals": np.asarray(
+            [*quad_result[3], *triangle_result[3]], dtype=float
+        ).reshape(-1, 3),
+        "quad_line_indices": quad_result[2],
+        "triangle_line_indices": triangle_result[2],
+        "line_orientations": np.asarray([
+            orientation for orientation, unused in orientations
+        ], dtype=object),
+        "line_indices_within_orientation": np.asarray([
+            index for unused, index in orientations
+        ], dtype=np.int64),
+        "requested_chainages_m": requested_chainages,
+        "actual_chainages_m": actual_chainages,
+        "requested_chainage_m": float(chainage_anchor_m),
+        "actual_chainage_m": float(
+            actual_chainages[len(actual_chainages) // 2]
+        ),
+        "chainage_snaps_m": np.asarray([
+            selection["chainage_snap_m"]
+            for selection in vertical_selections
+        ], dtype=float),
+        "chainage_snap_m": float(
+            vertical_selections[
+                len(vertical_selections) // 2
+            ]["chainage_snap_m"]
+        ),
+        "requested_elevations_m": requested_elevations,
+        "minimum_actual_elevations_m": np.asarray([
+            selection["minimum_actual_elevation_m"]
+            for selection in horizontal_selections
+        ], dtype=float),
+        "maximum_actual_elevations_m": np.asarray([
+            selection["maximum_actual_elevation_m"]
+            for selection in horizontal_selections
+        ], dtype=float),
+        "mean_actual_elevations_m": np.asarray([
+            selection["mean_actual_elevation_m"]
+            for selection in horizontal_selections
+        ], dtype=float),
+        "native_face_counts": native_face_counts,
+        "spacing_m": float(spacing_m),
+        "additional_count": 0,
+        "depth_m": float(depth_m),
+        "maximum_contact_depth_m": float(max(
+            selection["maximum_contact_depth_m"]
+            for selection in selections
+        )),
+        "minimum_chainage_m": minimum_chainage,
+        "maximum_chainage_m": maximum_chainage,
+        "minimum_z_m": minimum_z,
+        "maximum_z_m": maximum_z,
+    }
+
+
+def downstream_wall_all_element_faces(
+    arrays: dict,
+    depth_m: float,
+) -> dict:
+    """Select every interior wall facet reached from the downstream face."""
+    from Aster.mixed_topology import mixed_interior_faces, mixed_facet_normals
+
+    depth = float(depth_m)
+    if not math.isfinite(depth) or depth <= 0.0:
+        raise JointCaseError(
+            "All-edge downstream cracking requires positive radial depth"
+        )
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    downstream = np.unique(np.concatenate([
+        np.asarray(arrays[key], dtype=np.int64).ravel()
+        for key in ("tri3_downstream", "quad4_downstream")
+        if key in arrays
+    ]))
+    downstream_radius = float(
+        np.median(np.linalg.norm(nodes[downstream, :2], axis=1))
+    )
+    quads, quad_owners, triangles, triangle_owners, unused = (
+        mixed_interior_faces(arrays)
+    )
+    selected_quads, selected_quad_owners = [], []
+    selected_triangles, selected_triangle_owners = [], []
+    for faces, owners, quad_kind in (
+        (quads, quad_owners, True),
+        (triangles, triangle_owners, False),
+    ):
+        if not len(faces):
+            continue
+        radial = np.linalg.norm(nodes[faces, :2], axis=2)
+        # A face belongs to the strip when it lies in, or crosses, its
+        # downstream boundary at the configured depth.
+        selected = radial.min(axis=1) - downstream_radius <= depth + 1.0e-7
+        rows = np.asarray(faces, dtype=np.int64)[selected]
+        owner_rows = np.asarray(owners, dtype=np.int64)[selected]
+        if quad_kind:
+            selected_quads = rows
+            selected_quad_owners = owner_rows
+        else:
+            selected_triangles = rows
+            selected_triangle_owners = owner_rows
+    quad = np.asarray(selected_quads, dtype=np.int64).reshape(-1, 4)
+    triangle = np.asarray(selected_triangles, dtype=np.int64).reshape(-1, 3)
+    normals = np.vstack([
+        mixed_facet_normals(nodes, quad)
+        if len(quad)
+        else np.empty((0, 3), dtype=float),
+        mixed_facet_normals(nodes, triangle)
+        if len(triangle)
+        else np.empty((0, 3), dtype=float),
+    ])
+    all_faces = list(quad) + list(triangle)
+    if not all_faces:
+        raise JointCaseError(
+            "All-edge cracking selects no interior wall element interfaces"
+        )
+    return {
+        "quads": quad,
+        "quad_owners": np.asarray(
+            selected_quad_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "triangles": triangle,
+        "triangle_owners": np.asarray(
+            selected_triangle_owners, dtype=np.int64
+        ).reshape(-1, 2),
+        "normals": normals,
+        "quad_line_indices": np.zeros(len(quad), dtype=np.int64),
+        "triangle_line_indices": np.zeros(len(triangle), dtype=np.int64),
+        "line_orientations": np.asarray(["all_edges"], dtype=object),
+        "line_indices_within_orientation": np.asarray([0], dtype=np.int64),
+        "requested_chainages_m": np.empty(0, dtype=float),
+        "actual_chainages_m": np.empty(0, dtype=float),
+        "requested_chainage_m": 97.0,
+        "actual_chainage_m": 97.0,
+        "chainage_snaps_m": np.empty(0, dtype=float),
+        "chainage_snap_m": 0.0,
+        "requested_elevations_m": np.empty(0, dtype=float),
+        "minimum_actual_elevations_m": np.empty(0, dtype=float),
+        "maximum_actual_elevations_m": np.empty(0, dtype=float),
+        "mean_actual_elevations_m": np.empty(0, dtype=float),
+        "native_face_counts": np.asarray(
+            [len(quad) + len(triangle)], dtype=np.int64
+        ),
+        "spacing_m": 0.0,
+        "additional_count": 0,
+        "depth_m": depth,
+        "maximum_contact_depth_m": float(max(
+            np.linalg.norm(nodes[face, :2], axis=1).max()
+            - downstream_radius
+            for face in all_faces
+        )),
+        "minimum_z_m": float(min(
+            nodes[face, 2].min() for face in all_faces
+        )),
+        "maximum_z_m": float(max(
+            nodes[face, 2].max() for face in all_faces
+        )),
+        "all_edges": True,
+    }
+
+
+def with_vertical_downstream_crack(
+    arrays: dict,
+    chainage_m: float,
+    depth_m: float,
+    *,
+    youngs_modulus_pa: float,
+    poisson_ratio: float,
+    element_size_m: float,
+    prescribed_opening_m: float,
+    additional_count: int = 0,
+    spacing_m: float = 0.0,
+    lattice_enabled: bool = False,
+    all_edges_enabled: bool = False,
+    z_contour_enabled: bool = False,
+    elevation_m: float = -20.0,
+    elevation_anchor_m: float = -20.0,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    """Split and weakly reconnect a downstream-starting vertical wall crack."""
+    from Aster.automatic_cohesive import (
+        integrate_joint_faces,
+        relieve_neighbourhoods,
+        split_for_joints,
+    )
+
+    selected = (
+        downstream_wall_all_element_faces(arrays, depth_m)
+        if all_edges_enabled
+        else
+        downstream_z_contour_crack_faces(
+            arrays,
+            elevation_m,
+            depth_m,
+            reference_radius_m=reference_radius_m,
+        )
+        if z_contour_enabled
+        else
+        downstream_wall_lattice_faces(
+            arrays,
+            depth_m,
+            spacing_m,
+            chainage_anchor_m=chainage_m,
+            elevation_anchor_m=elevation_anchor_m,
+            reference_radius_m=reference_radius_m,
+        )
+        if lattice_enabled
+        else downstream_vertical_crack_faces(
+            arrays,
+            chainage_m,
+            depth_m,
+            additional_count,
+            spacing_m,
+            reference_radius_m=reference_radius_m,
+        )
+    )
+    existing_pairs = np.asarray(
+        arrays.get(
+            "heel_contact_pairs",
+            np.empty((0, 2), dtype=np.int64),
+        ),
+        dtype=np.int64,
+    ).reshape(-1, 2)
+    existing_normals = np.asarray(
+        arrays.get(
+            "heel_contact_normals",
+            np.empty((0, 3), dtype=float),
+        ),
+        dtype=float,
+    ).reshape(-1, 3)
+    existing_normal_by_source = {
+        int(pair[0]): normal
+        for pair, normal in zip(existing_pairs, existing_normals)
+    }
+    existing_wall_faces = np.asarray(
+        arrays.get(
+            "tri3_heel_wall",
+            np.empty((0, 3), dtype=np.int64),
+        ),
+        dtype=np.int64,
+    ).reshape(-1, 3)
+    existing_foundation_faces = np.asarray(
+        arrays.get(
+            "tri3_heel_foundation",
+            np.empty((0, 3), dtype=np.int64),
+        ),
+        dtype=np.int64,
+    ).reshape(-1, 3)
+    existing_selected_rows = set(
+        np.asarray(
+            arrays.get(
+                "controlled_crack_spring_rows",
+                np.empty(0, dtype=np.int64),
+            ),
+            dtype=np.int64,
+        ).tolist()
+    )
+    split = split_for_joints(
+        arrays,
+        {"quad": selected["quads"], "tri": selected["triangles"]},
+    )
+    integrate_joint_faces(split)
+    relieve_neighbourhoods(
+        split,
+        loaded_tri_keys=(
+            "tri3_upstream",
+            "tri3_downstream",
+            "tri3_crest",
+        ),
+    )
+    split_arrays = split["arrays"]
+    quad_joints = np.asarray(
+        split.get("quad_joints", np.empty((0, 8), dtype=np.int64)),
+        dtype=np.int64,
+    ).reshape(-1, 8)
+    tri_joints = np.asarray(
+        split.get("tri_joints", np.empty((0, 6), dtype=np.int64)),
+        dtype=np.int64,
+    ).reshape(-1, 6)
+    if not len(quad_joints) and not len(tri_joints):
+        raise JointCaseError("Vertical crack split produced no paired faces")
+
+    old_nodes = np.asarray(arrays["nodes"], dtype=float)
+    old_to_copies: dict[int, np.ndarray] = {}
+    source_ids = np.asarray(split_arrays["source_node_ids"], dtype=np.int64)
+    selected_source_nodes = np.concatenate([
+        selected["quads"].ravel(),
+        selected["triangles"].ravel(),
+    ])
+    for source in np.unique(selected_source_nodes):
+        copies = np.flatnonzero(source_ids == int(source) + 1)
+        if len(copies):
+            old_to_copies[int(source)] = copies
+    opening_base_pairs: list[tuple[int, int]] = []
+    opening_base_normals: list[np.ndarray] = []
+    wall_copy_for_base_pair: dict[tuple[int, int], int] = {}
+    for pair, normal in zip(existing_pairs, existing_normals):
+        for wall_copy in old_to_copies.get(
+            int(pair[0]), np.asarray([pair[0]], dtype=np.int64)
+        ):
+            opening_base_pairs.append((int(wall_copy), int(pair[1])))
+            opening_base_normals.append(np.asarray(normal, dtype=float))
+            wall_copy_for_base_pair[(int(pair[0]), int(pair[1]))] = int(wall_copy)
+
+    original_pairs = np.asarray(
+        split_arrays["seg2_wall_foundation_springs"], dtype=np.int64
+    )
+    original_areas = np.asarray(
+        split_arrays["wall_foundation_tributary_area_m2"], dtype=float
+    )
+    original_stiffness = np.asarray(
+        split_arrays["interface_stiffness_n_per_m"], dtype=float
+    )
+    original_names = np.asarray(split_arrays["interface_names"])
+    rebuilt_pairs, rebuilt_areas, rebuilt_stiffness, rebuilt_names = (
+        [],
+        [],
+        [],
+        [],
+    )
+    selected_rows: list[int] = []
+    selected_pairs: list[tuple[int, int]] = []
+    selected_normals: list[np.ndarray] = []
+    for original_row, (pair, area, stiffness, name) in enumerate(zip(
+        original_pairs, original_areas, original_stiffness, original_names
+    )):
+        wall_copies = old_to_copies.get(int(pair[0]), np.asarray([pair[0]]))
+        if len(wall_copies) == 1:
+            rebuilt_pairs.append(np.asarray(pair, dtype=np.int64))
+            rebuilt_areas.append(float(area))
+            rebuilt_stiffness.append(np.asarray(stiffness, dtype=float))
+            rebuilt_names.append(str(name))
+            if original_row in existing_selected_rows:
+                source_normal = existing_normal_by_source.get(
+                    int(pair[0]),
+                    np.asarray([0.0, 0.0, 1.0], dtype=float),
+                )
+                selected_rows.append(len(rebuilt_pairs) - 1)
+                selected_pairs.append(tuple(map(int, pair)))
+                selected_normals.append(np.asarray(source_normal, dtype=float))
+            continue
+        for wall_copy in wall_copies:
+            rebuilt_pair = np.asarray(
+                [int(wall_copy), int(pair[1])], dtype=np.int64
+            )
+            rebuilt_pairs.append(rebuilt_pair)
+            rebuilt_areas.append(float(area) / len(wall_copies))
+            rebuilt_stiffness.append(
+                np.asarray(stiffness, dtype=float) / len(wall_copies)
+            )
+            rebuilt_names.append(str(name))
+            if original_row in existing_selected_rows:
+                source_normal = existing_normal_by_source.get(
+                    int(pair[0]),
+                    np.asarray([0.0, 0.0, 1.0], dtype=float),
+                )
+                selected_rows.append(len(rebuilt_pairs) - 1)
+                selected_pairs.append(tuple(map(int, rebuilt_pair)))
+                selected_normals.append(np.asarray(source_normal, dtype=float))
+
+    pairs: list[tuple[int, int]] = []
+    pair_normals: list[np.ndarray] = []
+    pair_areas: dict[tuple[int, int], float] = {}
+    first_faces: list[np.ndarray] = []
+    second_faces: list[np.ndarray] = []
+    normal_values = np.asarray(selected["normals"], dtype=float)
+    face_plane_indices = np.concatenate([
+        np.asarray(
+            selected.get(
+                "quad_line_indices",
+                selected.get("quad_plane_indices", ())
+            ),
+            dtype=np.int64,
+        ),
+        np.asarray(
+            selected.get(
+                "triangle_line_indices",
+                selected.get("triangle_plane_indices", ())
+            ),
+            dtype=np.int64,
+        ),
+    ])
+    node_normals: dict[int, np.ndarray] = {}
+    pair_plane_indices: dict[tuple[int, int], int] = {}
+    selected_row = 0
+    for face_row, joint in enumerate(
+        list(quad_joints) + list(tri_joints)
+    ):
+        width = 4 if face_row < len(quad_joints) else 3
+        first = np.asarray(joint[:width], dtype=np.int64)
+        second = np.asarray(joint[width:], dtype=np.int64)
+        first_faces.append(first)
+        second_faces.append(second)
+        area = (
+            0.5
+            * (
+                np.linalg.norm(
+                    np.cross(
+                        split_arrays["nodes"][first[1]]
+                        - split_arrays["nodes"][first[0]],
+                        split_arrays["nodes"][first[2]]
+                        - split_arrays["nodes"][first[0]],
+                    )
+                )
+                + (
+                    np.linalg.norm(
+                        np.cross(
+                            split_arrays["nodes"][first[2]]
+                            - split_arrays["nodes"][first[0]],
+                            split_arrays["nodes"][first[3]]
+                            - split_arrays["nodes"][first[0]],
+                        )
+                    )
+                    if width == 4
+                    else 0.0
+                )
+            )
+        )
+        normal = normal_values[face_row]
+        plane_index = int(face_plane_indices[face_row])
+        for node_pair in zip(first, second):
+            key = tuple(map(int, node_pair))
+            pair_areas[key] = pair_areas.get(key, 0.0) + float(area) / width
+            node_normals.setdefault(key[0], np.asarray(normal, dtype=float))
+            pair_plane_indices[key] = plane_index
+        selected_row += 1
+
+    for key in sorted(pair_areas):
+        pairs.append(key)
+        pair_normals.append(node_normals[key[0]])
+        selected_pairs.append(key)
+        selected_normals.append(np.asarray(node_normals[key[0]], dtype=float))
+
+    tip_max_stiffness = max(
+        np.asarray(rebuilt_stiffness, dtype=float).max(initial=1.0),
+        1.0,
+    )
+    for original, copy in np.asarray(
+        split_arrays.get("tie_node_pairs", np.empty((0, 2), dtype=np.int64)),
+        dtype=np.int64,
+    ):
+        rebuilt_pairs.append(np.asarray([original, copy], dtype=np.int64))
+        rebuilt_areas.append(0.0)
+        rebuilt_stiffness.append(np.full(3, tip_max_stiffness, dtype=float))
+        rebuilt_names.append("vertical_crack_tip_tie")
+
+    split_arrays["nodes"] = np.asarray(split_arrays["nodes"], dtype=float).copy()
+    split_arrays["seg2_wall_foundation_springs"] = np.asarray(
+        rebuilt_pairs, dtype=np.int64
+    )
+    split_arrays["wall_foundation_tributary_area_m2"] = np.asarray(
+        rebuilt_areas, dtype=float
+    )
+    split_arrays["interface_stiffness_n_per_m"] = np.asarray(
+        rebuilt_stiffness, dtype=float
+    )
+    split_arrays["interface_names"] = np.asarray(
+        rebuilt_names, dtype=object
+    )
+    split_arrays["controlled_crack_spring_rows"] = np.asarray(
+        selected_rows, dtype=np.int64
+    )
+    split_arrays["controlled_crack_contact_rows"] = np.asarray(
+        selected_rows, dtype=np.int64
+    )
+    split_arrays["compact_interface_spring_groups"] = np.asarray(False)
+
+    triangle_first, triangle_second = [], []
+    for face_index, (first, second) in enumerate(
+        zip(first_faces, second_faces)
+    ):
+        if len(first) == 4:
+            indexes = ((0, 1, 2), (0, 2, 3))
+        else:
+            indexes = ((0, 1, 2),)
+        for triangle_indexes in indexes:
+            triangle_first.append(first[list(triangle_indexes)])
+            triangle_second.append(second[list(triangle_indexes)])
+    remapped_existing_wall_faces = np.empty_like(existing_wall_faces)
+    for row, (wall_face, foundation_face) in enumerate(zip(
+        existing_wall_faces, existing_foundation_faces
+    )):
+        for column, (wall_node, foundation_node) in enumerate(zip(
+            wall_face, foundation_face
+        )):
+            remapped_existing_wall_faces[row, column] = (
+                wall_copy_for_base_pair.get(
+                    (int(wall_node), int(foundation_node)),
+                    int(wall_node),
+                )
+            )
+    split_arrays["tri3_controlled_crack_display_wall"] = np.vstack([
+        remapped_existing_wall_faces,
+        np.asarray(triangle_first, dtype=np.int64).reshape(-1, 3),
+    ])
+    split_arrays["tri3_controlled_crack_display_foundation"] = np.vstack([
+        existing_foundation_faces,
+        np.asarray(triangle_second, dtype=np.int64).reshape(-1, 3),
+    ])
+    split_arrays["tri3_heel_wall"] = remapped_existing_wall_faces
+    split_arrays["tri3_heel_foundation"] = existing_foundation_faces
+    split_arrays["heel_contact_pairs"] = np.asarray(
+        opening_base_pairs + pairs, dtype=np.int64
+    ).reshape(-1, 2)
+    split_arrays["heel_contact_normals"] = np.asarray(
+        opening_base_normals + pair_normals, dtype=float
+    ).reshape(-1, 3)
+    line_sources = (
+        list(zip(
+            selected.get("line_orientations", ()),
+            selected.get("line_indices_within_orientation", ()),
+        ))
+        if lattice_enabled or z_contour_enabled or all_edges_enabled
+        else [
+            ("vertical", int(index))
+            for index in range(
+                len(selected.get("actual_chainages_m", ()))
+            )
+        ]
+    )
+    line_names = np.asarray([
+        (
+            f"downstream_{orientation}_{line_index + 1}"
+            if lattice_enabled or z_contour_enabled or all_edges_enabled
+            else f"vertical_downstream_{line_index + 2}"
+        )
+        for orientation, line_index in line_sources
+    ], dtype=object)
+    split_arrays["controlled_crack_pair_interfaces"] = np.asarray(
+        [
+            *("upstream_heel" for _ in opening_base_pairs),
+            *(
+                str(line_names[pair_plane_indices[pair]])
+                for pair in pairs
+            ),
+        ],
+        dtype=object,
+    )
+    split_arrays["controlled_crack_pair_interface_ids"] = np.asarray(
+        [
+            *(1 for _ in opening_base_pairs),
+            *(2 + pair_plane_indices[pair] for pair in pairs),
+        ],
+        dtype=np.int64,
+    )
+    face_interface_ids = []
+    for face_row, first in enumerate(first_faces):
+        face_interface_ids.extend(
+            [2 + int(face_plane_indices[face_row])]
+            * (2 if len(first) == 4 else 1)
+        )
+    split_arrays["controlled_crack_face_interfaces"] = np.asarray(
+        [
+            *(str(value) for value in arrays.get(
+                "controlled_crack_face_interfaces",
+                np.full(len(existing_wall_faces), "upstream_heel", dtype=object),
+            )),
+            *(
+                str(line_names[interface_id - 2])
+                for interface_id in face_interface_ids
+            ),
+        ],
+        dtype=object,
+    )
+    split_arrays["controlled_crack_face_interface_ids"] = np.asarray(
+        [
+            *(int(value) for value in arrays.get(
+                "controlled_crack_face_interface_ids",
+                np.ones(len(existing_wall_faces), dtype=np.int64),
+            )),
+            *face_interface_ids,
+        ],
+        dtype=np.int64,
+    )
+    split_arrays["controlled_crack_face_stress_pa"] = np.empty(0, dtype=float)
+    split_arrays["controlled_crack_all_edges_enabled"] = np.asarray(
+        all_edges_enabled
+    )
+    split_arrays["controlled_crack_z_contour_enabled"] = np.asarray(
+        z_contour_enabled
+    )
+    if z_contour_enabled:
+        split_arrays["controlled_crack_reference_height_fraction"] = (
+            np.asarray(selected["reference_height_fraction"], dtype=float)
+        )
+    split_arrays["controlled_crack_unilateral_joints"] = np.asarray(True)
+    split_arrays["controlled_crack_omit_redundant_bedrock_faces"] = (
+        np.asarray(True)
+    )
+    split_arrays["controlled_crack_neighbourhood_relief_copies"] = np.asarray(
+        split.get("relief_copies", 0)
+    )
+    split_arrays["controlled_crack_joint_cell_count"] = np.asarray(
+        len(split_arrays.get("hexa8_joints", ()))
+        + len(split_arrays.get("penta6_joints", ()))
+    )
+    split_arrays["controlled_crack_depth_m"] = np.asarray(depth_m)
+    split_arrays["controlled_crack_chainage_m"] = np.asarray(
+        selected["actual_chainage_m"]
+    )
+    if "requested_chainages_m" in selected:
+        split_arrays["controlled_crack_requested_chainages_m"] = np.asarray(
+            selected["requested_chainages_m"], dtype=float
+        )
+        split_arrays["controlled_crack_actual_chainages_m"] = np.asarray(
+            selected["actual_chainages_m"], dtype=float
+        )
+        split_arrays["controlled_crack_chainage_snaps_m"] = np.asarray(
+            selected["chainage_snaps_m"], dtype=float
+        )
+    if "requested_elevations_m" in selected:
+        split_arrays["controlled_crack_requested_elevations_m"] = np.asarray(
+            selected["requested_elevations_m"], dtype=float
+        )
+        split_arrays["controlled_crack_actual_minimum_elevations_m"] = (
+            np.asarray(selected["minimum_actual_elevations_m"], dtype=float)
+        )
+        split_arrays["controlled_crack_actual_maximum_elevations_m"] = (
+            np.asarray(selected["maximum_actual_elevations_m"], dtype=float)
+        )
+        split_arrays["controlled_crack_actual_mean_elevations_m"] = (
+            np.asarray(selected["mean_actual_elevations_m"], dtype=float)
+        )
+        split_arrays["controlled_crack_line_orientations"] = np.asarray(
+            selected["line_orientations"], dtype=object
+        )
+        split_arrays["controlled_crack_line_indices"] = np.asarray(
+            selected["line_indices_within_orientation"], dtype=np.int64
+        )
+    split_arrays["controlled_crack_lattice_enabled"] = np.asarray(
+        lattice_enabled
+    )
+    split_arrays["controlled_crack_native_face_counts"] = np.asarray(
+        selected["native_face_counts"], dtype=np.int64
+    )
+    split_arrays["controlled_crack_additional_count"] = np.asarray(
+        selected["additional_count"], dtype=np.int64
+    )
+    split_arrays["controlled_crack_spacing_m"] = np.asarray(
+        selected["spacing_m"], dtype=float
+    )
+    split_arrays["controlled_crack_requested_chainage_m"] = np.asarray(
+        selected["requested_chainage_m"]
+    )
+    split_arrays["controlled_crack_chainage_snap_m"] = np.asarray(
+        selected["chainage_snap_m"]
+    )
+    split_arrays["controlled_crack_max_depth_m"] = np.asarray(
+        selected["maximum_contact_depth_m"]
+    )
+    split_arrays["controlled_crack_minimum_z_m"] = np.asarray(
+        selected["minimum_z_m"]
+    )
+    split_arrays["controlled_crack_maximum_z_m"] = np.asarray(
+        selected["maximum_z_m"]
+    )
+    split_arrays["controlled_crack_face_count"] = np.asarray(
+        len(selected["quads"]) + len(selected["triangles"]),
+        dtype=np.int64,
+    )
+    volume_blocks = [
+        np.asarray(split_arrays[key], dtype=np.int64)
+        for key in (
+            "hexa8_wall", "tetra4_wall", "hexa8_crest", "tetra4_crest"
+        )
+        if key in split_arrays and len(split_arrays[key])
+    ]
+    incident: dict[int, list[int]] = {}
+    volume_cells: list[np.ndarray] = []
+    for block in volume_blocks:
+        for cell in block:
+            cell_row = np.asarray(cell, dtype=np.int64)
+            cell_id = len(volume_cells)
+            volume_cells.append(cell_row)
+            for node in np.unique(cell_row):
+                incident.setdefault(int(node), []).append(cell_id)
+    volume_points = np.asarray(split_arrays["nodes"], dtype=float)
+    for key, width in (
+        ("tri3_upstream", 3),
+        ("tri3_downstream", 3),
+        ("tri3_crest", 3),
+        ("quad4_upstream", 4),
+        ("quad4_downstream", 4),
+        ("quad4_crest", 4),
+    ):
+        if key not in split_arrays:
+            continue
+        faces = np.asarray(
+            split_arrays[key], dtype=np.int64
+        ).reshape(-1, width)
+        oriented = faces.copy()
+        for row, face in enumerate(faces):
+            candidates = set(incident.get(int(face[0]), ()))
+            for node in face[1:]:
+                candidates.intersection_update(incident.get(int(node), ()))
+            if len(candidates) != 1:
+                raise JointCaseError(
+                    f"Loaded {key} face {row} has "
+                    f"{len(candidates)} split wall owners"
+                )
+            owner = volume_cells[next(iter(candidates))]
+            point_rows = volume_points[face]
+            normal = np.cross(
+                point_rows[1] - point_rows[0],
+                point_rows[2] - point_rows[0],
+            )
+            toward_owner = (
+                volume_points[owner].mean(axis=0)
+                - point_rows.mean(axis=0)
+            )
+            if np.dot(normal, toward_owner) > 0.0:
+                oriented[row] = (
+                    face[[0, 2, 1]]
+                    if width == 3
+                    else face[[0, 3, 2, 1]]
+                )
+        split_arrays[key] = oriented
+    return split_arrays
+
+
+def connected_upstream_tensile_band(
+    faces: np.ndarray,
+    face_stress_pa: np.ndarray,
+    nodes_m: np.ndarray,
+    upstream_nodes: np.ndarray,
+    threshold_pa: float,
+    peak_xyz_m: np.ndarray | tuple[float, float, float],
+) -> np.ndarray:
+    """Connected upstream contact faces above a tensile limit containing the peak-nearest face."""
+    faces = np.asarray(faces, dtype=np.int64)
+    stress = np.asarray(face_stress_pa, dtype=float)
+    nodes = np.asarray(nodes_m, dtype=float)
+    if (
+        faces.ndim != 2
+        or faces.shape[1] != 3
+        or stress.shape != (len(faces),)
+        or not np.isfinite(stress).all()
+    ):
+        raise JointCaseError("Tensile-band faces and stresses must be complete and finite")
+    eligible = (
+        (stress >= float(threshold_pa))
+        & np.any(np.isin(faces, np.asarray(upstream_nodes, dtype=np.int64)), axis=1)
+    )
+    if not eligible.any():
+        raise JointCaseError("No upstream base-contact faces meet the tensile threshold")
+    centroids = nodes[faces].mean(axis=1)
+    distances = np.linalg.norm(
+        centroids - np.asarray(peak_xyz_m, dtype=float), axis=1
+    )
+    peak_row = int(np.argmin(np.where(eligible, distances, np.inf)))
+    edge_faces: dict[tuple[int, int], list[int]] = {}
+    for row in np.flatnonzero(eligible):
+        face = faces[row]
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
+            edge_faces.setdefault(tuple(sorted((int(a), int(b)))), []).append(int(row))
+    selected = {peak_row}
+    pending = [peak_row]
+    while pending:
+        face = faces[pending.pop()]
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
+            for neighbor in edge_faces.get(tuple(sorted((int(a), int(b)))), ()):
+                if neighbor not in selected:
+                    selected.add(neighbor)
+                    pending.append(neighbor)
+    mask = np.zeros(len(faces), dtype=bool)
+    mask[list(selected)] = True
+    return mask
+
+
+def with_controlled_tensile_band_contact(
+    arrays: dict,
+    wall_cell_stress_pa: np.ndarray,
+    wall_tetra_cell_stress_pa: np.ndarray,
+    tensile_threshold_pa: float,
+    peak_xyz_m: np.ndarray | tuple[float, float, float],
+) -> dict:
+    """Select a connected upstream base-contact band above a baseline stress limit."""
+    threshold = float(tensile_threshold_pa)
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        raise JointCaseError("Controlled crack tensile threshold must be positive and finite")
+    wall, other, on_foundation = contact_sides(arrays)
+    foundation_rows = np.flatnonzero(on_foundation)
+    wall_faces = np.asarray(wall[on_foundation], dtype=np.int64)
+    master_faces = np.asarray(other[on_foundation], dtype=np.int64)
+    if not len(wall_faces):
+        raise JointCaseError("The controlled crack has no foundation contact faces")
+
+    wall_cells = np.asarray(
+        arrays["hexa20_wall"] if "hexa20_wall" in arrays else arrays["hexa8_wall"],
+        dtype=np.int64,
+    )
+    wall_tetra = np.asarray(
+        arrays.get("tetra4_wall", np.empty((0, 4), dtype=np.int64)),
+        dtype=np.int64,
+    )
+    stress_blocks = (
+        (wall_cells, np.asarray(wall_cell_stress_pa, dtype=float)),
+        (wall_tetra, np.asarray(wall_tetra_cell_stress_pa, dtype=float)),
+    )
+    node_cells: dict[int, list[tuple[int, np.ndarray, np.ndarray]]] = {}
+    owner_index = 0
+    for cells, stresses in stress_blocks:
+        if len(cells) != len(stresses):
+            raise JointCaseError(
+                "Controlled crack cell stress does not match its wall cell block"
+            )
+        for cell, tensor in zip(cells, stresses):
+            if tensor.shape != (3, 3) or not np.isfinite(tensor).all():
+                raise JointCaseError("Controlled crack wall stress is incomplete or nonfinite")
+            for node in np.unique(cell):
+                node_cells.setdefault(int(node), []).append(
+                    (owner_index, cell, tensor)
+                )
+            owner_index += 1
+
+    face_stress = np.full(len(wall_faces), np.nan)
+    for row, face in enumerate(wall_faces):
+        candidates = set(entry[0] for entry in node_cells.get(int(face[0]), ()))
+        for node in face[1:]:
+            candidates.intersection_update(
+                entry[0] for entry in node_cells.get(int(node), ())
+            )
+        owners = [
+            tensor
+            for owner, cell, tensor in node_cells.get(int(face[0]), ())
+            if owner in candidates
+        ]
+        if not owners:
+            raise JointCaseError(
+                f"Controlled crack contact face {int(foundation_rows[row])} "
+                "has no adjacent wall cell"
+            )
+        face_stress[row] = max(
+            float(np.linalg.eigvalsh(tensor)[-1]) for tensor in owners
+        )
+    upstream = np.unique(
+        np.concatenate([
+            np.asarray(arrays[key], dtype=np.int64).ravel()
+            for key in ("tri3_upstream", "quad4_upstream")
+            if key in arrays
+        ])
+    )
+    selected = connected_upstream_tensile_band(
+        wall_faces,
+        face_stress,
+        arrays["nodes"],
+        upstream,
+        threshold,
+        peak_xyz_m,
+    )
+    contact_rows = foundation_rows[selected]
+    if (
+        not len(contact_rows)
+        or int(contact_rows.max())
+        >= len(arrays["seg2_wall_foundation_springs"])
+    ):
+        raise JointCaseError(
+            "Controlled crack selection cannot be mapped to base contact springs"
+        )
+    result = {key: np.asarray(value) for key, value in arrays.items()}
+    result["tri3_controlled_crack_wall"] = wall_faces[selected]
+    result["tri3_controlled_crack_foundation"] = master_faces[selected]
+    result["controlled_crack_contact_rows"] = contact_rows
+    result["heel_joint_contact_rows"] = contact_rows
+    result["controlled_crack_spring_rows"] = contact_rows
+    result["compact_interface_spring_groups"] = np.asarray(False)
+    result["controlled_crack_face_stress_pa"] = face_stress[selected]
+    result["controlled_crack_threshold_pa"] = np.asarray(threshold)
+    result["controlled_crack_all_base_face_stress_pa"] = face_stress
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    slave, master = wall_faces[selected], master_faces[selected]
+    first, second, third = (nodes[master[:, column]] for column in range(3))
+    cross = np.cross(second - first, third - first)
+    area = np.linalg.norm(cross, axis=1) / 2.0
+    if np.any(area <= 0.0):
+        raise JointCaseError("Controlled crack contains a zero-area face")
+    normals = -cross / (2.0 * area[:, None])
+    flip = normals[:, 2] < 0.0
+    normals[flip] *= -1.0
+    pair_rows, pair_keys = [], {}
+    normal_rows = []
+    for slave_row, master_row, row_normal in zip(slave, master, normals):
+        for wall_node, foundation_node in zip(slave_row, master_row):
+            key = (int(wall_node), int(foundation_node))
+            if key not in pair_keys:
+                pair_keys[key] = len(pair_rows)
+                pair_rows.append(key)
+                normal_rows.append(row_normal)
+    result["controlled_crack_pairs"] = np.asarray(pair_rows, dtype=np.int64)
+    result["controlled_crack_pair_normals"] = np.asarray(normal_rows, dtype=float)
+    result["tri3_heel_wall"] = result["tri3_controlled_crack_wall"]
+    result["tri3_heel_foundation"] = result["tri3_controlled_crack_foundation"]
+    result["heel_contact_pairs"] = result["controlled_crack_pairs"]
+    result["heel_contact_normals"] = result["controlled_crack_pair_normals"]
+    return result
+
+
 def internal_joint_spring_lines(arrays: dict) -> list[str]:
     """Case-file lines giving the springs between the parts of a stepped wall their baseline stiffness.
 
     ``arrays`` are those of the joint run (see with_joints). The group names follow
     Aster.convert_three_body_to_med: one group per spring, or one per stiffness value when compact.
     """
-    if not int(arrays.get("internal_wall_joint_pairs", 0)):
-        return []
     groups: dict[tuple, list[str]] = {}
     for row, stiffness in enumerate(np.asarray(arrays["interface_stiffness_n_per_m"], dtype=float)):
         groups.setdefault(tuple(float(value) for value in stiffness), []).append(f"SPR_WF_{row:05d}")

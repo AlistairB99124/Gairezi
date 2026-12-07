@@ -571,6 +571,124 @@ class ModelConfigTests(unittest.TestCase):
                 self.payload, "damage_selection.use_compression_only"
             )
 
+    def test_upstream_heel_depth_allows_zero_through_wall_width(self):
+        width = self.payload["geometry"]["wall"]["radial_width_m"]
+        for depth in (0.0, width):
+            self.payload["damage_selection"] = {
+                "use_compression_only": True,
+                "use_wall_foundation_joint": True,
+                "wall_foundation_crack_mode": "upstream_heel_depth",
+                "heel_crack_depth_m": depth,
+            }
+            validate_config(self.payload)
+        self.payload["damage_selection"]["heel_crack_depth_m"] = -0.1
+        self.assert_invalid_at(
+            self.payload, "damage_selection.heel_crack_depth_m"
+        )
+
+    def test_vertical_downstream_crack_accepts_chainage_and_nonnegative_depth(self):
+        for depth in (0.0, 2.0):
+            self.payload["damage_selection"] = {
+                "use_compression_only": True,
+                "use_wall_foundation_joint": True,
+                "wall_foundation_crack_mode": "vertical_downstream",
+                "vertical_crack_chainage_m": 97.0,
+                "vertical_crack_depth_m": depth,
+            }
+            validate_config(self.payload)
+        self.payload["damage_selection"].update(
+            vertical_crack_count=4,
+            vertical_crack_spacing_m=10.0,
+        )
+        validate_config(self.payload)
+        self.payload["damage_selection"]["vertical_crack_count"] = 3
+        self.assert_invalid_at(
+            self.payload, "damage_selection.vertical_crack_count"
+        )
+        self.payload["damage_selection"]["vertical_crack_count"] = 2
+        self.payload["damage_selection"]["vertical_crack_spacing_m"] = 0.0
+        self.assert_invalid_at(
+            self.payload, "damage_selection.vertical_crack_spacing_m"
+        )
+        self.payload["damage_selection"]["vertical_crack_depth_m"] = -0.1
+        self.assert_invalid_at(
+            self.payload, "damage_selection.vertical_crack_depth_m"
+        )
+
+    def test_downstream_lattice_uses_depth_and_positive_spacing_only(self):
+        self.payload["damage_selection"] = {
+            "use_compression_only": True,
+            "use_downstream_wall_cracking": True,
+            "downstream_crack_radial_depth_m": 2.0,
+            "downstream_crack_spacing_m": 10.0,
+            "downstream_lattice_elevation_anchor_m": -20.0,
+        }
+        validate_config(self.payload)
+        self.payload["damage_selection"]["downstream_crack_spacing_m"] = 0.0
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.downstream_crack_spacing_m",
+        )
+        self.payload["damage_selection"]["downstream_crack_spacing_m"] = 10.0
+        self.payload["damage_selection"]["downstream_crack_radial_depth_m"] = -1.0
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.downstream_crack_radial_depth_m",
+        )
+
+    def test_all_downstream_edges_is_a_mode_of_enabled_downstream_cracking(self):
+        self.payload["damage_selection"] = {
+            "use_compression_only": True,
+            "use_downstream_wall_cracking": False,
+            "use_all_downstream_element_edges": True,
+            "downstream_crack_radial_depth_m": 2.0,
+        }
+        validate_config(self.payload)
+        self.payload["damage_selection"]["use_downstream_wall_cracking"] = True
+        self.payload["damage_selection"]["downstream_crack_spacing_m"] = 10.0
+        validate_config(self.payload)
+
+    def test_downstream_z_contour_is_exclusive_with_all_edge_mode(self):
+        self.payload["damage_selection"] = {
+            "use_compression_only": True,
+            "use_downstream_wall_cracking": True,
+            "use_downstream_z_crack": True,
+            "downstream_crack_z_m": -20.0,
+            "downstream_crack_radial_depth_m": 2.0,
+        }
+        validate_config(self.payload)
+        self.payload["damage_selection"]["downstream_crack_z_m"] = "seat"
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.downstream_crack_z_m",
+        )
+        self.payload["damage_selection"]["downstream_crack_z_m"] = -20.0
+        self.payload["damage_selection"][
+            "use_all_downstream_element_edges"
+        ] = True
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.use_downstream_z_crack",
+        )
+
+    def test_crack_depths_cannot_exceed_wall_radial_width(self):
+        self.payload["damage_selection"] = {
+            "use_compression_only": True,
+            "heel_crack_depth_m": 4.5,
+            "downstream_crack_radial_depth_m": 4.5,
+        }
+        self.payload["geometry"]["wall"]["radial_width_m"] = 4.0
+        self.payload["geometry"]["wall"]["downstream_radius_m"] = (
+            self.payload["geometry"]["wall"]["upstream_radius_m"] - 4.0
+        )
+        self.payload["geometry"]["wall"]["centerline_radius_m"] = (
+            self.payload["geometry"]["wall"]["upstream_radius_m"] - 2.0
+        )
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.heel_crack_depth_m",
+        )
+
     def test_support_degradation_is_optional_and_validated(self):
         self.payload["outputs"]["cracking_risk"] = False
         for degradation in (None, {"interface_scale": 0.01}, {"interface_scale": 1},

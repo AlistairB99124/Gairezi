@@ -86,6 +86,16 @@ def crackable_cell_inventory(arrays: dict) -> tuple[list[np.ndarray], np.ndarray
         cells.append(rows)
         bodies.append(np.full(len(rows), WALL, dtype=np.int64))
         kinds.append(np.full(len(rows), 4, dtype=np.int64))
+    if len(arrays.get("hexa8_crest", ())):
+        rows = np.asarray(arrays["hexa8_crest"], dtype=np.int64)
+        cells.append(rows)
+        bodies.append(np.full(len(rows), WALL, dtype=np.int64))
+        kinds.append(np.full(len(rows), 8, dtype=np.int64))
+    if len(arrays.get("tetra4_crest", ())):
+        rows = np.asarray(arrays["tetra4_crest"], dtype=np.int64)
+        cells.append(rows)
+        bodies.append(np.full(len(rows), WALL, dtype=np.int64))
+        kinds.append(np.full(len(rows), 4, dtype=np.int64))
     if not cells:
         raise ValueError("Mixed wall topology requires crackable wall cells")
     body_ids = np.concatenate(bodies)

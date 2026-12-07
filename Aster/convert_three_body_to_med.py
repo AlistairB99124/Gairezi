@@ -81,8 +81,13 @@ def _build_level(name: str, dim: int, node_coords: "mc.DataArrayDouble",
     return mesh, group_arrays
 
 
-def _build_seg2_spring_level(name: str, coords: "mc.DataArrayDouble", pairs: np.ndarray) \
-        -> tuple["mc.MEDCouplingUMesh", list["mc.DataArrayInt"]]:
+def _build_seg2_spring_level(
+    name: str,
+    coords: "mc.DataArrayDouble",
+    pairs: np.ndarray,
+    *,
+    compact: bool = False,
+) -> tuple["mc.MEDCouplingUMesh", list["mc.DataArrayInt"], list[int]]:
     """Build the level-(-2) 1-D mesh of wall/foundation interface spring
     elements: one zero-length SEG2 per (wall_node, foundation_node) pair,
     each in its OWN group (``SPR_WF_00000``, ...) so
@@ -96,16 +101,21 @@ def _build_seg2_spring_level(name: str, coords: "mc.DataArrayDouble", pairs: np.
         mesh.insertNextCell(mc.NORM_SEG2, [int(row[0]), int(row[1])])
     mesh.setCoords(coords)
     mesh.finishInsertingCells()
-    old_to_new = mesh.sortCellsInMEDFileFrmt()
+    if compact:
+        old_to_new = list(range(len(pairs)))
+    else:
+        old_to_new = mesh.sortCellsInMEDFileFrmt()
 
     all_arr = mc.DataArrayInt.New(sorted(int(old_to_new[i]) for i in range(len(pairs))))
     all_arr.setName("WALL_FOUNDATION_SPRINGS")
+    sorted_ids = [int(old_to_new[i]) for i in range(len(pairs))]
     per_element_arrays = [all_arr]
-    for i in range(len(pairs)):
-        arr = mc.DataArrayInt.New([int(old_to_new[i])])
-        arr.setName(f"SPR_WF_{i:05d}")
-        per_element_arrays.append(arr)
-    return mesh, per_element_arrays
+    if not compact:
+        for i, sorted_id in enumerate(sorted_ids):
+            arr = mc.DataArrayInt.New([sorted_id])
+            arr.setName(f"SPR_WF_{i:05d}")
+            per_element_arrays.append(arr)
+    return mesh, per_element_arrays, sorted_ids
 
 
 def convert(npz_path: Path, med_path: Path) -> None:
@@ -253,11 +263,18 @@ def convert(npz_path: Path, med_path: Path) -> None:
                 volume_group_arrays.append(group)
 
     face_blocks = []
+    omit_bedrock_faces = bool(
+        data.get("controlled_crack_omit_redundant_bedrock_faces", False)
+    )
     for name, group in (
         ("tri3_upstream", "UPSTREAM"), ("tri3_downstream", "DOWNSTREAM"),
         ("tri3_crest", "CREST"), ("tri3_rock_bottom", "ROCK_BOTTOM"),
         ("tri3_rock_sides", "ROCK_SIDES"),
+        ("tri3_heel_wall", "HEEL_WALL"),
+        ("tri3_heel_foundation", "HEEL_FOUNDATION"),
     ):
+        if omit_bedrock_faces and group in ("ROCK_BOTTOM", "ROCK_SIDES"):
+            continue
         if name in data and len(data[name]):
             face_blocks.append((mc.NORM_TRI3, data[name], group))
     for name, group in (
@@ -265,6 +282,8 @@ def convert(npz_path: Path, med_path: Path) -> None:
         ("quad4_crest", "CREST"), ("quad4_rock_bottom", "ROCK_BOTTOM"),
         ("quad4_rock_sides", "ROCK_SIDES"),
     ):
+        if omit_bedrock_faces and group in ("ROCK_BOTTOM", "ROCK_SIDES"):
+            continue
         if name in data and len(data[name]):
             face_blocks.append((mc.NORM_QUAD4, data[name], group))
     for name, group in (
@@ -282,6 +301,9 @@ def convert(npz_path: Path, med_path: Path) -> None:
                      "QS_POINTS" if condensed else "OUTER_SPRINGS")]
     point_mesh, point_group_arrays = _build_level(MESH_NAME, 0, coords, point_blocks)
     compact = bool(data.get("compact_spring_groups", False))
+    compact_interface = bool(
+        data.get("compact_interface_spring_groups", compact)
+    )
     if compact and not condensed:
         tensors = data["support_matrices_n_per_m"]
         groups = {}
@@ -303,15 +325,34 @@ def convert(npz_path: Path, med_path: Path) -> None:
         spring_mesh, spring_group_arrays = _build_level(
             MESH_NAME, 1, coords, [(mc.NORM_SEG2, spring_pairs, "QS_LINKS")])
     else:
-        spring_mesh, spring_group_arrays = _build_seg2_spring_level(MESH_NAME, coords, spring_pairs)
-    if compact and not condensed:
-        # The per-element groups already preserve the MED sort permutation.
-        sorted_ids = [int(group[0]) for group in spring_group_arrays[1:]]
-        groups = {}
-        for row, stiffness in enumerate(data["interface_stiffness_n_per_m"]):
-            groups.setdefault(tuple(stiffness), []).append(sorted_ids[row])
+        spring_mesh, spring_group_arrays, spring_sorted_ids = (
+            _build_seg2_spring_level(
+                MESH_NAME,
+                coords,
+                spring_pairs,
+                compact=compact_interface,
+            )
+        )
+    if compact_interface and not condensed:
+        if "interface_compact_group_ids" in data:
+            group_ids = np.asarray(
+                data["interface_compact_group_ids"], dtype=np.int64
+            )
+            groups = [
+                [] for _ in range(int(group_ids.max(initial=-1)) + 1)
+            ]
+            for row, group_id in enumerate(group_ids):
+                groups[int(group_id)].append(spring_sorted_ids[row])
+        else:
+            # The explicit per-row groups preserve the MED sort permutation.
+            groups_dict = {}
+            for row, stiffness in enumerate(data["interface_stiffness_n_per_m"]):
+                groups_dict.setdefault(tuple(stiffness), []).append(
+                    spring_sorted_ids[row]
+                )
+            groups = list(groups_dict.values())
         spring_group_arrays = spring_group_arrays[:1]
-        for index, rows in enumerate(groups.values()):
+        for index, rows in enumerate(groups):
             group = mc.DataArrayInt.New(rows)
             group.setName(f"K_IF_{index:05d}")
             spring_group_arrays.append(group)

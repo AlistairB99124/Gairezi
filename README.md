@@ -158,17 +158,141 @@ directly to preload. Material tensile strength and fracture energy remain
 unchanged.
 
 Set `damage_selection.use_compression_only: true` to replace the discrete
-cohesive stage with a full-volume `ENDO_LOCA_TC` compression/displacement
-assessment. The wall, crest, foundation, and bedrock keep their existing
-mesh and support topology. Concrete has a 100 kPa practical tensile cutoff,
-stiffness recovery in compression, and a compression limit at the configured
-concrete strength. After one converged gravity/crest state, Code_Aster applies
-the complete 33 m reservoir pressure in a single nonlinear step, with
-automatic subdivision and line search only as a fallback; the
-report contains the reached physical load multiplier, minimum/maximum principal stress,
-maximum displacement, compression utilization, and model limitations. This
-mode does not report crack paths, openings, or crack area. Unchecked/default
-continues to run the existing cohesive workflow unchanged.
+cohesive stage with a full-volume compression/displacement assessment. The
+wall, crest, foundation, and bedrock keep their existing mesh and support
+topology. `compression_constitutive_law` defaults to `ENDO_LOCA_TC`, which uses
+a 100 kPa practical tensile cutoff and a configured compression limit.
+
+The opt-in `ENDO_ORTH_BETON` prototype uses anisotropic tensile damage, scalar
+compression damage and crack closure. It is configured with an explicitly
+calibrated `damage_selection.endo_orth_beton` block in SI units rather than
+hard-coded test values. The checked-in parameters were fitted with native
+Code_Aster 17.4 single-element curves to reproduce the configured 2 MPa tensile
+peak, 0.8 MPa post-peak tension at the fracture-energy-derived strain, and
+30 MPa compressive strength. Recalibrate after any
+change to Young's modulus, Poisson's ratio, or either target strength:
+
+```powershell
+.\.venv\Scripts\python.exe -m Aster.endo_orth_beton --config .\config.json --output <calibration-directory>
+```
+
+The optional upstream-heel crack is a client-proposed mechanism, recorded here
+as a modelling requirement rather than a crack inferred by this implementation.
+The downstream bulk-wall mode includes the separate concrete crest body and
+creates a full lattice from fixed anchors: chainage 97 m for vertical lines and
+z = -20 m for horizontal lines. It uses
+`downstream_crack_spacing_m` to repeat through the full wall chainage/elevation
+extent and `downstream_crack_radial_depth_m` to control penetration from the
+downstream face. The WPF exposes the enable switch, mode selector, spacing or
+requested Z, and depth.
+
+The Z-contour mode is the single-interface simplification of the lattice:
+`downstream_crack_z_m` is the requested elevation at the reference 97 m
+chainage (default -20 m). It is converted to a fraction of the local wall
+height there, and that same native-course fraction is selected in every
+downstream chainage/radial column. The resulting interface therefore climbs
+the sloping/stepped wall contour instead of remaining at one global elevation.
+It uses the same radial-depth control and is mutually exclusive with lattice and all-edge
+selection; the independent wall/foundation heel crack can remain enabled.
+
+An additional experimental checkbox, `use_all_downstream_element_edges`,
+selects every shared interior facet in the wall and separate crest body reached
+from the downstream face instead of the regular lattice. It uses the same
+radial-depth control and is selected with the downstream mode slider, so
+lattice spacing is disabled while all-edge mode is active. On the 20k prototype
+a 2 m all-edge band contains about 28,464 facets / 205,000 node-pair springs,
+including interfaces inside the crest, so conversion and solve time are
+substantially higher than the regular lattice. The topology and compact MED
+conversion are verified; a complete native all-edge 20k solve may exceed the
+agent verification limit. Downstream wall/crest faces now use native
+`JOINT_MECA_FROT` 3D joint elements: near-zero tensile adhesion, unilateral
+normal contact in compression, and Coulomb shear friction. The heel remains
+on its separate residual-spring model, and hydraulic pressure is ramped over
+the joint solve rather than applied as an instantaneous full load. For
+unilateral-joint runs, gravity/contact preload is established elastically;
+`ENDO_ORTH_BETON` damage starts with the hydraulic stage. This avoids driving
+the local damage integrator through the artificial gravity ramp at the same
+time as contact active-set changes. Local constitutive Newton uses 100
+iterations and the configured Code_Aster subdivision limit (default eight).
+The checked-in default uses the regular 10 m lattice at 2 m radial depth rather
+than the experimental all-edge mode. Unilateral gravity and hydraulic loads are
+both ramped in ten stages for contact stability; crack water pressure is off by
+default because that pressure law is not assigned to these controlled joints.
+
+Vertical lines snap to exact native radial interfaces. Horizontal lines are
+mesh-constrained: one predominantly horizontal interface nearest each requested
+elevation is selected in each chainage/radial column, so actual z can vary
+slightly with the wall seat. Requested and actual geometry are recorded for
+every line, and duplicate snapped vertical planes are rejected.
+
+The shipped default enables the upstream-heel crack and downstream lattice
+together. In `result.vtu`, `Crack_Interface_Id = 1` identifies the heel
+interface and IDs 2 onward identify downstream lattice lines; the report maps
+each ID to its orientation, index, requested location, and actual geometry.
+Legacy `vertical_crack_*` settings remain readable for old jobs but are not
+exposed in the active WPF lattice controls.
+
+The retained `upstream_heel_depth` mode selects matching wall/foundation base
+faces across the full heel along the dam axis, from the upstream face inward
+through the wall thickness. `heel_crack_depth_m` is the only geometric crack
+control: zero selects no crack, and the maximum is the configured radial wall
+width. Mesh faces crossed by the depth boundary belong to the crack. Remaining
+base contacts retain their original springs, and the report includes maximum
+heel opening.
+Code_Aster 17.4 does not support `PRED_ELAS` with contact, so the contact route
+applies the complete reservoir load using a stepped fixed load with automatic
+subdivision.
+
+The geometric wall/foundation heel prototype is initialized with a uniform
+12.5 mm gap at every selected base node pair. The downstream unilateral-joint
+modes begin coincident and calculate opening or closure in the solve; they do
+not receive a prescribed downstream gap. The report records prescribed heel
+opening, final minimum, final maximum, and per-interface opening separately.
+
+The legacy `tensile_band` and `single_peak_face` modes remain readable for old
+configs but are no longer exposed in the WPF workflow. The heel-only spring
+route uses an elastic concrete continuum and reduces selected interface springs
+because Code_Aster 17.4 cannot orient the coincident full-base contact faces
+reliably. When downstream `JOINT_MECA_FROT` interfaces are present, the concrete
+continues to use the selected `ENDO_ORTH_BETON` constitutive law; the report also
+records joint normal traction separately from wall principal stress. Legacy
+narrow-band modes continue to use unilateral contact.
+
+The primary crack sensitivity measures are final peak principal tension, final
+peak principal compression, crest displacement (magnitude and DX/DY/DZ), and
+final controlled-crack opening. A full 33 m state is not accepted unless its
+residual tensile stress also meets the configured target.
+
+The compression-only stage writes `result.med` with `DEPL`, `SIGM_NOEU`, and
+`SIEQ_NOEU`, plus a single combined `result.vtu`. The VTU contains the full
+volume, displacement, nodal stress components/principal stresses, and the
+selected crack triangles with `Crack_Opening_M`,
+`Crack_Opening_Vector_M`, `Crack_Opening_Direction`, and
+`Controlled_Crack_Interface`. In the app, **Open
+Stress + Crack in ParaView** prefers this combined VTU. Select
+`Controlled_Crack_Interface`, threshold it to 1 to isolate the interface,
+colour by `Crack_Opening_M`. Apply **Glyph** to the unit
+`Crack_Opening_Direction` field for uniformly visible orientation arrows, or
+use `Crack_Opening_Vector_M` when the physical opening magnitude must be
+preserved. Older runs fall back to opening `result.med` and
+`controlled_crack.vtk` together.
+
+`Crack_Opening_Vector_M` is the solved relative displacement jump between
+each paired crack node, including the initial prescribed opening. It is not
+constructed from a scalar opening multiplied by a global X/Y/Z axis. This
+keeps the displayed vector direction tied to the local split face and permits
+non-axis-aligned normal and tangential components on the wall curvature.
+
+The calibrated prototype first converges gravity and crest surcharge, then
+pilots reservoir pressure with one `FIXE_PILO` load and `PRED_ELAS`. Gravity
+and crest surcharge remain fixed. A report is accepted only when
+`ETA_PILOTAGE` reaches 1 (the complete 33 m state). It includes principal
+compression/tension, displacement, compression utilization, the reached
+physical load multiplier, and maxima for the six tensile-damage tensor
+components plus scalar compression damage. The law is local, its damage is
+mesh-dependent, and the non-symmetric tangent can be more expensive than the
+legacy route. This mode does not report crack paths, openings, or crack area.
+Unchecked/default continues to run the existing cohesive workflow unchanged.
 
 Thus 0/2,000,000 Pa selects every cell in that inclusive interval, while
 500,000 Pa requires the final whole-wall maximum to fall to 500,000 Pa or less.

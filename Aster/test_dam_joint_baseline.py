@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -19,6 +20,201 @@ from Aster import dam_joint_fixture as fixture  # noqa: E402
 
 
 class JointCellTests(unittest.TestCase):
+    def test_lattice_facet_deduplication_preserves_first_interface_owner(self):
+        faces = np.asarray([[0, 1, 2, 3], [3, 2, 1, 0], [4, 5, 6, 7]])
+        owners = np.asarray([[0, 1], [1, 2], [2, 3]])
+        lines = np.asarray([0, 1, 2])
+        normals = np.asarray([
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+
+        deduped = djb._deduplicate_facet_rows(
+            faces, owners, lines, normals
+        )
+
+        np.testing.assert_array_equal(deduped[0], [faces[0], faces[2]])
+        np.testing.assert_array_equal(deduped[1], [owners[0], owners[2]])
+        np.testing.assert_array_equal(deduped[2], [0, 2])
+        np.testing.assert_array_equal(deduped[3], [normals[0], normals[2]])
+
+    def test_z_contour_selector_can_reuse_one_horizontal_snapshot(self):
+        expected = {
+            "quads": np.asarray([[0, 1, 2, 3]]),
+            "quad_owners": np.asarray([[0, 1]]),
+            "triangles": np.empty((0, 3), dtype=np.int64),
+            "triangle_owners": np.empty((0, 2), dtype=np.int64),
+            "normals": np.asarray([[0.0, 0.0, 1.0]]),
+            "requested_elevation_m": -17.5,
+            "minimum_actual_elevation_m": -18.0,
+            "maximum_actual_elevation_m": -17.0,
+            "mean_actual_elevation_m": -17.5,
+            "maximum_contact_depth_m": 2.0,
+            "depth_m": 2.0,
+            "minimum_z_m": -18.0,
+            "maximum_z_m": -17.0,
+            "reference_height_fraction": 0.4,
+        }
+        with patch.object(
+            djb,
+            "_single_downstream_horizontal_crack_faces",
+            return_value=expected,
+        ):
+            selected = djb.downstream_z_contour_crack_faces(
+                {}, -17.5, 2.0
+            )
+
+        np.testing.assert_array_equal(
+            selected["quads"], expected["quads"]
+        )
+        np.testing.assert_array_equal(
+            selected["quad_line_indices"], [0]
+        )
+        np.testing.assert_array_equal(
+            selected["line_orientations"], ["z_contour"]
+        )
+        np.testing.assert_array_equal(
+            selected["requested_elevations_m"], [-17.5]
+        )
+        np.testing.assert_array_equal(
+            selected["native_face_counts"], [1]
+        )
+        self.assertEqual(selected["reference_height_fraction"], 0.4)
+
+    def test_vertical_crack_chainages_keep_center_and_symmetric_pairs(self):
+        chainages = djb.vertical_crack_chainages(97.0, 4, 10.0)
+        np.testing.assert_allclose(chainages, [77.0, 87.0, 97.0, 107.0, 117.0])
+        np.testing.assert_allclose(
+            djb.vertical_crack_chainages(97.0, 0, 0.0),
+            [97.0],
+        )
+        for count, spacing in ((1, 10.0), (-2, 10.0), (2, 0.0)):
+            with self.assertRaisesRegex(
+                djb.JointCaseError,
+                "even nonnegative integer|spacing must be positive",
+            ):
+                djb.vertical_crack_chainages(97.0, count, spacing)
+
+    def test_lattice_axis_values_cover_bounds_from_fixed_anchor(self):
+        np.testing.assert_allclose(
+            djb.lattice_axis_values(97.0, 10.0, 70.0, 120.0),
+            [77.0, 87.0, 97.0, 107.0, 117.0],
+        )
+        np.testing.assert_allclose(
+            djb.lattice_axis_values(-20.0, 10.0, -30.0, 0.0),
+            [-30.0, -20.0, -10.0, 0.0],
+        )
+        with self.assertRaisesRegex(djb.JointCaseError, "spacing"):
+            djb.lattice_axis_values(97.0, 0.0, 70.0, 120.0)
+
+    def test_vertical_crack_layout_rejects_duplicate_snapped_planes(self):
+        duplicate = {"actual_chainage_m": 97.0}
+        with patch.object(
+            djb,
+            "_single_downstream_vertical_crack_faces",
+            return_value=duplicate,
+        ):
+            with self.assertRaisesRegex(
+                djb.JointCaseError,
+                "same native mesh interface",
+            ):
+                djb.downstream_vertical_crack_faces(
+                    {}, 97.0, 2.0, 2, 10.0
+                )
+
+    def test_controlled_band_selects_only_peak_connected_upstream_faces(self):
+        from Aster.dam_joint_baseline import connected_upstream_tensile_band
+        faces = np.array([
+            [0, 1, 2],
+            [1, 3, 2],
+            [3, 4, 2],
+            [5, 6, 7],
+        ])
+        nodes = np.array([
+            [0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+            [1., 1., 0.], [2., 1., 0.], [5., 0., 0.],
+            [6., 0., 0.], [5., 1., 0.],
+        ])
+        selected = connected_upstream_tensile_band(
+            faces,
+            np.array([1.2e6, 1.1e6, 0.9e6, 2.0e6]),
+            nodes,
+            np.array([0, 1, 3, 5, 6]),
+            1.0e6,
+            (1.0, 0.0, 0.0),
+        )
+        np.testing.assert_array_equal(selected, [True, True, False, False])
+
+    def test_upstream_heel_depth_spans_axis_and_stops_at_radial_depth(self):
+        arrays = fixture.fixture_arrays(
+            across=4, along=2, wall_layers=2, block_layers=1
+        )
+        wall, unused, on_foundation = djb.contact_sides(arrays)
+        faces = np.asarray(wall[on_foundation], dtype=np.int64)
+        upstream = np.asarray(arrays["tri3_upstream"], dtype=np.int64).ravel()
+        downstream = np.asarray(
+            arrays["tri3_downstream"], dtype=np.int64
+        ).ravel()
+        zero, maximum_depth = djb.upstream_heel_depth_mask(
+            faces, arrays["nodes"], upstream, downstream, 0.0
+        )
+        self.assertFalse(zero.any())
+        self.assertEqual(maximum_depth, 0.0)
+
+        partial, maximum_depth = djb.upstream_heel_depth_mask(
+            faces, arrays["nodes"], upstream, downstream, 0.3
+        )
+        self.assertTrue(partial.any())
+        self.assertAlmostEqual(maximum_depth, 1.0)
+        self.assertEqual(
+            arrays["nodes"][faces[partial], 1].min(),
+            arrays["nodes"][faces, 1].min(),
+        )
+        self.assertEqual(
+            arrays["nodes"][faces[partial], 1].max(),
+            arrays["nodes"][faces, 1].max(),
+        )
+        self.assertTrue(
+            arrays["nodes"][faces[partial], 0].min(axis=1).max()
+            <= 0.3 + 1.0e-8
+        )
+
+        full, unused = djb.upstream_heel_depth_mask(
+            faces, arrays["nodes"], upstream, downstream, 1.0
+        )
+        self.assertTrue(full.all())
+
+        contact = djb.with_upstream_heel_depth_contact(arrays, 0.3)
+        self.assertEqual(
+            len(contact["tri3_heel_wall"]),
+            int(partial.sum()),
+        )
+        self.assertAlmostEqual(
+            float(contact["controlled_crack_depth_m"]), 0.3
+        )
+        self.assertAlmostEqual(
+            float(contact["controlled_crack_max_depth_m"]), 1.0
+        )
+        pairs = np.asarray(
+            contact["seg2_wall_foundation_springs"], dtype=np.int64
+        )
+        selected_pairs = pairs[
+            np.asarray(contact["controlled_crack_spring_rows"], dtype=np.int64)
+        ]
+        expected_pairs = {
+            tuple(map(int, pair))
+            for wall_face, foundation_face in zip(
+                contact["tri3_controlled_crack_wall"],
+                contact["tri3_controlled_crack_foundation"],
+            )
+            for pair in zip(wall_face.tolist(), foundation_face.tolist())
+        }
+        self.assertEqual(
+            {tuple(map(int, pair)) for pair in selected_pairs},
+            expected_pairs,
+        )
+
     def setUp(self):
         self.arrays = fixture.fixture_arrays(across=4, along=2, wall_layers=2, block_layers=1)
         self.cells = djb.joint_cells(self.arrays)

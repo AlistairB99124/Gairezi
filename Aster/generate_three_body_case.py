@@ -446,7 +446,7 @@ RESU = CALC_CHAMP(
     reuse=RESU,
     RESULTAT=RESU,
     GROUP_MA={volume_groups},
-    CONTRAINTE=('SIEF_ELGA', 'SIGM_NOEU'),
+    CONTRAINTE=('SIGM_NOEU',),
 )
 # GROUP_MA restricts CALC_CHAMP to the two 3-D volume groups, excluding the
 # TRIA3 surface-load groups (UPSTREAM/DOWNSTREAM/CREST/ROCK_BOTTOM/

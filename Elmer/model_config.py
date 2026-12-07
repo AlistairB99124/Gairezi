@@ -45,9 +45,26 @@ OPTIONAL_CONFIG_KEYS = {
 CUSTOM_STRING_MAX_LENGTH = 4000
 BEDROCK_ANALYSIS_MODES = {"full_volume", "elastic_layer"}
 # Automatic element selection (see FEniCSx/automatic_screening.select_damage_cells).
-DAMAGE_SELECTION_KEYS = {"use_compression_only", "max_damage_count", "maximum_overload_factor", "damaged_element_properties",
+DAMAGE_SELECTION_KEYS = {"use_compression_only", "use_wall_foundation_joint",
+                          "use_vertical_wall_joint",
+                          "use_downstream_wall_cracking",
+                          "use_all_downstream_element_edges",
+                          "use_downstream_z_crack",
+                          "downstream_crack_radial_depth_m",
+                          "downstream_crack_spacing_m",
+                          "downstream_crack_z_m",
+                          "downstream_lattice_elevation_anchor_m",
+                         "controlled_crack_tensile_threshold_pa",
+                         "wall_foundation_crack_mode", "heel_joint_length_m",
+                         "heel_crack_depth_m",
+                         "vertical_crack_chainage_m", "vertical_crack_count",
+                         "vertical_crack_spacing_m", "vertical_crack_depth_m",
+                         "compression_constitutive_law", "endo_orth_beton",
+                         "max_damage_count", "maximum_overload_factor", "damaged_element_properties",
                          "damaged_joint_friction", "crack_base", "enabled", "support_degradation",
                          "crack_thickness", "crack_water_pressure", "lift_joints", "vertical_joint"}
+COMPRESSION_CONSTITUTIVE_LAWS = {"ENDO_LOCA_TC", "ENDO_ORTH_BETON"}
+ENDO_ORTH_BETON_KEYS = {"alpha", "k0_pa", "k1_pa", "k2", "ecrob_pa", "ecrod_pa"}
 # Vertical crack path on the radial plane through the tensile peak (Aster/automatic_cohesive
 # vertical_crack_facets). fracture_energy_j_m2 and critical_opening_m set the CZM_LIN_REG law;
 # its tensile strength f_t = 2 G_F / w_c is then a calibration, not a material measurement.
@@ -942,6 +959,40 @@ class _ConfigValidator:
                         self.issue("fracture_debug.compare_with_no_bedrock", "requires a bonded foundation/bedrock interface")
         if "damage_selection" in root:
             self.validate_damage_selection(root["damage_selection"])
+            selection = root["damage_selection"]
+            wall = (
+                root.get("geometry", {}).get("wall", {})
+                if isinstance(root.get("geometry"), dict)
+                else {}
+            )
+            width = (
+                wall.get("radial_width_m")
+                if isinstance(wall, dict)
+                else None
+            )
+            if (
+                isinstance(selection, dict)
+                and isinstance(width, (int, float))
+                and not isinstance(width, bool)
+                and math.isfinite(width)
+            ):
+                for key in (
+                    "heel_crack_depth_m",
+                    "downstream_crack_radial_depth_m",
+                    "vertical_crack_depth_m",
+                ):
+                    depth = selection.get(key)
+                    if (
+                        isinstance(depth, (int, float))
+                        and not isinstance(depth, bool)
+                        and math.isfinite(depth)
+                        and depth > width + 1.0e-9
+                    ):
+                        self.issue(
+                            f"damage_selection.{key}",
+                            f"must not exceed geometry.wall.radial_width_m "
+                            f"({float(width):g} m)",
+                        )
             self.warn_damage_selection(root)
         if "bedrock_analysis" in root:
             self.validate_bedrock_analysis(root["bedrock_analysis"], root)
@@ -1017,6 +1068,181 @@ class _ConfigValidator:
         if selection is not None and "use_compression_only" in selection:
             if type(selection["use_compression_only"]) is not bool:
                 self.issue("damage_selection.use_compression_only", "must be a boolean")
+        if selection is not None and "use_wall_foundation_joint" in selection:
+            if type(selection["use_wall_foundation_joint"]) is not bool:
+                self.issue("damage_selection.use_wall_foundation_joint", "must be a boolean")
+        if selection is not None and "use_vertical_wall_joint" in selection:
+            if type(selection["use_vertical_wall_joint"]) is not bool:
+                self.issue("damage_selection.use_vertical_wall_joint", "must be a boolean")
+        if selection is not None and "use_downstream_wall_cracking" in selection:
+            if type(selection["use_downstream_wall_cracking"]) is not bool:
+                self.issue(
+                    "damage_selection.use_downstream_wall_cracking",
+                    "must be a boolean",
+                )
+        if selection is not None and "use_all_downstream_element_edges" in selection:
+            if type(selection["use_all_downstream_element_edges"]) is not bool:
+                self.issue(
+                    "damage_selection.use_all_downstream_element_edges",
+                    "must be a boolean",
+                )
+        if selection is not None and "use_downstream_z_crack" in selection:
+            if type(selection["use_downstream_z_crack"]) is not bool:
+                self.issue(
+                    "damage_selection.use_downstream_z_crack",
+                    "must be a boolean",
+                )
+        if (
+            selection is not None
+            and selection.get("use_downstream_z_crack") is True
+            and selection.get("use_all_downstream_element_edges") is True
+        ):
+            self.issue(
+                "damage_selection.use_downstream_z_crack",
+                "cannot be combined with use_all_downstream_element_edges",
+            )
+        if (
+            selection is not None
+            and "downstream_crack_radial_depth_m" in selection
+        ):
+            self.field_number(
+                selection,
+                "downstream_crack_radial_depth_m",
+                "damage_selection",
+                nonnegative=True,
+            )
+        if (
+            selection is not None
+            and "downstream_crack_spacing_m" in selection
+        ):
+            self.field_number(
+                selection,
+                "downstream_crack_spacing_m",
+                "damage_selection",
+                positive=True,
+            )
+        if selection is not None and "downstream_crack_z_m" in selection:
+            self.field_number(
+                selection,
+                "downstream_crack_z_m",
+                "damage_selection",
+            )
+        if (
+            selection is not None
+            and "downstream_lattice_elevation_anchor_m" in selection
+        ):
+            self.field_number(
+                selection,
+                "downstream_lattice_elevation_anchor_m",
+                "damage_selection",
+            )
+        if selection is not None and "heel_joint_length_m" in selection:
+            self.field_number(
+                selection,
+                "heel_joint_length_m",
+                "damage_selection",
+                positive=True,
+            )
+        if selection is not None and "wall_foundation_crack_mode" in selection:
+            if selection["wall_foundation_crack_mode"] not in (
+                "upstream_heel_depth", "vertical_downstream",
+                "tensile_band", "single_peak_face"
+            ):
+                self.issue(
+                    "damage_selection.wall_foundation_crack_mode",
+                    "must be 'upstream_heel_depth', 'vertical_downstream', "
+                    "'tensile_band' or 'single_peak_face'",
+                )
+        if selection is not None and "heel_crack_depth_m" in selection:
+            self.field_number(
+                selection,
+                "heel_crack_depth_m",
+                "damage_selection",
+                nonnegative=True,
+            )
+        if selection is not None and "vertical_crack_chainage_m" in selection:
+            self.field_number(
+                selection,
+                "vertical_crack_chainage_m",
+                "damage_selection",
+            )
+        if selection is not None and "vertical_crack_count" in selection:
+            count = selection["vertical_crack_count"]
+            self.debug_integer(
+                count,
+                "damage_selection.vertical_crack_count",
+                minimum=0,
+            )
+            if (
+                not isinstance(count, bool)
+                and isinstance(count, (int, float))
+                and math.isfinite(count)
+                and float(count).is_integer()
+                and int(count) >= 0
+                and int(count) % 2
+            ):
+                self.issue(
+                    "damage_selection.vertical_crack_count",
+                    "must be even because cracks are added as symmetric pairs",
+                )
+        if selection is not None and "vertical_crack_spacing_m" in selection:
+            self.field_number(
+                selection,
+                "vertical_crack_spacing_m",
+                "damage_selection",
+                nonnegative=True,
+            )
+        if selection is not None and "vertical_crack_depth_m" in selection:
+            self.field_number(
+                selection,
+                "vertical_crack_depth_m",
+                "damage_selection",
+                nonnegative=True,
+            )
+        if (
+            selection is not None
+            and isinstance(selection.get("vertical_crack_count"), int)
+            and not isinstance(selection.get("vertical_crack_count"), bool)
+            and selection["vertical_crack_count"] > 0
+            and isinstance(selection.get("vertical_crack_spacing_m"), (int, float))
+            and not isinstance(selection.get("vertical_crack_spacing_m"), bool)
+            and selection["vertical_crack_spacing_m"] <= 0
+        ):
+            self.issue(
+                "damage_selection.vertical_crack_spacing_m",
+                "must be positive when additional vertical cracks are configured",
+            )
+        if selection is not None and "controlled_crack_tensile_threshold_pa" in selection:
+            self.field_number(
+                selection,
+                "controlled_crack_tensile_threshold_pa",
+                "damage_selection",
+                positive=True,
+            )
+        if selection is not None and "compression_constitutive_law" in selection:
+            law = selection["compression_constitutive_law"]
+            if law not in COMPRESSION_CONSTITUTIVE_LAWS:
+                self.issue(
+                    "damage_selection.compression_constitutive_law",
+                    f"must be one of {sorted(COMPRESSION_CONSTITUTIVE_LAWS)}",
+                )
+        if selection is not None and "endo_orth_beton" in selection:
+            path = "damage_selection.endo_orth_beton"
+            orth = self.object(selection["endo_orth_beton"], path, ENDO_ORTH_BETON_KEYS)
+            for key in ENDO_ORTH_BETON_KEYS:
+                self.field_number(orth, key, path, positive=True)
+            alpha = orth.get("alpha") if orth is not None else None
+            if isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and alpha >= 1:
+                self.issue(f"{path}.alpha", "must be less than one")
+        if (
+            selection is not None
+            and selection.get("compression_constitutive_law") == "ENDO_ORTH_BETON"
+            and "endo_orth_beton" not in selection
+        ):
+            self.issue(
+                "damage_selection.endo_orth_beton",
+                "is required when compression_constitutive_law is ENDO_ORTH_BETON",
+            )
         if selection is not None and "crack_water_pressure" in selection:
             if type(selection["crack_water_pressure"]) is not bool:
                 self.issue("damage_selection.crack_water_pressure", "must be a boolean")

@@ -207,6 +207,39 @@ class NativeHexa8Tests(unittest.TestCase):
         self.assertEqual(triangles.shape, (0, 3))
         self.assertEqual(owners.shape, (0, 2))
 
+    def test_crest_is_part_of_the_crackable_wall_topology(self):
+        arrays = two_hexes()
+        arrays["hexa8_wall"] = arrays["hexa8_wall"][:1]
+        arrays["hexa8_crest"] = arrays["hexa8_wall"].copy()
+        arrays["hexa8_crest"] = np.array([
+            [1, 9, 10, 2, 5, 13, 14, 6]
+        ])
+
+        quads, owners, triangles, triangle_owners, unused = (
+            mixed_interior_faces(arrays)
+        )
+
+        self.assertEqual(quads.shape, (1, 4))
+        np.testing.assert_array_equal(owners, [[0, 1]])
+        self.assertEqual(triangles.shape, (0, 3))
+        self.assertEqual(triangle_owners.shape, (0, 2))
+        self.assertEqual(len(unused), 2)
+
+        arrays["source_node_ids"] = np.arange(len(arrays["nodes"]))
+        split = native.split_for_joints(arrays, {
+            "quad": quads, "tri": triangles,
+        })
+        np.testing.assert_array_equal(
+            np.sort(split["quad_joints"][0, :4]),
+            np.sort(split["arrays"]["hexa8_wall"][0][[1, 2, 5, 6]]),
+        )
+        np.testing.assert_array_equal(
+            split["arrays"]["source_node_ids"][
+                split["arrays"]["hexa8_crest"][0]
+            ],
+            [1, 9, 10, 2, 5, 13, 14, 6],
+        )
+
     def test_mixed_split_creates_quad_and_tri_joints(self):
         arrays = two_hexes()
         arrays["hexa8_wall"] = np.array([[0, 1, 2, 3, 4, 5, 6, 7]])
