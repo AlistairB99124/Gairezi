@@ -107,8 +107,63 @@ def run_pipeline(source_mesh: Path | None = None, output_dir: Path = DEFAULT_OUT
         }
     import numpy as np
     from Aster.export_paraview import export_whole_model_topology
-    with np.load(output_dir / "three_body_mesh_arrays.npz") as arrays:
-        topology = export_whole_model_topology(dict(arrays), output_dir)
+    arrays_path = output_dir / "three_body_mesh_arrays.npz"
+    with np.load(arrays_path, allow_pickle=False) as stored:
+        arrays = {key: stored[key] for key in stored.files}
+    from Elmer.model_config import load_config
+
+    config_path = source_mesh.parent / "config.json"
+    if config_path.is_file():
+        config = load_config(config_path)
+        if (
+            config.get("damage_selection", {}).get(
+                "use_bonded_wall_regions"
+            )
+            is True
+        ):
+            from Aster.wall_regions import add_bonded_wall_regions
+
+            arrays = add_bonded_wall_regions(arrays, config)
+            np.savez_compressed(arrays_path, **arrays)
+            manifest_path = output_dir / "mesh_manifest.json"
+            manifest = json.loads(
+                manifest_path.read_text(encoding="utf-8")
+            )
+            manifest["wall_regions"] = {
+                "enabled": True,
+                "count": int(arrays["wall_region_count"]),
+                "orientation": "vertical_chainage_planes",
+                "reference_joint_chainage_m": float(
+                    arrays["wall_region_reference_chainage_m"]
+                ),
+                "requested_joint_chainages_m": [
+                    float(value) if np.isfinite(value) else None
+                    for value in arrays[
+                        "wall_region_requested_chainage_m"
+                    ]
+                ],
+                "actual_joint_chainages_m": [
+                    float(value) if np.isfinite(value) else None
+                    for value in arrays[
+                        "wall_region_actual_chainage_m"
+                    ]
+                ],
+                "chainage_snap_errors_m": [
+                    float(value) if np.isfinite(value) else None
+                    for value in arrays[
+                        "wall_region_chainage_snap_error_m"
+                    ]
+                ],
+                "dormant_boundaries": (
+                    len(arrays["dormant_wall_region_quad_faces"])
+                    + len(arrays["dormant_wall_region_tri_faces"])
+                ),
+            }
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+    topology = export_whole_model_topology(arrays, output_dir)
 
     print("[2/6] Generating Code_Aster case from saved source inputs ...", file=sys.stderr)
     case_path = output_dir / "case.comm"

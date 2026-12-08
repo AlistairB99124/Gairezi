@@ -20,6 +20,14 @@ from Aster import dam_joint_fixture as fixture  # noqa: E402
 
 
 class JointCellTests(unittest.TestCase):
+    def test_region_controlled_cracks_retain_bedrock_surface_groups(self):
+        self.assertFalse(
+            djb.controlled_crack_omits_bedrock_faces([1, 3])
+        )
+        self.assertTrue(
+            djb.controlled_crack_omits_bedrock_faces(())
+        )
+
     def test_lattice_facet_deduplication_preserves_first_interface_owner(self):
         faces = np.asarray([[0, 1, 2, 3], [3, 2, 1, 0], [4, 5, 6, 7]])
         owners = np.asarray([[0, 1], [1, 2], [2, 3]])

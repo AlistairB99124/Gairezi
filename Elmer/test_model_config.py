@@ -689,6 +689,69 @@ class ModelConfigTests(unittest.TestCase):
             "damage_selection.heel_crack_depth_m",
         )
 
+    def test_wall_region_joint_selection_requires_five_boolean_flags(self):
+        self.payload["damage_selection"] = {
+            "use_bonded_wall_regions": True,
+            "wall_region_joints_to_crack": [
+                True, False, True, False, False
+            ],
+        }
+        validate_config(self.payload)
+        self.payload["damage_selection"]["wall_region_joints_to_crack"] = [
+            True, False
+        ]
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.wall_region_joints_to_crack",
+        )
+
+    def test_wall_region_crack_opening_must_be_positive(self):
+        self.payload["damage_selection"] = {
+            "use_bonded_wall_regions": True,
+            "wall_region_joints_to_crack": [
+                True, False, False, False, False
+            ],
+            "wall_region_crack_opening_m": 0.004,
+        }
+        validate_config(self.payload)
+        for opening in (0.0, -0.001, True, "0.004", float("nan")):
+            self.payload["damage_selection"]["wall_region_crack_opening_m"] = (
+                opening
+            )
+            self.assert_invalid_at(
+                self.payload,
+                "damage_selection.wall_region_crack_opening_m",
+            )
+
+    def test_damaged_downstream_joints_are_nullable_integers(self):
+        self.payload["damage_selection"] = {
+            "use_bonded_wall_regions": True,
+            "damaged_downstream_joints_m": {
+                "joint_1": 20,
+                "joint_2": None,
+                "joint_3": 70,
+                "joint_4": 90,
+                "joint_5": 110,
+            },
+            "damaged_downstream_depth_m": 3.0,
+        }
+        validate_config(self.payload)
+        self.payload["damage_selection"]["damaged_downstream_joints_m"][
+            "joint_2"
+        ] = 50.5
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.damaged_downstream_joints_m.joint_2",
+        )
+        self.payload["damage_selection"]["damaged_downstream_joints_m"][
+            "joint_2"
+        ] = None
+        self.payload["damage_selection"]["damaged_downstream_depth_m"] = 4.1
+        self.assert_invalid_at(
+            self.payload,
+            "damage_selection.damaged_downstream_depth_m",
+        )
+
     def test_support_degradation_is_optional_and_validated(self):
         self.payload["outputs"]["cracking_risk"] = False
         for degradation in (None, {"interface_scale": 0.01}, {"interface_scale": 1},

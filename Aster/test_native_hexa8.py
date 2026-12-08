@@ -7,6 +7,10 @@ from Aster.cohesive_continuation import assess_round
 from Aster.mixed_topology import (
     interior_wall_faces, mixed_interior_faces, native_screening,
 )
+from Aster.wall_regions import (
+    add_bonded_wall_regions,
+    downstream_wall_region_joint_faces,
+)
 
 
 def two_hexes() -> dict:
@@ -36,6 +40,202 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_six_bonded_wall_regions_follow_native_vertical_chainages(self):
+        points = []
+        node_ids = {}
+        stations = [10.0, 54.8, 76.2, 97.0, 117.8, 139.2, 160.0]
+        radii = [76.0, 78.0, 80.0]
+        elevations = [-30.0, -25.0, -20.0, -15.0, -10.0, -5.0, 0.0]
+        for station_index, station in enumerate(stations):
+            angle = station / 80.0
+            for radial_index, radius in enumerate(radii):
+                for elevation_index, z in enumerate(elevations):
+                    node_ids[
+                        (station_index, radial_index, elevation_index)
+                    ] = len(points)
+                    points.append([
+                        radius * np.sin(angle),
+                        radius * np.cos(angle),
+                        z,
+                    ])
+        cells = []
+        for station_index in range(len(stations) - 1):
+            for radial_index in range(len(radii) - 1):
+                for elevation_index in range(len(elevations) - 1):
+                    cells.append([
+                        node_ids[(station_index, radial_index, elevation_index)],
+                        node_ids[(station_index + 1, radial_index, elevation_index)],
+                        node_ids[(station_index + 1, radial_index + 1, elevation_index)],
+                        node_ids[(station_index, radial_index + 1, elevation_index)],
+                        node_ids[(station_index, radial_index, elevation_index + 1)],
+                        node_ids[(station_index + 1, radial_index, elevation_index + 1)],
+                        node_ids[(station_index + 1, radial_index + 1, elevation_index + 1)],
+                        node_ids[(station_index, radial_index + 1, elevation_index + 1)],
+                    ])
+        downstream = []
+        upstream = []
+        crest = []
+        for station_index in range(len(stations) - 1):
+            for zi, z in enumerate(elevations):
+                del z
+                if zi == len(elevations) - 1:
+                    continue
+                downstream.append([
+                    node_ids[(station_index, 0, zi)],
+                    node_ids[(station_index + 1, 0, zi)],
+                    node_ids[(station_index + 1, 0, zi + 1)],
+                    node_ids[(station_index, 0, zi + 1)],
+                ])
+                upstream.append([
+                    node_ids[(station_index, 2, zi)],
+                    node_ids[(station_index + 1, 2, zi)],
+                    node_ids[(station_index + 1, 2, zi + 1)],
+                    node_ids[(station_index, 2, zi + 1)],
+                ])
+            for radial_index in range(len(radii) - 1):
+                crest.append([
+                    node_ids[(station_index, radial_index, len(elevations) - 1)],
+                    node_ids[(station_index + 1, radial_index, len(elevations) - 1)],
+                    node_ids[(station_index + 1, radial_index + 1, len(elevations) - 1)],
+                    node_ids[(station_index, radial_index + 1, len(elevations) - 1)],
+                ])
+        arrays = {
+            "nodes": np.asarray(points, dtype=float),
+            "hexa8_wall": np.asarray(cells, dtype=np.int64),
+            "tri3_downstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_upstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_crest": np.empty((0, 3), dtype=np.int64),
+            "quad4_downstream": np.asarray(downstream, dtype=np.int64),
+            "quad4_upstream": np.asarray(upstream, dtype=np.int64),
+            "quad4_crest": np.asarray(crest, dtype=np.int64),
+        }
+
+        regions = add_bonded_wall_regions(arrays)
+
+        np.testing.assert_array_equal(
+            regions["wall_region_id_hexa8_wall"],
+            np.repeat(np.arange(1, 7), 2 * 6),
+        )
+        np.testing.assert_allclose(
+            regions["wall_region_requested_chainage_m"],
+            [55.0, 76.0, 97.0, 118.0, 139.0],
+        )
+        np.testing.assert_allclose(
+            regions["wall_region_actual_chainage_m"],
+            [54.8, 76.2, 97.0, 117.8, 139.2],
+        )
+        np.testing.assert_allclose(
+            regions["wall_region_chainage_snap_error_m"],
+            [-0.2, 0.2, 0.0, -0.2, 0.2],
+        )
+        self.assertEqual(len(regions["dormant_wall_region_quad_faces"]), 60)
+        np.testing.assert_array_equal(
+            regions["dormant_wall_region_quad_boundary_ids"],
+            np.repeat(np.arange(1, 6), 12),
+        )
+        selected = downstream_wall_region_joint_faces(
+            regions, [2, 4], 0.5
+        )
+        np.testing.assert_array_equal(
+            selected["selected_joint_ids"], [2, 4]
+        )
+        np.testing.assert_array_equal(
+            np.unique(selected["quad_line_indices"]), [1, 3]
+        )
+        selected_stations = 80.0 * np.arctan2(
+            regions["nodes"][selected["quads"], 0],
+            regions["nodes"][selected["quads"], 1],
+        )
+        self.assertLess(np.ptp(selected_stations), 84.0)
+        self.assertTrue(np.all(
+            np.ptp(selected_stations, axis=1) < 1.0e-6
+        ))
+
+        regions.update({
+            "source_node_ids": np.arange(
+                len(regions["nodes"]), dtype=np.int64
+            ),
+            "seg2_wall_foundation_springs": np.asarray(
+                [[0, 1]], dtype=np.int64
+            ),
+            "wall_foundation_tributary_area_m2": np.asarray([1.0]),
+            "interface_stiffness_n_per_m": np.asarray(
+                [[1.0e8, 1.0e8, 2.5e8]]
+            ),
+            "interface_names": np.asarray(["foundation"]),
+            "tetra4_bedrock": np.empty((0, 4), dtype=np.int64),
+            "support_nodes": np.empty(0, dtype=np.int64),
+            "heel_contact_pairs": np.empty((0, 2), dtype=np.int64),
+            "heel_contact_normals": np.empty((0, 3), dtype=float),
+            "tri3_heel_wall": np.empty((0, 3), dtype=np.int64),
+            "tri3_heel_foundation": np.empty((0, 3), dtype=np.int64),
+        })
+        from Aster.dam_joint_baseline import with_vertical_downstream_crack
+
+        controlled = with_vertical_downstream_crack(
+            regions,
+            97.0,
+            0.5,
+            youngs_modulus_pa=35.0e9,
+            poisson_ratio=0.2,
+            element_size_m=0.5,
+            prescribed_opening_m=0.004,
+            wall_region_joint_ids=[2],
+        )
+        self.assertFalse(bool(
+            controlled["controlled_crack_unilateral_joints"]
+        ))
+        self.assertEqual(
+            len(controlled["controlled_crack_spring_rows"]),
+            len(controlled["heel_contact_pairs"]),
+        )
+        self.assertGreater(
+            len(controlled["controlled_crack_spring_rows"]), 0
+        )
+
+        configured = add_bonded_wall_regions(
+            arrays,
+            {
+                "damage_selection": {
+                    "damaged_downstream_joints_m": {
+                        "joint_1": 118,
+                        "joint_2": None,
+                        "joint_3": 76,
+                        "joint_4": 55,
+                        "joint_5": None,
+                    }
+                }
+            },
+        )
+        np.testing.assert_array_equal(
+            configured["wall_region_active_joint_ids"], [1, 3, 4]
+        )
+        np.testing.assert_allclose(
+            configured["wall_region_actual_chainage_m"],
+            [117.8, np.nan, 76.2, 54.8, np.nan],
+            equal_nan=True,
+        )
+        self.assertTrue(np.all(np.isin(
+            np.concatenate([
+                configured["wall_region_id_hexa8_wall"],
+            ]),
+            [1, 2, 3, 4],
+        )))
+        unjointed = add_bonded_wall_regions(
+            arrays,
+            {
+                "damage_selection": {
+                    "damaged_downstream_joints_m": {
+                        f"joint_{index}": None for index in range(1, 6)
+                    }
+                }
+            },
+        )
+        self.assertEqual(len(unjointed["dormant_wall_region_quad_faces"]), 0)
+        np.testing.assert_array_equal(
+            np.unique(unjointed["wall_region_id_hexa8_wall"]), [1]
+        )
+
     def test_orphan_outer_support_nodes_are_not_written_as_negative_med_ids(self):
         from Aster.build_three_body_mesh_arrays import _retained_support
 

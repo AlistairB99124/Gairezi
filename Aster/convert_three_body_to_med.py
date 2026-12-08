@@ -54,7 +54,9 @@ def _med_connectivity(norm_type: int, row: np.ndarray) -> list[int]:
 
 
 def _build_level(name: str, dim: int, node_coords: "mc.DataArrayDouble",
-                  cell_blocks: list[tuple[int, np.ndarray, str]]) -> tuple["mc.MEDCouplingUMesh", list["mc.DataArrayInt"]]:
+                  cell_blocks: list[tuple[int, np.ndarray, str]],
+                  *,
+                  return_permutation: bool = False):
     """Build one mesh level from ``(norm_type, connectivity, group_name)``
     blocks (every row of a block shares the same group), same ordering/group
     convention as ``convert_arrays_to_med.py``."""
@@ -78,6 +80,11 @@ def _build_level(name: str, dim: int, node_coords: "mc.DataArrayDouble",
         arr = mc.DataArrayInt.New(remapped)
         arr.setName(group_name)
         group_arrays.append(arr)
+    if return_permutation:
+        return mesh, group_arrays, np.asarray(
+            [old_to_new[row] for row in range(total_cells)],
+            dtype=np.int64,
+        )
     return mesh, group_arrays
 
 
@@ -200,7 +207,53 @@ def convert(npz_path: Path, med_path: Path) -> None:
         volume_blocks.append((mc.NORM_HEXA8, data["hexa8_joints"], "JOINTS"))
     if mixed_joints and "penta6_joints" in data and len(data["penta6_joints"]):
         volume_blocks.append((mc.NORM_PENTA6, data["penta6_joints"], "JOINTS"))
-    volume_mesh, volume_group_arrays = _build_level(MESH_NAME, 3, coords, volume_blocks)
+    volume_mesh, volume_group_arrays, volume_old_to_new = _build_level(
+        MESH_NAME, 3, coords, volume_blocks, return_permutation=True
+    )
+    if "wall_region_count" in data:
+        region_source_rows: list[tuple[int, str]] = []
+        block_offset = 0
+        for key in (
+            "hexa20_wall"
+            if hexa20_wall
+            else "hexa8_wall",
+            "tetra4_wall",
+            "hexa20_crest"
+            if "hexa20_crest" in data
+            else "hexa8_crest",
+            "tetra4_crest",
+            "hexa20_foundation"
+            if "hexa20_foundation" in data
+            else "hexa8_foundation",
+            "tetra4_foundation",
+        ):
+            rows = np.asarray(
+                data[key], dtype=np.int64
+            ) if key in data else np.empty((0, 1), dtype=np.int64)
+            region_source_rows.extend(
+                (block_offset + row, key) for row in range(len(rows))
+            )
+            block_offset += len(rows)
+        region_count = int(data["wall_region_count"])
+        region_source_ids: dict[int, list[int]] = {
+            region: [] for region in range(1, region_count + 1)
+        }
+        consumed: dict[str, int] = {key: 0 for unused, key in region_source_rows}
+        for old_index, key in region_source_rows:
+            local = consumed[key]
+            region_ids = np.asarray(
+                data[f"wall_region_id_{key}"], dtype=np.int64
+            )
+            region_source_ids[int(region_ids[local])].append(old_index)
+            consumed[key] += 1
+        for region, old_ids in region_source_ids.items():
+            if not old_ids:
+                continue
+            group = mc.DataArrayInt.New(
+                np.asarray(volume_old_to_new)[old_ids].tolist()
+            )
+            group.setName(f"WALL_REGION_{region}")
+            volume_group_arrays.append(group)
     if "concrete_body_ids" in data and not native_wall:
         for body, name in ((1, "WALL"), (3, "FOUNDATION")):
             ids = np.flatnonzero(data["concrete_body_ids"] == body)
@@ -265,7 +318,7 @@ def convert(npz_path: Path, med_path: Path) -> None:
     face_blocks = []
     omit_bedrock_faces = bool(
         data.get("controlled_crack_omit_redundant_bedrock_faces", False)
-    )
+    ) and bool(data.get("controlled_crack_unilateral_joints", False))
     for name, group in (
         ("tri3_upstream", "UPSTREAM"), ("tri3_downstream", "DOWNSTREAM"),
         ("tri3_crest", "CREST"), ("tri3_rock_bottom", "ROCK_BOTTOM"),

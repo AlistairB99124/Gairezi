@@ -45,6 +45,7 @@ BASE_JOINT_TANGENTIAL_HARDENING_PA_PER_M = 1.25e10
 CONTROLLED_CRACK_RESIDUAL_STIFFNESS_FRACTION = 1.0e-3
 FULL_HEEL_RESIDUAL_STIFFNESS_FRACTION = 1.0e-1
 FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M = 12.5e-3
+DEFAULT_WALL_REGION_CRACK_OPENING_M = 12.5e-3
 SMALL_STRAIN_DISPLACEMENT_FRACTION = 1.0e-2
 
 
@@ -67,6 +68,28 @@ def heel_joint_enabled(config: dict) -> bool:
 
 def vertical_joint_enabled(config: dict) -> bool:
     selection = config.get("damage_selection") or {}
+    configured_joints = selection.get("damaged_downstream_joints_m")
+    if isinstance(configured_joints, dict):
+        if any(
+            configured_joints.get(f"joint_{index}") is not None
+            for index in range(1, 6)
+        ):
+            return (
+                float(selection.get("damaged_downstream_depth_m", 0.0))
+                > 0.0
+            )
+    selected_region_joints = (
+        ()
+        if isinstance(configured_joints, dict)
+        else selection.get("wall_region_joints_to_crack", ())
+    )
+    if (
+        isinstance(selected_region_joints, list)
+        and any(value is True for value in selected_region_joints)
+    ):
+        return float(
+            selection.get("downstream_crack_radial_depth_m", 0.0)
+        ) > 0.0
     if "use_downstream_wall_cracking" in selection:
         return (
             selection.get("use_downstream_wall_cracking") is True
@@ -115,8 +138,23 @@ def residual_stiffness_fraction(config: dict) -> float:
     )
 
 
+def wall_region_crack_opening_m(config: dict) -> float:
+    selection = config.get("damage_selection") or {}
+    return float(
+        selection.get(
+            "wall_region_crack_opening_m",
+            DEFAULT_WALL_REGION_CRACK_OPENING_M,
+        )
+    )
+
+
 def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def finite_float_or_none(value: object) -> float | None:
+    result = float(value)
+    return result if math.isfinite(result) else None
 
 
 def constitutive_law(config: dict) -> str:
@@ -586,7 +624,7 @@ def render_case(
         line_search = "    RECH_LINEAIRE=_F(METHODE='CORDE', ITER_LINE_MAXI=12),\n"
 
     contact_argument = "    CONTACT=HEEL_CONTACT,\n" if use_contact else ""
-    continuum_relation = law if unilateral_joints else "ELAS" if heel_joint else law
+    continuum_relation = "ELAS" if heel_joint else law
     gravity_line_search = (
         "    RECH_LINEAIRE=_F(METHODE='CORDE', ITER_LINE_MAXI=12),\n"
         if unilateral_joints or not heel_joint
@@ -787,7 +825,7 @@ _compression_pilot_descending = (
 """
         damage_code = (
             "_compression_damage_maxima = {}"
-            if heel_joint and not unilateral_joints
+            if heel_joint
             else """
 def _compression_damage(field, group):
     values = []
@@ -816,18 +854,17 @@ for _compression_group in ('WALL', 'WALL_TETRA', 'CREST_BODY', 'FOUNDATION'):
         if heel_joint and not unilateral_joints:
             law_limitations = """[
         'The controlled-crack route uses an elastic concrete continuum.',
-        'Downstream wall and crest interfaces use JOINT_MECA_FROT unilateral normal contact with compression and friction.',
-        'The full-heel route retains reduced residual interface springs; legacy narrow-band modes use unilateral contact.',
-        'Tension is relieved only at explicitly selected downstream interfaces; a small 1 kPa adhesion regularizes initial contact.',
+        'Selected wall and foundation interfaces use reduced-stiffness residual springs after the gravity preload.',
+        'Every selected node pair receives the configured controlled opening in the crack report.',
+        'Tension is relieved only at the explicitly selected interfaces, whose residual springs regularize the activated state.',
         'The concrete continuum does not soften outside the controlled contact band.',
         'The client-proposed controlled crack is not a propagated or engineering-validated fracture model.',
     ]"""
-        else:
-            if unilateral_joints:
-                law_limitations = """[
+        if unilateral_joints:
+            law_limitations = """[
         'Downstream wall and crest interfaces use JOINT_MECA_FROT unilateral normal contact with compression and friction.',
-        'The concrete continuum retains ENDO_ORTH_BETON tensile/compression damage around the explicit crack bank.',
-        'Joint traction and continuum principal stress are different quantities: principal tension may remain tangentially in the concrete.',
+        'The concrete continuum is elastic while explicit joints carry the release of normal tension.',
+        'Using continuum damage at the same time as dense explicit joints can drive the material tangent singular as contact states change.',
         'The client-proposed controlled crack is not a propagated or engineering-validated fracture model.',
     ]"""
         calibration_code = f"""
@@ -1298,6 +1335,62 @@ if {heel_joint!r}:
         np.asarray(_volume_region, dtype=np.int32),
         np.zeros(len(_crack_faces), dtype=np.int32),
     ])
+    _dormant_region_faces = np.asarray(
+        _crack_state.get('dormant_region_faces', ()),
+        dtype=np.int64).reshape(-1, 3)
+    _dormant_region_boundary_ids = np.asarray(
+        _crack_state.get('dormant_region_boundary_ids', ()),
+        dtype=np.int32)
+    if len(_dormant_region_faces) != len(_dormant_region_boundary_ids):
+        raise RuntimeError('Dormant wall-region boundary metadata is inconsistent')
+    _wall_region_by_cell = {{}}
+    for _region_id in range(
+        1, int(_crack_state.get('wall_region_count', 0)) + 1
+    ):
+        for _cell in MAIL.getCells(f'WALL_REGION_{{_region_id}}'):
+            _wall_region_by_cell[int(_cell)] = _region_id
+    _result_wall_region_id = np.asarray([
+        _wall_region_by_cell.get(int(_cell), 0)
+        for _region_name, _region_id in (
+            ('WALL', 1), ('WALL_TETRA', 1), ('CREST_BODY', 5),
+            ('FOUNDATION', 3), ('BEDROCK', 2),
+        )
+        for _cell in MAIL.getCells(_region_name)
+    ], dtype=np.int32)
+    _result_cells += list(_dormant_region_faces)
+    _result_offsets = np.cumsum([len(row) for row in _result_cells])
+    _result_types += [5] * len(_dormant_region_faces)
+    _result_connectivity = np.concatenate(_result_cells)
+    _result_opening = np.concatenate([
+        _result_opening,
+        np.zeros(len(_dormant_region_faces), dtype=float),
+    ])
+    _result_is_crack = np.concatenate([
+        _result_is_crack,
+        np.zeros(len(_dormant_region_faces), dtype=np.int32),
+    ])
+    _result_interface_id = np.concatenate([
+        _result_interface_id,
+        np.zeros(len(_dormant_region_faces), dtype=np.int32),
+    ])
+    _result_region = np.concatenate([
+        _result_region,
+        np.zeros(len(_dormant_region_faces), dtype=np.int32),
+    ])
+    _result_wall_region_id = np.concatenate([
+        _result_wall_region_id,
+        np.zeros(
+            len(_crack_faces) + len(_dormant_region_faces),
+            dtype=np.int32,
+        ),
+    ])
+    _result_dormant_boundary_id = np.concatenate([
+        np.zeros(
+            len(_volume_connectivity) + len(_crack_faces),
+            dtype=np.int32,
+        ),
+        _dormant_region_boundary_ids,
+    ])
     _result_nodal_tensors = np.zeros(
         (MAIL.getNumberOfNodes(), 3, 3), dtype=float
     )
@@ -1398,6 +1491,9 @@ if {heel_joint!r}:
             ('Controlled_Crack_Interface', _result_is_crack, 'Int32'),
             ('Crack_Interface_Id', _result_interface_id, 'Int32'),
             ('Region_Id', _result_region, 'Int32'),
+            ('Wall_Region_Id', _result_wall_region_id, 'Int32'),
+            ('Dormant_Region_Boundary_Id',
+             _result_dormant_boundary_id, 'Int32'),
         ):
             _vtu.write(
                 f'<DataArray type=\"{{_type}}\" Name=\"{{_name}}\" '
@@ -1537,6 +1633,12 @@ def run(
         )
         is True
     )
+    bonded_regions_enabled = (
+        config["damage_selection"].get(
+            "use_bonded_wall_regions"
+        )
+        is True
+    )
     z_contour_enabled = (
         vertical_joint
         and config["damage_selection"].get(
@@ -1544,6 +1646,30 @@ def run(
         )
         is True
     )
+    configured_region_joints = config["damage_selection"].get(
+        "damaged_downstream_joints_m"
+    )
+    region_joint_ids = (
+        tuple(
+            index
+            for index in range(1, 6)
+            if configured_region_joints.get(f"joint_{index}") is not None
+        )
+        if isinstance(configured_region_joints, dict)
+        else tuple(
+            index
+            for index, selected in enumerate(
+                config["damage_selection"].get(
+                    "wall_region_joints_to_crack", ()
+                ),
+                start=1,
+            )
+            if selected is True
+        )
+    )
+    if region_joint_ids:
+        all_edges_enabled = False
+        z_contour_enabled = False
     arrays_path = baseline_dir / "three_body_mesh_arrays.npz"
     if not arrays_path.is_file():
         raise ValueError("Compression-only analysis requires three_body_mesh_arrays.npz")
@@ -1570,6 +1696,10 @@ def run(
 
         with np.load(arrays_path, allow_pickle=False) as stored:
             arrays = {key: stored[key] for key in stored.files}
+            if bonded_regions_enabled:
+                from Aster.wall_regions import add_bonded_wall_regions
+
+                arrays = add_bonded_wall_regions(arrays)
             joint_arrays = arrays
             if horizontal_joint and mode == "upstream_heel_depth":
                 joint_arrays = with_upstream_heel_depth_contact(
@@ -1648,11 +1778,13 @@ def run(
                         "use_downstream_wall_cracking"
                     )
                     is True
+                    or bool(region_joint_ids)
                 )
                 lattice_enabled = (
                     downstream_enabled
                     and not all_edges_enabled
                     and not z_contour_enabled
+                    and not region_joint_ids
                 )
                 joint_arrays = with_vertical_downstream_crack(
                     joint_arrays,
@@ -1665,7 +1797,9 @@ def run(
                     float(
                         config["damage_selection"].get(
                             (
-                                "downstream_crack_radial_depth_m"
+                                "damaged_downstream_depth_m"
+                                if region_joint_ids
+                                else "downstream_crack_radial_depth_m"
                                 if downstream_enabled
                                 else "vertical_crack_depth_m"
                             ),
@@ -1682,7 +1816,9 @@ def run(
                         config["geometry"]["global_element_size_m"]
                     ),
                     prescribed_opening_m=(
-                        FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                        wall_region_crack_opening_m(config)
+                        if region_joint_ids
+                        else FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
                     ),
                     additional_count=(
                         0
@@ -1708,6 +1844,7 @@ def run(
                     lattice_enabled=lattice_enabled,
                     all_edges_enabled=all_edges_enabled,
                     z_contour_enabled=z_contour_enabled,
+                    wall_region_joint_ids=region_joint_ids,
                     elevation_m=float(
                         config["damage_selection"].get(
                             "downstream_crack_z_m", -20.0
@@ -1768,6 +1905,21 @@ def run(
                     )
                 )
                 else
+                "combined_heel_and_wall_region_joints"
+                if (
+                    horizontal_joint
+                    and vertical_joint
+                    and len(
+                        np.asarray(
+                            joint_arrays.get(
+                                "controlled_crack_wall_region_joint_ids",
+                                (),
+                            ),
+                            dtype=np.int64,
+                        )
+                    )
+                )
+                else
                 "combined_heel_and_downstream_z_contour"
                 if (
                     horizontal_joint
@@ -1806,6 +1958,22 @@ def run(
                     joint_arrays.get(
                         "controlled_crack_all_edges_enabled",
                         np.asarray(False),
+                    )
+                )
+                else
+                (
+                    "Upstream heel plus selected native radial wall-region "
+                    "joint shells"
+                )
+                if horizontal_joint
+                and vertical_joint
+                and len(
+                    np.asarray(
+                        joint_arrays.get(
+                            "controlled_crack_wall_region_joint_ids",
+                            (),
+                        ),
+                        dtype=np.int64,
                     )
                 )
                 else
@@ -1910,14 +2078,43 @@ def run(
             ),
             "activation_residual_spring_fraction":
                 residual_stiffness_fraction(config),
-            "initial_opening_m": (
-                FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
-                if mode in ("upstream_heel_depth", "vertical_downstream")
+            "interface_model": (
+                "controlled_reduced_springs"
+                if region_joint_ids
+                else "upstream_heel_reduced_springs"
+                if horizontal_joint
+                else "controlled_joint"
+            ),
+            "wall_region_crack_opening_m": (
+                wall_region_crack_opening_m(config)
+                if region_joint_ids
                 else 0.0
+            ),
+            "selection_scope": (
+                "wall_region_joints_from_downstream_face_inward"
+                if region_joint_ids
+                else "controlled_crack"
+            ),
+            "initial_opening_m": (
+                max(
+                    FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                    if horizontal_joint
+                    else 0.0,
+                    wall_region_crack_opening_m(config)
+                    if region_joint_ids
+                    else FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                    if vertical_joint
+                    and mode == "vertical_downstream"
+                    else 0.0,
+                )
             ),
             "initial_state": (
                 "uniform_prescribed_opening"
-                if mode in ("upstream_heel_depth", "vertical_downstream")
+                if horizontal_joint
+                or (vertical_joint and (
+                    bool(region_joint_ids)
+                    or mode == "vertical_downstream"
+                ))
                 else "closed"
             ),
             "interfaces": [
@@ -1928,6 +2125,60 @@ def run(
                 )
                 if active
             ],
+            "wall_region_count": int(
+                joint_arrays.get("wall_region_count", np.asarray(0))
+            ),
+            "dormant_region_faces": (
+                np.vstack([
+                    *[
+                        np.asarray(face)[list(indices)]
+                        for face in np.asarray(
+                            joint_arrays.get(
+                                "dormant_wall_region_quad_faces",
+                                np.empty((0, 4), dtype=np.int64),
+                            ),
+                            dtype=np.int64,
+                        ).reshape(-1, 4)
+                        for indices in ((0, 1, 2), (0, 2, 3))
+                    ],
+                    *np.asarray(
+                        joint_arrays.get(
+                            "dormant_wall_region_tri_faces",
+                            np.empty((0, 3), dtype=np.int64),
+                        ),
+                        dtype=np.int64,
+                    ).reshape(-1, 3),
+                ]).tolist()
+                if (
+                    len(joint_arrays.get("dormant_wall_region_quad_faces", ()))
+                    or len(
+                        joint_arrays.get(
+                            "dormant_wall_region_tri_faces", ()
+                        )
+                    )
+                )
+                else []
+            ),
+            "dormant_region_boundary_ids": (
+                [
+                    int(boundary_id)
+                    for boundary_id in np.asarray(
+                        joint_arrays.get(
+                            "dormant_wall_region_quad_boundary_ids",
+                            np.empty(0, dtype=np.int64),
+                        ),
+                        dtype=np.int64,
+                    )
+                    for unused in range(2)
+                ]
+                + np.asarray(
+                    joint_arrays.get(
+                        "dormant_wall_region_tri_boundary_ids",
+                        np.empty(0, dtype=np.int64),
+                    ),
+                    dtype=np.int64,
+                ).tolist()
+            ),
             "source_baseline_sha256": hashlib.sha256(
                 (baseline_dir / "case.comm").read_bytes()
             ).hexdigest(),
@@ -1970,21 +2221,51 @@ def run(
                 "requested_chainages_m": np.asarray(
                     joint_arrays["controlled_crack_requested_chainages_m"],
                     dtype=float,
-                ).tolist(),
+                ).tolist() if "controlled_crack_requested_chainages_m" in joint_arrays
+                and np.isfinite(np.asarray(
+                    joint_arrays["controlled_crack_requested_chainages_m"],
+                    dtype=float,
+                )).all() else [
+                    finite_float_or_none(value)
+                    for value in np.asarray(
+                        joint_arrays["controlled_crack_requested_chainages_m"],
+                        dtype=float,
+                    )
+                ],
                 "actual_chainages_m": np.asarray(
                     joint_arrays["controlled_crack_actual_chainages_m"],
                     dtype=float,
-                ).tolist(),
+                ).tolist() if np.isfinite(np.asarray(
+                    joint_arrays["controlled_crack_actual_chainages_m"],
+                    dtype=float,
+                )).all() else [
+                    finite_float_or_none(value)
+                    for value in np.asarray(
+                        joint_arrays["controlled_crack_actual_chainages_m"],
+                        dtype=float,
+                    )
+                ],
                 "chainage_snaps_m": np.asarray(
                     joint_arrays["controlled_crack_chainage_snaps_m"],
                     dtype=float,
-                ).tolist(),
+                ).tolist() if np.isfinite(np.asarray(
+                    joint_arrays["controlled_crack_chainage_snaps_m"],
+                    dtype=float,
+                )).all() else [
+                    finite_float_or_none(value)
+                    for value in np.asarray(
+                        joint_arrays["controlled_crack_chainage_snaps_m"],
+                        dtype=float,
+                    )
+                ],
                 "vertical_crack_additional_count": int(
                     joint_arrays["controlled_crack_additional_count"]
                 ),
                 "vertical_crack_spacing_m": float(
                     joint_arrays["controlled_crack_spacing_m"]
-                ),
+                ) if math.isfinite(float(
+                    joint_arrays["controlled_crack_spacing_m"]
+                )) else 0.0,
                 "vertical_crack_native_face_counts": np.asarray(
                     joint_arrays["controlled_crack_native_face_counts"],
                     dtype=np.int64,
@@ -2081,6 +2362,59 @@ def run(
                         np.asarray(False),
                     )
                 ),
+                "wall_region_joints_to_crack": np.asarray(
+                    joint_arrays.get(
+                        "controlled_crack_wall_region_joint_ids",
+                        np.empty(0, dtype=np.int64),
+                    ),
+                    dtype=np.int64,
+                ).tolist(),
+                "wall_region_joint_metadata": [
+                    {
+                        "joint_id": int(index),
+                        "reference_chainage_m": finite_float_or_none(
+                            np.asarray(
+                                joint_arrays[
+                                    "wall_region_requested_chainage_m"
+                                ],
+                                dtype=float,
+                            )[index - 1]
+                        ),
+                        "actual_chainage_m": finite_float_or_none(
+                            np.asarray(
+                                joint_arrays[
+                                    "wall_region_actual_chainage_m"
+                                ],
+                                dtype=float,
+                            )[index - 1]
+                        ),
+                        "chainage_snap_error_m": finite_float_or_none(
+                            np.asarray(
+                                joint_arrays[
+                                    "wall_region_chainage_snap_error_m"
+                                ],
+                                dtype=float,
+                            )[index - 1]
+                        ),
+                        "selected": bool(
+                            index in np.asarray(
+                                joint_arrays.get(
+                                    "controlled_crack_wall_region_joint_ids",
+                                    (),
+                                ),
+                                dtype=np.int64,
+                            )
+                        ),
+                    }
+                    for index in range(
+                        1,
+                        int(
+                            joint_arrays.get(
+                                "wall_region_count", np.asarray(0)
+                            )
+                        ),
+                    )
+                ],
                 "downstream_z_reference_height_fraction": (
                     float(
                         joint_arrays[
@@ -2199,6 +2533,32 @@ def run(
                     config["cohesive_selected_target_lower_pa"],
                 )
             )
+        if controlled_crack_initial_state is not None:
+            pair_interface_ids = np.asarray(
+                controlled_crack_initial_state["pair_interface_ids"],
+                dtype=np.int64,
+            )
+            prescribed_openings = np.full(
+                len(pair_interface_ids),
+                wall_region_crack_opening_m(config)
+                if region_joint_ids
+                else 0.0,
+                dtype=float,
+            )
+            prescribed_openings[pair_interface_ids == 1] = (
+                FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                if horizontal_joint
+                else 0.0
+            )
+            if vertical_joint and not region_joint_ids and (
+                mode == "vertical_downstream"
+            ):
+                prescribed_openings[pair_interface_ids != 1] = (
+                    FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                )
+            controlled_crack_initial_state["pair_prescribed_openings_m"] = (
+                prescribed_openings.tolist()
+            )
         if bool(
             joint_arrays.get(
                 "controlled_crack_unilateral_joints", np.asarray(False)
@@ -2221,16 +2581,6 @@ def run(
                     BASE_JOINT_TANGENTIAL_STIFFNESS_PA_PER_M
                 ),
                 "unilateral_friction_coefficient": BASE_JOINT_FRICTION,
-                "pair_prescribed_openings_m": [
-                    (
-                        FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
-                        if int(interface_id) == 1
-                        else 0.0
-                    )
-                    for interface_id in controlled_crack_initial_state[
-                        "pair_interface_ids"
-                    ]
-                ],
             })
         (run_dir / "controlled_crack_initial_state.json").write_text(
             json.dumps(controlled_crack_initial_state, indent=2, allow_nan=False)
@@ -2289,6 +2639,17 @@ def run(
                     joint_arrays.get(
                         "controlled_crack_all_edges_enabled",
                         np.asarray(False),
+                    )
+                )
+            )
+            else
+            "combined_heel_and_wall_region_joints"
+            if (
+                horizontal_joint
+                and vertical_joint
+                and bool(
+                    controlled_crack_initial_state.get(
+                        "wall_region_joints_to_crack", ()
                     )
                 )
             )

@@ -414,7 +414,7 @@ class CompressionOnlyTests(unittest.TestCase):
         self.assertIn("MODELISATION='3D_JOINT'", case)
         self.assertIn("JOINT_MECA_FROT", case)
         self.assertIn("GROUP_MA='JOINTS'", case)
-        self.assertIn("RELATION='ENDO_ORTH_BETON'", case)
+        self.assertNotIn("RELATION='ENDO_ORTH_BETON'", case)
         self.assertIn("maximum_downstream_joint_normal_traction_pa", case)
         gravity_block = case.split("RESU = STAT_NON_LINE(", 1)[1].split(
             "FULL_LOAD_TIMES", 1
@@ -424,7 +424,7 @@ class CompressionOnlyTests(unittest.TestCase):
             "RELATION='ELAS'", gravity_block
         )
         self.assertIn(
-            "RELATION='ENDO_ORTH_BETON'", full_block
+            "RELATION='ELAS'", full_block
         )
         self.assertIn("ITER_INTE_MAXI=100", case)
         self.assertIn("SUBD_NIVEAU=8", case)
@@ -432,6 +432,61 @@ class CompressionOnlyTests(unittest.TestCase):
         self.assertEqual(case.count("RELATION='JOINT_MECA_FROT'"), 2)
         self.assertGreaterEqual(case.count("JUSQU_A=1.0, NOMBRE=10"), 1)
         self.assertEqual(case.count("METHODE='CORDE'"), 2)
+
+    def test_wall_region_joints_use_controlled_spring_openings(self):
+        draft = config()
+        draft["damage_selection"].update(
+            compression_constitutive_law="ENDO_ORTH_BETON",
+            use_bonded_wall_regions=True,
+            wall_region_joints_to_crack=[True, False, True, False, False],
+            wall_region_crack_opening_m=0.004,
+            downstream_crack_radial_depth_m=2.0,
+            endo_orth_beton={
+                "alpha": 0.87,
+                "k0_pa": 103.91371458895924,
+                "k1_pa": 9676828.160547769,
+                "k2": 0.0006,
+                "ecrob_pa": 449.94887894844123,
+                "ecrod_pa": 55296.16091741581,
+            },
+        )
+        case = compression_only.render_case(
+            JOINT_BASE_CASE,
+            draft,
+            Path("C:/Temp/compression_region_joints.comm"),
+            gravity_spring_lines=(
+                "        _F(GROUP_MA='SPR_WF_00000', REPERE='GLOBAL', "
+                "CARA='K_T_D_L', VALE=(1, 1, 1)),",
+            ),
+            crack_spring_lines=(
+                "        _F(GROUP_MA='SPR_WF_00000', REPERE='GLOBAL', "
+                "CARA='K_T_D_L', VALE=(0.1, 0.1, 0.1)),",
+            ),
+            heel_contact_pairs=[[1, 2], [3, 4]],
+            heel_contact_normals=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            crest_node_ids=[1],
+            controlled_crack_initial_state={
+                "initial_state": "uniform_prescribed_opening",
+                "initial_opening_m": 0.004,
+                "pair_prescribed_openings_m": [0.004, 0.004],
+                "pair_interfaces": [
+                    "downstream_horizontal_1",
+                    "downstream_horizontal_2",
+                ],
+                "pair_interface_ids": [2, 3],
+            },
+        )
+
+        compile(case, "compression_region_joints.comm", "exec")
+        self.assertNotIn("MODELISATION='3D_JOINT'", case)
+        self.assertNotIn("JOINT_MECA_FROT", case)
+        self.assertIn("WALL_FOUNDATION_SPRINGS", case)
+        self.assertIn("0.004", case)
+        self.assertIn("pair_prescribed_openings_m", case)
+        self.assertIn("_relative_heel_contact_vector += (", case)
+        self.assertEqual(
+            compression_only.residual_stiffness_fraction(draft), 0.1
+        )
 
     def test_all_edge_compaction_is_persisted_before_med_conversion(self):
         arrays = {

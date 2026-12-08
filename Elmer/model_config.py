@@ -48,6 +48,11 @@ BEDROCK_ANALYSIS_MODES = {"full_volume", "elastic_layer"}
 DAMAGE_SELECTION_KEYS = {"use_compression_only", "use_wall_foundation_joint",
                           "use_vertical_wall_joint",
                           "use_downstream_wall_cracking",
+                          "use_bonded_wall_regions",
+                          "wall_region_joints_to_crack",
+                          "wall_region_crack_opening_m",
+                          "damaged_downstream_joints_m",
+                          "damaged_downstream_depth_m",
                           "use_all_downstream_element_edges",
                           "use_downstream_z_crack",
                           "downstream_crack_radial_depth_m",
@@ -979,6 +984,7 @@ class _ConfigValidator:
                 for key in (
                     "heel_crack_depth_m",
                     "downstream_crack_radial_depth_m",
+                    "damaged_downstream_depth_m",
                     "vertical_crack_depth_m",
                 ):
                     depth = selection.get(key)
@@ -1092,6 +1098,79 @@ class _ConfigValidator:
                     "damage_selection.use_downstream_z_crack",
                     "must be a boolean",
                 )
+        if selection is not None and "use_bonded_wall_regions" in selection:
+            if type(selection["use_bonded_wall_regions"]) is not bool:
+                self.issue(
+                    "damage_selection.use_bonded_wall_regions",
+                    "must be a boolean",
+                )
+        if (
+            selection is not None
+            and "wall_region_joints_to_crack" in selection
+        ):
+            selected_joints = selection["wall_region_joints_to_crack"]
+            if (
+                not isinstance(selected_joints, list)
+                or len(selected_joints) != 5
+                or any(type(value) is not bool for value in selected_joints)
+            ):
+                self.issue(
+                    "damage_selection.wall_region_joints_to_crack",
+                    "must be an array of exactly five booleans",
+                )
+            elif any(selected_joints) and selection.get(
+                "use_bonded_wall_regions"
+            ) is not True:
+                self.issue(
+                    "damage_selection.wall_region_joints_to_crack",
+                    "requires use_bonded_wall_regions to be true",
+                )
+            elif any(selected_joints) and (
+                selection.get("use_downstream_z_crack") is True
+                or selection.get("use_all_downstream_element_edges") is True
+            ):
+                self.issue(
+                    "damage_selection.wall_region_joints_to_crack",
+                    "cannot be combined with Z-contour or all-edge mode",
+                )
+        if selection is not None and "damaged_downstream_joints_m" in selection:
+            joints = selection["damaged_downstream_joints_m"]
+            path = "damage_selection.damaged_downstream_joints_m"
+            expected = {f"joint_{index}" for index in range(1, 6)}
+            if not isinstance(joints, Mapping):
+                self.issue(path, "must be an object")
+            else:
+                for unexpected in sorted(set(joints) - expected):
+                    self.issue(f"{path}.{unexpected}", "is not supported")
+                for index in range(1, 6):
+                    name = f"joint_{index}"
+                    value = joints.get(name)
+                    if value is None:
+                        continue
+                    if type(value) is not int:
+                        self.issue(
+                            f"{path}.{name}",
+                            "must be an integer or null",
+                        )
+                if selection.get("use_bonded_wall_regions") is not True:
+                    self.issue(
+                        path,
+                        "requires use_bonded_wall_regions to be true",
+                    )
+        if selection is not None and "wall_region_crack_opening_m" in selection:
+            self.field_number(
+                selection,
+                "wall_region_crack_opening_m",
+                "damage_selection",
+                positive=True,
+            )
+        if selection is not None and "damaged_downstream_depth_m" in selection:
+            self.field_number(
+                selection,
+                "damaged_downstream_depth_m",
+                "damage_selection",
+                nonnegative=True,
+            )
         if (
             selection is not None
             and selection.get("use_downstream_z_crack") is True

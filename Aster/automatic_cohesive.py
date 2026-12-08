@@ -809,9 +809,16 @@ def _split_mixed_wall_for_joints(
         result[key] = rows
     result_keys = [
         key for key in (
-            "hexa8_wall", "tetra4_wall", "hexa8_crest", "tetra4_crest"
+            "hexa8_wall", "tetra4_wall", "hexa8_crest", "tetra4_crest",
+            "hexa8_foundation", "tetra4_foundation",
         )
-        if len(arrays.get(key, ()))
+        if (
+            len(arrays.get(key, ()))
+            and (
+                not key.endswith("foundation")
+                or bool(arrays.get("wall_region_include_foundation", False))
+            )
+        )
     ]
     for key, changed_rows in zip(result_keys, changed):
         result[key] = changed_rows

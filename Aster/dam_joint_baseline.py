@@ -1607,6 +1607,13 @@ def downstream_wall_all_element_faces(
     }
 
 
+def controlled_crack_omits_bedrock_faces(
+    wall_region_joint_ids: tuple[int, ...] | list[int] = (),
+) -> bool:
+    """Bedrock face groups are redundant only for 3D_JOINT wall cracks."""
+    return not bool(wall_region_joint_ids)
+
+
 def with_vertical_downstream_crack(
     arrays: dict,
     chainage_m: float,
@@ -1621,6 +1628,7 @@ def with_vertical_downstream_crack(
     lattice_enabled: bool = False,
     all_edges_enabled: bool = False,
     z_contour_enabled: bool = False,
+    wall_region_joint_ids: tuple[int, ...] | list[int] = (),
     elevation_m: float = -20.0,
     elevation_anchor_m: float = -20.0,
     reference_radius_m: float = 80.0,
@@ -1631,10 +1639,18 @@ def with_vertical_downstream_crack(
         relieve_neighbourhoods,
         split_for_joints,
     )
+    from Aster.wall_regions import downstream_wall_region_joint_faces
 
     selected = (
         downstream_wall_all_element_faces(arrays, depth_m)
         if all_edges_enabled
+        else
+        downstream_wall_region_joint_faces(
+            arrays,
+            list(wall_region_joint_ids),
+            depth_m,
+        )
+        if wall_region_joint_ids
         else
         downstream_z_contour_crack_faces(
             arrays,
@@ -1879,6 +1895,48 @@ def with_vertical_downstream_crack(
         selected_pairs.append(key)
         selected_normals.append(np.asarray(node_normals[key[0]], dtype=float))
 
+    if wall_region_joint_ids:
+        base_areas = np.asarray(
+            original_areas, dtype=float
+        ).reshape(-1)
+        base_stiffness = np.asarray(
+            original_stiffness, dtype=float
+        ).reshape(-1, 3)
+        supported = (
+            np.isfinite(base_areas)
+            & (base_areas > 0.0)
+            & np.isfinite(base_stiffness).all(axis=1)
+        )
+        if not np.any(supported):
+            raise JointCaseError(
+                "Vertical region springs require positive foundation "
+                "tributary areas"
+            )
+        stiffness_per_area = np.median(
+            base_stiffness[supported] / base_areas[supported, None],
+            axis=0,
+        )
+        if not np.isfinite(stiffness_per_area).all() or np.any(
+            stiffness_per_area <= 0.0
+        ):
+            raise JointCaseError(
+                "Vertical region spring stiffness density is invalid"
+            )
+        for pair in pairs:
+            area = float(pair_areas[pair])
+            if not math.isfinite(area) or area <= 0.0:
+                raise JointCaseError(
+                    "Vertical region spring has no positive tributary area"
+                )
+            joint_id = int(pair_plane_indices[pair]) + 1
+            rebuilt_pairs.append(np.asarray(pair, dtype=np.int64))
+            rebuilt_areas.append(area)
+            rebuilt_stiffness.append(
+                np.asarray(area * stiffness_per_area, dtype=float)
+            )
+            rebuilt_names.append(f"wall_region_joint_{joint_id}")
+            selected_rows.append(len(rebuilt_pairs) - 1)
+
     tip_max_stiffness = max(
         np.asarray(rebuilt_stiffness, dtype=float).max(initial=1.0),
         1.0,
@@ -1958,7 +2016,12 @@ def with_vertical_downstream_crack(
             selected.get("line_orientations", ()),
             selected.get("line_indices_within_orientation", ()),
         ))
-        if lattice_enabled or z_contour_enabled or all_edges_enabled
+        if (
+            lattice_enabled
+            or z_contour_enabled
+            or all_edges_enabled
+            or wall_region_joint_ids
+        )
         else [
             ("vertical", int(index))
             for index in range(
@@ -1969,7 +2032,12 @@ def with_vertical_downstream_crack(
     line_names = np.asarray([
         (
             f"downstream_{orientation}_{line_index + 1}"
-            if lattice_enabled or z_contour_enabled or all_edges_enabled
+            if (
+                lattice_enabled
+                or z_contour_enabled
+                or all_edges_enabled
+                or wall_region_joint_ids
+            )
             else f"vertical_downstream_{line_index + 2}"
         )
         for orientation, line_index in line_sources
@@ -2027,13 +2095,21 @@ def with_vertical_downstream_crack(
     split_arrays["controlled_crack_z_contour_enabled"] = np.asarray(
         z_contour_enabled
     )
+    split_arrays["controlled_crack_wall_region_joint_ids"] = np.asarray(
+        selected.get("selected_joint_ids", ()), dtype=np.int64
+    )
+    split_arrays["controlled_crack_prescribed_opening_m"] = np.asarray(
+        prescribed_opening_m, dtype=float
+    )
     if z_contour_enabled:
         split_arrays["controlled_crack_reference_height_fraction"] = (
             np.asarray(selected["reference_height_fraction"], dtype=float)
         )
-    split_arrays["controlled_crack_unilateral_joints"] = np.asarray(True)
-    split_arrays["controlled_crack_omit_redundant_bedrock_faces"] = (
-        np.asarray(True)
+    split_arrays["controlled_crack_unilateral_joints"] = np.asarray(
+        not bool(wall_region_joint_ids)
+    )
+    split_arrays["controlled_crack_omit_redundant_bedrock_faces"] = np.asarray(
+        controlled_crack_omits_bedrock_faces(wall_region_joint_ids)
     )
     split_arrays["controlled_crack_neighbourhood_relief_copies"] = np.asarray(
         split.get("relief_copies", 0)

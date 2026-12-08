@@ -195,6 +195,18 @@ the sloping/stepped wall contour instead of remaining at one global elevation.
 It uses the same radial-depth control and is mutually exclusive with lattice and all-edge
 selection; the independent wall/foundation heel crack can remain enabled.
 
+The fixed six-region wall mode creates five full-width native elevation
+contours and labels the wall/crest cells `WALL_REGION_1` through
+`WALL_REGION_6` in MED and ParaView. The reference contours are z =
+`-25/-20/-15/-10/-5 m` at the central 95–100 m section and follow native
+courses toward the banks until they terminate at the crest.
+`wall_region_joints_to_crack` is a five-item boolean array ordered from lowest
+to highest reference elevation. Checked contours become unilateral joint
+interfaces; unchecked contours remain bonded/dormant metadata. Every checked
+contour spans the full wall width, while
+`downstream_crack_radial_depth_m` controls how far inward from the downstream
+face each joint is active.
+
 An additional experimental checkbox, `use_all_downstream_element_edges`,
 selects every shared interior facet in the wall and separate crest body reached
 from the downstream face instead of the regular lattice. It uses the same
@@ -210,20 +222,26 @@ normal contact in compression, and Coulomb shear friction. The heel remains
 on its separate residual-spring model, and hydraulic pressure is ramped over
 the joint solve rather than applied as an instantaneous full load. For
 unilateral-joint runs, gravity/contact preload is established elastically;
-`ENDO_ORTH_BETON` damage starts with the hydraulic stage. This avoids driving
-the local damage integrator through the artificial gravity ramp at the same
-time as contact active-set changes. Local constitutive Newton uses 100
-iterations and the configured Code_Aster subdivision limit (default eight).
+the selected wall joints are configurable vertical, chainage-aligned planes
+and use the same controlled-crack spring activation as the upstream
+wall/foundation interface. `damage_selection.damaged_downstream_joints_m`
+contains five nullable integer entries, `joint_1` through `joint_5`; a null
+entry removes that joint and the numbering is independent of chainage order.
+Every configured plane snaps to a distinct native radial element face. Each
+active joint receives `wall_region_crack_opening_m`, while
+`damaged_downstream_depth_m` independently controls how far the opening extends
+from the downstream face toward the upstream face. These joints do not use
+`3D_JOINT` contact resolution. Other downstream lattice modes retain their
+existing radial-depth control and unilateral joint formulation.
 The checked-in default uses the regular 10 m lattice at 2 m radial depth rather
 than the experimental all-edge mode. Unilateral gravity and hydraulic loads are
 both ramped in ten stages for contact stability; crack water pressure is off by
 default because that pressure law is not assigned to these controlled joints.
 
-Vertical lines snap to exact native radial interfaces. Horizontal lines are
-mesh-constrained: one predominantly horizontal interface nearest each requested
-elevation is selected in each chainage/radial column, so actual z can vary
-slightly with the wall seat. Requested and actual geometry are recorded for
-every line, and duplicate snapped vertical planes are rejected.
+Vertical lines, including the five regional joints, snap to exact native radial
+interfaces. The regional requested and actual chainages, snap errors and
+selected radial depth are recorded for every line, and duplicate snapped
+vertical planes are rejected.
 
 The shipped default enables the upstream-heel crack and downstream lattice
 together. In `result.vtu`, `Crack_Interface_Id = 1` identifies the heel

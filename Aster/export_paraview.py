@@ -12,6 +12,7 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     points = np.asarray(arrays["nodes"], dtype=float)
     blocks = []
     body_ids = []
+    wall_region_ids = []
     body_labels = []
     named_bodies = {}
     if "hexa20_wall" in arrays and len(arrays["hexa20_wall"]):
@@ -19,6 +20,13 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
             arrays["hexa20_wall"], dtype=np.int64
         )))
         body_ids.append(np.full(len(arrays["hexa20_wall"]), 1, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa20_wall",
+                np.zeros(len(arrays["hexa20_wall"]), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("wall", len(arrays["hexa20_wall"])))
         named_bodies["wall"] = (
             "hexahedron20", np.asarray(arrays["hexa20_wall"], dtype=np.int64), 1
@@ -28,6 +36,13 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
             arrays["hexa8_wall"], dtype=np.int64
         )))
         body_ids.append(np.full(len(arrays["hexa8_wall"]), 1, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa8_wall",
+                np.zeros(len(arrays["hexa8_wall"]), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("wall", len(arrays["hexa8_wall"])))
         named_bodies["wall"] = (
             "hexahedron", np.asarray(arrays["hexa8_wall"], dtype=np.int64), 1
@@ -37,6 +52,13 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         body = np.asarray(arrays["concrete_body_ids"], dtype=np.int64)
         blocks.append(("tetra", concrete))
         body_ids.append(body.astype(np.int32, copy=False))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_tetra4_concrete",
+                np.zeros(len(concrete), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("concrete", len(concrete)))
         named_bodies["wall"] = (
             "tetra", concrete[body == 1], 1
@@ -51,6 +73,13 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     if len(wall_tet):
         blocks.append(("tetra", wall_tet))
         body_ids.append(np.full(len(wall_tet), 1, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_tetra4_wall",
+                np.zeros(len(wall_tet), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("wall_transition", len(wall_tet)))
         named_bodies["wall_transition"] = ("tetra", wall_tet, 1)
     crest_hex20 = np.asarray(arrays.get(
@@ -65,16 +94,37 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     if len(crest_hex20):
         blocks.append(("hexahedron20", crest_hex20))
         body_ids.append(np.full(len(crest_hex20), 5, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa20_crest",
+                np.zeros(len(crest_hex20), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("crest", len(crest_hex20)))
         named_bodies["crest"] = ("hexahedron20", crest_hex20, 5)
     elif len(crest_hex):
         blocks.append(("hexahedron", crest_hex))
         body_ids.append(np.full(len(crest_hex), 5, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa8_crest",
+                np.zeros(len(crest_hex), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("crest", len(crest_hex)))
         named_bodies["crest"] = ("hexahedron", crest_hex, 5)
     if len(crest_tet):
         blocks.append(("tetra", crest_tet))
         body_ids.append(np.full(len(crest_tet), 5, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_tetra4_crest",
+                np.zeros(len(crest_tet), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("crest_fill", len(crest_tet)))
         named_bodies["crest_fill"] = ("tetra", crest_tet, 5)
     foundation_hex20 = np.asarray(arrays.get(
@@ -89,16 +139,37 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     if len(foundation_hex20):
         blocks.append(("hexahedron20", foundation_hex20))
         body_ids.append(np.full(len(foundation_hex20), 3, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa20_foundation",
+                np.zeros(len(foundation_hex20), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("foundation", len(foundation_hex20)))
         named_bodies["foundation"] = ("hexahedron20", foundation_hex20, 3)
     elif len(foundation_hex):
         blocks.append(("hexahedron", foundation_hex))
         body_ids.append(np.full(len(foundation_hex), 3, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_hexa8_foundation",
+                np.zeros(len(foundation_hex), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("foundation", len(foundation_hex)))
         named_bodies["foundation"] = ("hexahedron", foundation_hex, 3)
     if len(foundation_tet):
         blocks.append(("tetra", foundation_tet))
         body_ids.append(np.full(len(foundation_tet), 3, dtype=np.int32))
+        wall_region_ids.append(np.asarray(
+            arrays.get(
+                "wall_region_id_tetra4_foundation",
+                np.zeros(len(foundation_tet), dtype=np.int32),
+            ),
+            dtype=np.int32,
+        ))
         body_labels.append(("foundation_wedge", len(foundation_tet)))
         named_bodies["foundation_wedge"] = ("tetra", foundation_tet, 3)
     bedrock_hex = np.asarray(arrays.get(
@@ -110,11 +181,13 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
     if len(bedrock_hex):
         blocks.append(("hexahedron", bedrock_hex))
         body_ids.append(np.full(len(bedrock_hex), 2, dtype=np.int32))
+        wall_region_ids.append(np.zeros(len(bedrock_hex), dtype=np.int32))
         body_labels.append(("bedrock", len(bedrock_hex)))
         named_bodies["bedrock"] = ("hexahedron", bedrock_hex, 2)
     elif len(bedrock_tet):
         blocks.append(("tetra", bedrock_tet))
         body_ids.append(np.full(len(bedrock_tet), 2, dtype=np.int32))
+        wall_region_ids.append(np.zeros(len(bedrock_tet), dtype=np.int32))
         body_labels.append(("bedrock", len(bedrock_tet)))
         named_bodies["bedrock"] = ("tetra", bedrock_tet, 2)
 
@@ -136,6 +209,63 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         named_bodies["foundation_bedrock_contact"] = (
             "triangle", foundation_bedrock_contact, 18
         )
+    dormant_quads = np.asarray(
+        arrays.get(
+            "dormant_wall_region_quad_faces",
+            np.empty((0, 4), dtype=np.int64),
+        ),
+        dtype=np.int64,
+    ).reshape(-1, 4)
+    dormant_quad_ids = np.asarray(
+        arrays.get(
+            "dormant_wall_region_quad_boundary_ids",
+            np.empty(0, dtype=np.int64),
+        ),
+        dtype=np.int32,
+    )
+    dormant_tris = np.asarray(
+        arrays.get(
+            "dormant_wall_region_tri_faces",
+            np.empty((0, 3), dtype=np.int64),
+        ),
+        dtype=np.int64,
+    ).reshape(-1, 3)
+    dormant_tri_ids = np.asarray(
+        arrays.get(
+            "dormant_wall_region_tri_boundary_ids",
+            np.empty(0, dtype=np.int64),
+        ),
+        dtype=np.int32,
+    )
+    dormant_blocks = []
+    if len(dormant_quads):
+        if len(dormant_quad_ids) != len(dormant_quads):
+            raise ValueError("Dormant wall-region quad IDs are inconsistent")
+        dormant_blocks.append((
+            np.vstack((
+                dormant_quads[:, [0, 1, 2]],
+                dormant_quads[:, [0, 2, 3]],
+            )),
+            np.concatenate((dormant_quad_ids, dormant_quad_ids)),
+        ))
+    if len(dormant_tris):
+        if len(dormant_tri_ids) != len(dormant_tris):
+            raise ValueError("Dormant wall-region triangle IDs are inconsistent")
+        dormant_blocks.append((dormant_tris, dormant_tri_ids))
+    dormant_ids_by_block = [
+        np.zeros(len(ids), dtype=np.int32) for ids in body_ids
+    ]
+    for cells, boundary_ids in dormant_blocks:
+        blocks.append(("triangle", cells))
+        body_ids.append(np.full(len(cells), 19, dtype=np.int32))
+        wall_region_ids.append(np.zeros(len(cells), dtype=np.int32))
+        dormant_ids_by_block.append(boundary_ids)
+    if dormant_blocks:
+        named_bodies["wall_region_boundaries"] = (
+            "triangle",
+            np.vstack([cells for cells, unused in dormant_blocks]),
+            19,
+        )
     output.mkdir(parents=True, exist_ok=True)
     path = output / "whole_model_topology.vtu"
     meshio.write(
@@ -143,7 +273,11 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         meshio.Mesh(
             points,
             blocks,
-            cell_data={"GeometryIds": body_ids},
+            cell_data={
+                "GeometryIds": body_ids,
+                "Wall_Region_Id": wall_region_ids,
+                "Dormant_Region_Boundary_Id": dormant_ids_by_block,
+            },
         ),
     )
     vtm_root = ET.Element(
@@ -157,18 +291,51 @@ def export_whole_model_topology(arrays: dict, output: Path) -> dict:
         "foundation", "foundation_wedge",
         "bedrock",
         "wall_foundation_contact", "foundation_bedrock_contact",
+        "wall_region_boundaries",
     )):
         if name not in named_bodies:
             continue
         cell_type, cells, geometry_id = named_bodies[name]
         body_path = output / f"whole_model_{name}.vtu"
+        region_ids = np.zeros(len(cells), dtype=np.int32)
+        key = {
+            "wall": (
+                "wall_region_id_hexa20_wall"
+                if "hexa20_wall" in arrays
+                else "wall_region_id_hexa8_wall"
+            ),
+            "wall_transition": "wall_region_id_tetra4_wall",
+            "crest": (
+                "wall_region_id_hexa20_crest"
+                if "hexa20_crest" in arrays
+                else "wall_region_id_hexa8_crest"
+            ),
+            "crest_fill": "wall_region_id_tetra4_crest",
+            "foundation": (
+                "wall_region_id_hexa20_foundation"
+                if "hexa20_foundation" in arrays
+                else "wall_region_id_hexa8_foundation"
+            ),
+            "foundation_wedge": "wall_region_id_tetra4_foundation",
+        }.get(name)
+        if key in arrays:
+            region_ids = np.asarray(arrays[key], dtype=np.int32)
+        boundary_ids = np.zeros(len(cells), dtype=np.int32)
+        if name == "wall_region_boundaries":
+            boundary_ids = np.concatenate([
+                ids for unused, ids in dormant_blocks
+            ])
         meshio.write(
             body_path,
             meshio.Mesh(
                 points, [(cell_type, cells)],
-                cell_data={"GeometryIds": [
-                    np.full(len(cells), geometry_id, dtype=np.int32)
-                ]},
+                cell_data={
+                    "GeometryIds": [
+                        np.full(len(cells), geometry_id, dtype=np.int32)
+                    ],
+                    "Wall_Region_Id": [region_ids],
+                    "Dormant_Region_Boundary_Id": [boundary_ids],
+                },
             ),
         )
         body_files.append(str(body_path.resolve()))

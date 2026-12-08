@@ -136,6 +136,14 @@ class WholeModelTopologyTests(unittest.TestCase):
             "hexa8_bedrock": np.empty((0, 8), dtype=np.int64),
             "tri3_wall_foundation_contact": np.asarray([[0, 1, 2]]),
             "tri3_foundation_bedrock_contact": np.asarray([[8, 9, 10]]),
+            "wall_region_id_hexa8_wall": np.asarray([3], dtype=np.int64),
+            "wall_region_id_hexa8_crest": np.asarray([6], dtype=np.int64),
+            "dormant_wall_region_quad_faces": np.asarray(
+                [[0, 1, 5, 4]], dtype=np.int64
+            ),
+            "dormant_wall_region_quad_boundary_ids": np.asarray(
+                [2], dtype=np.int64
+            ),
         }
         with tempfile.TemporaryDirectory() as directory:
             result = export_whole_model_topology(arrays, Path(directory))
@@ -149,10 +157,24 @@ class WholeModelTopologyTests(unittest.TestCase):
                 "Crest",
                 "Wall Foundation Contact",
                 "Foundation Bedrock Contact",
+                "Wall Region Boundaries",
             })
             self.assertEqual(
                 result["bodies"],
                 {"wall": 1, "crest": 1, "foundation": 1, "bedrock": 1},
+            )
+            import meshio
+
+            mesh = meshio.read(result["vtu"])
+            self.assertIn("Wall_Region_Id", mesh.cell_data)
+            self.assertIn("Dormant_Region_Boundary_Id", mesh.cell_data)
+            all_region_ids = np.concatenate(mesh.cell_data["Wall_Region_Id"])
+            all_boundary_ids = np.concatenate(
+                mesh.cell_data["Dormant_Region_Boundary_Id"]
+            )
+            self.assertTrue(np.isin([3, 6], np.unique(all_region_ids)).all())
+            self.assertEqual(
+                int(np.count_nonzero(all_boundary_ids == 2)), 2
             )
 
 
