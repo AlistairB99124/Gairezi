@@ -380,6 +380,10 @@ def prepare(
             "snapped_step_contour_indices": list(
                 concrete.snapped_step_contour_indices
             ),
+            "requested_step_elevation_ranges_m": [
+                [float(value_range[0]), float(value_range[1])]
+                for value_range in concrete.snapped_step_elevation_ranges_m
+            ],
             "snapped_step_elevation_ranges_m": [
                 list(value_range)
                 for value_range in concrete.snapped_step_elevation_ranges_m
@@ -559,6 +563,16 @@ def prepare(
     if fill_definition is not None:
         # validate_config limits the fill to a bonded wall on a foundation with the elastic-layer support.
         from .regions.mortar_fill import build_mortar_fill
+        from .regions.tetrahedral import split_face
+        concrete = replace(
+            concrete,
+            boundaries=[
+                (tag, triangle)
+                for tag, face in concrete.boundaries
+                for triangle in split_face(tuple(face))
+                if len(set(triangle)) == 3
+            ],
+        )
         fill = build_mortar_fill(fill_definition, concrete.nodes, concrete.boundaries)
     if fill is not None:
         offset = len(concrete.nodes)
@@ -1465,7 +1479,14 @@ def _prepare_elastic_layer(
         ],
         "purpose": "Preliminary wall-on-compliant-bedrock elastic-layer analysis",
         "joints": "spring",
-        "interface_stiffness_n_per_m3": solver_stiffness,
+        "interface_stiffness_n_per_m3": {
+            **solver_stiffness,
+            **{
+                name: value
+                for name, value in stiffness.items()
+                if isinstance(pair_contract.get(name), dict)
+            },
+        },
         "interface_stiffness_sources": {
             **{joint["name"]: WALL_JOINT_SOURCE for joint in joint_list},
             **({} if foundation is None or bonded_foundation else {
@@ -1475,7 +1496,8 @@ def _prepare_elastic_layer(
         },
         "spring_pairs": {
             name: value if isinstance(value, dict) else list(value)
-            for name, value in pair_contract.items() if name in stiffness
+            for name, value in pair_contract.items()
+            if name.split("/")[0] in stiffness
         },
         "wall_connection": "spring_jointed_blocks" if joint_list else "single_monolithic_body",
         "wall_joints": joint_list,
@@ -1486,6 +1508,7 @@ def _prepare_elastic_layer(
             "wall": WALL_BODY,
             **({"foundation": 2} if foundation is not None else {}),
             **({"mortar_fill": 3} if fill is not None else {}),
+            **({"crest": 5} if 5 in concrete.region_ids else {}),
         },
         "source_body_ids": {
             "wall": WALL_BODY,

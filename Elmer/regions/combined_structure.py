@@ -548,6 +548,15 @@ def audit_combined_structure(mesh: CombinedStructure) -> dict[str, object]:
         if is_wall_joint_boundary_id(boundary_id)
         for node_id in face
     }
+    exact_joint_levels = tuple(
+        round(float(level), 9) for level in mesh.wall_joint_levels_m
+    )
+    joint_nodes.update(
+        node_id
+        for node_id, point in enumerate(mesh.nodes)
+        if node_id in duplicate_nodes
+        and round(float(point[2]), 9) in exact_joint_levels
+    )
     if duplicate_nodes - joint_nodes:
         examples = []
         for coordinates, node_ids in coordinate_node_ids.items():

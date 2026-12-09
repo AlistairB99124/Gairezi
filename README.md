@@ -218,25 +218,31 @@ substantially higher than the regular lattice. The topology and compact MED
 conversion are verified; a complete native all-edge 20k solve may exceed the
 agent verification limit. Downstream wall/crest faces now use native
 `JOINT_MECA_FROT` 3D joint elements: near-zero tensile adhesion, unilateral
-normal contact in compression, and Coulomb shear friction. The heel remains
-on its separate residual-spring model, and hydraulic pressure is ramped over
-the joint solve rather than applied as an instantaneous full load. For
-unilateral-joint runs, gravity/contact preload is established elastically;
-the selected wall joints are configurable vertical, chainage-aligned planes
-and use the same controlled-crack spring activation as the upstream
+normal contact in compression, and Coulomb shear friction. Hydraulic pressure
+is ramped over the joint solve rather than applied as an instantaneous full
+load. For unilateral-joint runs, gravity/contact preload is established
+elastically; the selected wall joints are configurable vertical,
+chainage-aligned planes and use the same contact mechanism as the upstream
 wall/foundation interface. `damage_selection.damaged_downstream_joints_m`
 contains five nullable integer entries, `joint_1` through `joint_5`; a null
 entry removes that joint and the numbering is independent of chainage order.
-Every configured plane snaps to a distinct native radial element face. Each
-active joint receives `wall_region_crack_opening_m`, while
+Every configured plane snaps to a distinct native radial element face and is
+extended through the wall, crest, and foundation. Each active joint receives
+`wall_region_crack_opening_m`, while
 `damaged_downstream_depth_m` independently controls how far the opening extends
-from the downstream face toward the upstream face. These joints do not use
-`3D_JOINT` contact resolution. Other downstream lattice modes retain their
-existing radial-depth control and unilateral joint formulation.
+from the downstream face toward the upstream face. The configured opening is a
+physical formation displacement: selected slave faces are opened, the imposed
+opening is released in smaller increments, and hydraulic loading begins after
+release. Open points carry no normal tension; closed points carry compression
+through `JOINT_MECA_FROT`. The same unilateral staging is used for the selected
+upstream wall/foundation heel. Final reporting uses solved opening and contact
+traction rather than a synthetic opening offset.
 The checked-in default uses the regular 10 m lattice at 2 m radial depth rather
 than the experimental all-edge mode. Unilateral gravity and hydraulic loads are
-both ramped in ten stages for contact stability; crack water pressure is off by
-default because that pressure law is not assigned to these controlled joints.
+both ramped for contact stability. Controlled-crack formation/release uses 40
+increments so compression can recover progressively; crack water pressure is
+off by default because that pressure law is not assigned to these controlled
+joints.
 
 Vertical lines, including the five regional joints, snap to exact native radial
 interfaces. The regional requested and actual chainages, snap errors and

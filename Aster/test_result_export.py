@@ -138,6 +138,7 @@ class WholeModelTopologyTests(unittest.TestCase):
             "tri3_foundation_bedrock_contact": np.asarray([[8, 9, 10]]),
             "wall_region_id_hexa8_wall": np.asarray([3], dtype=np.int64),
             "wall_region_id_hexa8_crest": np.asarray([6], dtype=np.int64),
+            "wall_region_id_hexa8_foundation": np.asarray([3], dtype=np.int64),
             "dormant_wall_region_quad_faces": np.asarray(
                 [[0, 1, 5, 4]], dtype=np.int64
             ),
@@ -165,6 +166,13 @@ class WholeModelTopologyTests(unittest.TestCase):
             )
             import meshio
 
+            foundation = meshio.read(
+                Path(directory) / "whole_model_foundation.vtu"
+            )
+            self.assertEqual(
+                int(foundation.cell_data["Wall_Region_Id"][0][0]),
+                3,
+            )
             mesh = meshio.read(result["vtu"])
             self.assertIn("Wall_Region_Id", mesh.cell_data)
             self.assertIn("Dormant_Region_Boundary_Id", mesh.cell_data)

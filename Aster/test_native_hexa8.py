@@ -40,6 +40,30 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_only_true_exterior_concrete_faces_are_exported(self):
+        from Aster.build_three_body_mesh_arrays import (
+            _exterior_concrete_faces,
+        )
+
+        cells = np.asarray([
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [8, 9, 10, 11, 12, 13, 14, 15],
+        ], dtype=np.int64)
+        external = _exterior_concrete_faces(
+            np.asarray([[0, 1, 5, 4]], dtype=np.int64),
+            (cells,),
+        )
+        np.testing.assert_array_equal(external, [[0, 1, 5, 4]])
+        adjacent = np.asarray([
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [1, 16, 17, 2, 5, 18, 19, 6],
+        ], dtype=np.int64)
+        internal = _exterior_concrete_faces(
+            np.asarray([[1, 2, 6, 5]], dtype=np.int64),
+            (adjacent,),
+        )
+        self.assertEqual(len(internal), 0)
+
     def test_six_bonded_wall_regions_follow_native_vertical_chainages(self):
         points = []
         node_ids = {}
@@ -182,7 +206,7 @@ class NativeHexa8Tests(unittest.TestCase):
             prescribed_opening_m=0.004,
             wall_region_joint_ids=[2],
         )
-        self.assertFalse(bool(
+        self.assertTrue(bool(
             controlled["controlled_crack_unilateral_joints"]
         ))
         self.assertEqual(
@@ -192,6 +216,19 @@ class NativeHexa8Tests(unittest.TestCase):
         self.assertGreater(
             len(controlled["controlled_crack_spring_rows"]), 0
         )
+        from Aster.mixed_topology import crackable_cell_inventory
+
+        without_foundation, unused_bodies, unused_widths = (
+            crackable_cell_inventory(regions)
+        )
+        del unused_bodies, unused_widths
+        regions["hexa8_foundation"] = np.asarray(
+            [regions["hexa8_wall"][0]], dtype=np.int64
+        )
+        with_foundation, bodies, widths = crackable_cell_inventory(regions)
+        self.assertEqual(len(with_foundation), len(without_foundation) + 1)
+        self.assertEqual(int(bodies[-1]), 3)
+        self.assertEqual(int(widths[-1]), 8)
 
         configured = add_bonded_wall_regions(
             arrays,

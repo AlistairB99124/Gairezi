@@ -276,82 +276,131 @@ def build_uniform_wall(
         element_size_m,
         max(-min(station_base_levels_m), 0.0) / smooth_course_count,
     )
-    interval_levels_m = [
-        [
+    interval_levels_m = []
+    for station_index in range(len(chainages_m) - 1):
+        left_seat = station_base_levels_m[station_index]
+        right_seat = station_base_levels_m[station_index + 1]
+        native_levels = [
             (
-                min(
-                    CREST_Z_M,
-                    station_base_levels_m[station_index]
-                    + index * course_spacing_m,
-                ),
-                min(
-                    CREST_Z_M,
-                    station_base_levels_m[station_index + 1]
-                    + index * course_spacing_m,
-                ),
+                min(CREST_Z_M, left_seat + index * course_spacing_m),
+                min(CREST_Z_M, right_seat + index * course_spacing_m),
             )
             for index in range(smooth_course_count + 1)
         ]
-        for station_index in range(len(chainages_m) - 1)
-    ]
-    step_contour_indices = []
-    if step_levels_m:
-        station_contours = np.asarray([
-            np.minimum(
-                CREST_Z_M,
-                seat_m
-                + np.arange(smooth_course_count + 1, dtype=float)
-                * course_spacing_m,
+        levels: list[tuple[float, float]] = []
+        for native_pair in native_levels:
+            split_pairs = [native_pair]
+            for step_m in step_levels_m:
+                crossed = []
+                for left_level, right_level in split_pairs:
+                    if (
+                        (left_level - step_m)
+                        * (right_level - step_m)
+                        < -tolerance * tolerance
+                    ):
+                        crossed.extend([
+                            (
+                                max(left_level, step_m),
+                                max(right_level, step_m),
+                            ),
+                            (
+                                min(left_level, step_m),
+                                min(right_level, step_m),
+                            ),
+                        ])
+                    else:
+                        crossed.append((left_level, right_level))
+                split_pairs = crossed
+            levels.extend(split_pairs)
+        for step_m in step_levels_m:
+            levels.append((
+                min(CREST_Z_M, max(left_seat, step_m)),
+                min(CREST_Z_M, max(right_seat, step_m)),
+            ))
+        levels.sort(key=lambda pair: (
+            0.5 * (pair[0] + pair[1]),
+            pair[0],
+            pair[1],
+        ))
+        deduplicated: list[tuple[float, float]] = []
+        for pair in levels:
+            rounded = (
+                round(float(pair[0]), 9),
+                round(float(pair[1]), 9),
             )
-            for seat_m in station_base_levels_m
-        ])
-        for requested_m in step_levels_m:
-            score = np.mean(
-                np.abs(station_contours - requested_m), axis=0
-            )
-            step_contour_indices.append(int(np.argmin(score)))
-        used_indices = set()
-        for position, contour_index in enumerate(step_contour_indices):
-            minimum = 1
-            maximum = smooth_course_count - 1
-            adjusted = min(max(contour_index, minimum), maximum)
-            while adjusted in used_indices and adjusted < maximum:
-                adjusted += 1
-            if adjusted in used_indices:
-                adjusted = next(
-                    index
-                    for index in range(1, smooth_course_count)
-                    if index not in used_indices
+            if not deduplicated or (
+                abs(deduplicated[-1][0] - rounded[0]) > tolerance
+                or abs(deduplicated[-1][1] - rounded[1]) > tolerance
+            ):
+                deduplicated.append(rounded)
+        separated: list[tuple[float, float]] = []
+        for pair in deduplicated:
+            fragments = [pair]
+            for step_m in step_levels_m:
+                next_fragments = []
+                for left_level, right_level in fragments:
+                    if (
+                        (left_level - step_m) * (right_level - step_m)
+                        < -tolerance * tolerance
+                    ):
+                        next_fragments.extend([
+                            (
+                                max(left_level, step_m),
+                                max(right_level, step_m),
+                            ),
+                            (
+                                min(left_level, step_m),
+                                min(right_level, step_m),
+                            ),
+                        ])
+                    else:
+                        next_fragments.append((left_level, right_level))
+                fragments = next_fragments
+            for fragment in fragments:
+                rounded_fragment = (
+                    round(float(fragment[0]), 9),
+                    round(float(fragment[1]), 9),
                 )
-            step_contour_indices[position] = adjusted
-            used_indices.add(adjusted)
+                if not separated or separated[-1] != rounded_fragment:
+                    separated.append(rounded_fragment)
+        deduplicated = separated
+        deduplicated.sort(key=lambda pair: (
+            0.5 * (pair[0] + pair[1]),
+            pair[0],
+            pair[1],
+        ))
+        cut_safe: list[tuple[float, float]] = []
+        for pair in deduplicated:
+            if cut_safe:
+                for step_m in step_levels_m:
+                    previous = cut_safe[-1]
+                    values = (*previous, *pair)
+                    if (
+                        min(values) < step_m - tolerance
+                        and max(values) > step_m + tolerance
+                    ):
+                        exact = (float(step_m), float(step_m))
+                        if exact != previous and exact != pair:
+                            cut_safe.append(exact)
+            if pair not in cut_safe[-1:]:
+                cut_safe.append(pair)
+        interval_levels_m.append(cut_safe)
     radii_m = radial_node_radii(downstream_radii_m, upstream_radius_m, element_size_m, extra_radial_fractions)
     step_joint_lattice = [
         {
             (
                 station_index,
-                round(
-                    float(min(
-                        CREST_Z_M,
-                        station_base_levels_m[station_index]
-                        + contour_index * course_spacing_m,
-                    )
-                    ),
-                    9,
-                ),
+                round(float(step_m), 9),
                 radial_index,
             )
             for station_index in range(len(chainages_m))
+            if station_base_levels_m[station_index] < step_m - tolerance
             for radial_index in range(len(radii_m))
         }
-        for contour_index in step_contour_indices
+        for step_m in step_levels_m
     ]
     snapped_step_elevation_ranges_m = tuple(
-        (
-            float(min(station_contours[:, index])),
-            float(max(station_contours[:, index])),
-        )
-        for index in step_contour_indices
+        (float(step_m), float(step_m)) for step_m in step_levels_m
     )
     base_levels_m = station_base_levels_m
     interval_mid_chainages_m = [
@@ -415,14 +464,6 @@ def build_uniform_wall(
 
     for station_index in range(len(chainages_m) - 1):
         levels = interval_levels_m[station_index]
-        active_step_contours = [
-            contour_index
-            for contour_index in step_contour_indices
-            if (
-                levels[contour_index][0] < CREST_Z_M - tolerance
-                or levels[contour_index][1] < CREST_Z_M - tolerance
-            )
-        ]
         interval_seat_m = interval_base_levels_m[station_index]
         left_seat_m = station_base_levels_m[station_index]
         right_seat_m = station_base_levels_m[station_index + 1]
@@ -461,13 +502,42 @@ def build_uniform_wall(
                     left_lower_m + right_lower_m
                     + left_upper_m + right_upper_m
                 )
-                # Keep the radial strip only where the wall at this course is thick enough.
-                if radii_m[radial_index] < tapered_wall_downstream_radius_at(wall, z_m, column_seat_m) - tolerance:
+                radial_lower_m = min(
+                    left_lower_m,
+                    right_lower_m,
+                    left_upper_m,
+                    right_upper_m,
+                )
+                radial_upper_m = max(
+                    left_lower_m,
+                    right_lower_m,
+                    left_upper_m,
+                    right_upper_m,
+                )
+                radial_test_z = 0.5 * (
+                    radial_lower_m + radial_upper_m
+                )
+                selected_downstream_radius = tapered_wall_downstream_radius_at(
+                    wall, radial_test_z, column_seat_m
+                )
+                if radii_m[radial_index] < selected_downstream_radius - tolerance:
+                    continue
+                step_ceilings = [
+                    top_z
+                    for top_z, width_m in bands[1:]
+                    if radii_m[radial_index]
+                    < upstream_radius_m - width_m + tolerance
+                ]
+                if step_ceilings and radial_upper_m > min(
+                    step_ceilings
+                ) + tolerance:
                     continue
                 source_hexa8_count += 1
                 block = (
-                    sum(layer_index < contour_index
-                        for contour_index in active_step_contours)
+                    sum(
+                        radial_upper_m <= step_m + tolerance
+                        for step_m in step_levels_m
+                    )
                     if split_joints else 0
                 )
                 if step_levels_m and z_m > max(step_levels_m) + tolerance:
@@ -505,8 +575,8 @@ def build_uniform_wall(
                 )
                 if split_joints:
                     expected_block_below = sum(
-                        layer_index < contour_index
-                        for contour_index in active_step_contours
+                        radial_upper_m <= step_m + tolerance
+                        for step_m in step_levels_m
                     )
                     if step_levels_m and z_m > max(step_levels_m) + tolerance:
                         expected_block_below = 0
@@ -517,7 +587,7 @@ def build_uniform_wall(
                         expected_block_below = 0
                     if block != expected_block_below:
                         raise ValueError(
-                            "Wall cell block does not match its snapped step contour"
+                            "Wall cell block does not match its exact step level"
                         )
                 for key in lattice_cell:
                     first_touch.setdefault(key, len(first_touch))
@@ -528,7 +598,10 @@ def build_uniform_wall(
                 )
                 keyed_cells.append((5, tuple(keyed_nodes[i] for i in order)))
                 keyed_region_ids.append(1)
-                if layer_index == 0:
+                if (
+                    abs(left_lower_m - left_seat_m) <= tolerance
+                    and abs(right_lower_m - right_seat_m) <= tolerance
+                ):
                     keyed_base_faces.append(tuple(keyed_nodes[:4]))
                     keyed_foundation_faces.append(
                         tuple(keyed_nodes[:4]))
@@ -547,6 +620,17 @@ def build_uniform_wall(
     end_tetrahedral_construction_hexahedra = 0
     for (element_type, cell), region_id in zip(keyed_cells, keyed_region_ids):
         numeric = tuple(node_ids[key] for key in cell)
+        cell_z = np.asarray([nodes[node_id - 1][2] for node_id in numeric])
+        if any(
+            cell_z.min() < step_m - tolerance
+            and cell_z.max() > step_m + tolerance
+            for step_m in step_levels_m
+        ):
+            raise ValueError(
+                "Construction cell crosses an exact thickness step without "
+                f"a conforming cut: z={sorted(set(map(float, cell_z)))}, "
+                f"keys={[item[0] for item in cell]}"
+            )
         station_index = min(
             key[0][0] for key in cell
         )
@@ -647,7 +731,9 @@ def build_uniform_wall(
         matching_joints = [
             index
             for index, contour_nodes in enumerate(step_joint_lattice)
-            if all(value in contour_nodes for value in face_lattice)
+            if split_joints
+            and tuple(sorted(face_lattice)) in joint_lattice_faces
+            and all(value in contour_nodes for value in face_lattice)
         ]
         matching_joint = (
             matching_joints[0]
@@ -656,7 +742,9 @@ def build_uniform_wall(
         )
         z_values_m = [nodes[value - 1][2] for value in face]
         on_step_plane = (
-            len(step_levels_m) > 0
+            split_joints
+            and tuple(sorted(face_lattice)) in joint_lattice_faces
+            and len(step_levels_m) > 0
             and max(z_values_m) - min(z_values_m) <= tolerance
             and any(
                 abs(z_values_m[0] - step_m) <= tolerance
@@ -670,8 +758,7 @@ def build_uniform_wall(
             for value in face_lattice
         )
         if not crest_tooth and (
-            tuple(sorted(face_lattice)) in joint_lattice_faces
-            or matching_joint is not None
+            matching_joint is not None
             or on_step_plane
         ):
             # Upper side of joint k belongs to block k, the lower side to block k + 1.
@@ -728,16 +815,19 @@ def build_uniform_wall(
             # Vertical riser where adjacent LEGO columns meet. It is part of the
             # excavation/ground seat, not an unrelated exterior wall face.
             boundary_id = BASE_BOUNDARY_ID
-        elif all(
-            thickening_inner_m - tolerance <= radius_m <= crest_downstream_m + tolerance
-            for radius_m in radii
-        ):
-            # Step treads and the exposed ends of thickened bands face downstream.
-            boundary_id = DOWNSTREAM_BOUNDARY_ID
         elif max(abs(station_m - start_chainage_m) for station_m in stations_m) < tolerance:
             boundary_id = LEFT_END_BOUNDARY_ID
         elif max(abs(station_m - end_chainage_m) for station_m in stations_m) < tolerance:
             boundary_id = RIGHT_END_BOUNDARY_ID
+        elif all(
+            thickening_inner_m - tolerance
+            <= radius_m
+            <= upstream_radius_m + tolerance
+            for radius_m in radii
+        ):
+            # Step treads, riser transitions and jagged wall-surface closure
+            # all face the downstream/outside side of the concrete volume.
+            boundary_id = DOWNSTREAM_BOUNDARY_ID
         else:
             boundary_id = OTHER_BOUNDARY_ID
         boundaries.append((boundary_id, face))
@@ -755,7 +845,7 @@ def build_uniform_wall(
         end_band_m, end_transition,
         end_tetrahedral_construction_hexahedra,
         course_spacing_m,
-        tuple(step_contour_indices),
+        tuple(range(len(step_levels_m))),
         snapped_step_elevation_ranges_m,
     )
 

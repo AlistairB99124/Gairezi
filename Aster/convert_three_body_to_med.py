@@ -203,13 +203,35 @@ def convert(npz_path: Path, med_path: Path) -> None:
     # as source metadata; those are not additional joint elements.
     mixed_joints = "tetra4_wall" in data and len(data["tetra4_wall"]) > 0
     # Both native joint types sort after TETRA4 in MED order, preserving body indices.
+    joint_source_start = sum(len(rows) for unused, rows, unused_name in volume_blocks)
+    joint_source_count = 0
     if "hexa8_joints" in data and len(data["hexa8_joints"]):
         volume_blocks.append((mc.NORM_HEXA8, data["hexa8_joints"], "JOINTS"))
+        joint_source_count += len(data["hexa8_joints"])
     if mixed_joints and "penta6_joints" in data and len(data["penta6_joints"]):
         volume_blocks.append((mc.NORM_PENTA6, data["penta6_joints"], "JOINTS"))
+        joint_source_count += len(data["penta6_joints"])
     volume_mesh, volume_group_arrays, volume_old_to_new = _build_level(
         MESH_NAME, 3, coords, volume_blocks, return_permutation=True
     )
+    if "controlled_crack_joint_cell_interface_ids" in data:
+        joint_interface_ids = np.asarray(
+            data["controlled_crack_joint_cell_interface_ids"],
+            dtype=np.int64,
+        )
+        if len(joint_interface_ids) != joint_source_count:
+            raise ValueError(
+                "Controlled crack joint cells and interface IDs differ"
+            )
+        for interface_id in np.unique(joint_interface_ids):
+            rows = np.flatnonzero(joint_interface_ids == interface_id)
+            group = mc.DataArrayInt.New(
+                np.asarray(volume_old_to_new)[
+                    joint_source_start + rows
+                ].tolist()
+            )
+            group.setName(f"CRK_JNT_{int(interface_id):05d}")
+            volume_group_arrays.append(group)
     if "wall_region_count" in data:
         region_source_rows: list[tuple[int, str]] = []
         block_offset = 0
@@ -346,6 +368,26 @@ def convert(npz_path: Path, med_path: Path) -> None:
     ):
         if name in data and len(data[name]):
             face_blocks.append((mc.NORM_QUAD8, data[name], group))
+    if (
+        "tri3_controlled_crack_slave_faces" in data
+        and "controlled_crack_slave_interface_ids" in data
+    ):
+        slave_faces = np.asarray(
+            data["tri3_controlled_crack_slave_faces"], dtype=np.int64
+        ).reshape(-1, 3)
+        slave_ids = np.asarray(
+            data["controlled_crack_slave_interface_ids"], dtype=np.int64
+        )
+        if len(slave_faces) != len(slave_ids):
+            raise ValueError(
+                "Controlled crack slave faces and interface IDs differ"
+            )
+        for interface_id in np.unique(slave_ids):
+            face_blocks.append((
+                mc.NORM_TRI3,
+                slave_faces[slave_ids == interface_id],
+                f"CRK_SLAVE_{int(interface_id):05d}",
+            ))
     face_mesh, face_group_arrays = _build_level(MESH_NAME, 2, coords, face_blocks)
 
     condensed = "condensed_gravity_load_n" in data

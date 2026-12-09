@@ -7,6 +7,7 @@ assembly. See Aster_Porting.md for the remaining elastic acceptance gates.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 import sys
 
@@ -17,6 +18,45 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "results" / "01_three_body_baseline"
+
+
+def _exterior_concrete_faces(
+    faces: np.ndarray,
+    concrete_blocks: tuple[np.ndarray, ...],
+) -> np.ndarray:
+    """Retain only tagged concrete faces owned by exactly one volume cell."""
+    from Elmer.regions.tetrahedral import split_face
+
+    owners: Counter[tuple[int, ...]] = Counter()
+    face_patterns = {
+        8: (
+            (0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        ),
+        4: (
+            (0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3),
+        ),
+    }
+    for block in concrete_blocks:
+        cells = np.asarray(block, dtype=np.int64)
+        if not len(cells):
+            continue
+        for cell in cells:
+            for pattern in face_patterns[int(cells.shape[1])]:
+                for triangle in split_face(tuple(
+                    int(cell[index]) for index in pattern
+                )):
+                    owners[tuple(sorted(map(int, triangle)))] += 1
+    retained = []
+    for face in np.asarray(faces, dtype=np.int64):
+        if all(
+            owners[tuple(sorted(map(int, triangle)))] == 1
+            for triangle in split_face(tuple(map(int, face)))
+        ):
+            retained.append(face)
+    return np.asarray(retained, dtype=np.int64).reshape(
+        -1, np.asarray(faces, dtype=np.int64).shape[1]
+    )
 
 
 def find_latest_source_mesh() -> Path | None:
@@ -974,6 +1014,13 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
     for name, faces in face_rows.items():
         if len(faces):
             face_rows[name] = faces[np.all(faces >= 0, axis=1)]
+
+    for name in ("tri3_upstream", "tri3_downstream", "tri3_crest",
+                 "quad4_upstream", "quad4_downstream", "quad4_crest"):
+        face_rows[name] = _exterior_concrete_faces(
+            face_rows[name],
+            (wall, tet_wall, hex_crest, tet_crest),
+        )
 
     from Aster.source_contract import source_springs
     if len(quads):

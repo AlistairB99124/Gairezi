@@ -308,10 +308,19 @@ class SteppedWallMeshTests(unittest.TestCase):
         self.assertGreater(treads[-10.0], 0)
         self.assertGreater(treads[-20.0], 0)
 
-    def test_every_wall_node_lies_on_a_horizontal_course(self):
-        # Step ledges must stay flat right up to the rock instead of sloping into it.
-        for _, _, z in self.mesh.nodes:
-            self.assertAlmostEqual(z / 0.5, round(z / 0.5), places=6)
+    def test_every_step_level_is_an_exact_horizontal_course(self):
+        # Native courses follow the sloped seat; only configured step planes must
+        # remain globally exact.
+        for level in (-10.0, -20.0):
+            matching = [
+                point for point in self.mesh.nodes
+                if abs(point[2] - level) <= 1.0e-9
+            ]
+            self.assertTrue(matching)
+            self.assertEqual(
+                {round(point[2], 9) for point in matching},
+                {level},
+            )
         # Cells in a thickened strip never rise above that strip's step level.
         for _, cell in self.mesh.cells:
             points = [self.mesh.nodes[node - 1] for node in cell]

@@ -36,6 +36,7 @@ DEFAULT_INTERNAL_NEWTON_ITERATIONS = 100
 DEFAULT_INTERNAL_RELATIVE_RESIDUAL = 1.0e-7
 WSL_WORK_ROOT = "/var/tmp/lamb_compression_only"
 PILOT_STEPS = 10
+CONTACT_LOAD_STEPS = 40
 PILOT_COEFFICIENT = 0.5
 BASE_JOINT_NORMAL_STIFFNESS_PA_PER_M = 1.25e11
 BASE_JOINT_TANGENTIAL_STIFFNESS_PA_PER_M = 1.25e11
@@ -148,6 +149,12 @@ def wall_region_crack_opening_m(config: dict) -> float:
     )
 
 
+def configured_wall_regions(arrays: dict, config: dict) -> dict:
+    from Aster.wall_regions import add_bonded_wall_regions
+
+    return add_bonded_wall_regions(arrays, config)
+
+
 def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -155,6 +162,13 @@ def file_hash(path: Path) -> str:
 def finite_float_or_none(value: object) -> float | None:
     result = float(value)
     return result if math.isfinite(result) else None
+
+
+def finite_float_list_or_none(values: object) -> list[float | None]:
+    return [
+        finite_float_or_none(value)
+        for value in np.asarray(values, dtype=float).reshape(-1)
+    ]
 
 
 def constitutive_law(config: dict) -> str:
@@ -365,11 +379,6 @@ def with_unilateral_downstream_joints(case: str) -> str:
         + "        _F(GROUP_MA='JOINTS', PHENOMENE='MECANIQUE', "
         "MODELISATION='3D_JOINT'),\n",
     )
-    case = case.replace(
-        "'ROCK_BOTTOM', 'ROCK_SIDES',",
-        "",
-    )
-
     material_assignment = (
         "        _F(GROUP_MA='BEDROCK', MATER=BEDROCK_MAT),\n"
     )
@@ -593,11 +602,40 @@ def render_case(
             "unilateral_joint_cell_count", 0
         )
     ) > 0
+    formation_interfaces = (
+        (controlled_crack_initial_state or {}).get(
+            "formation_interfaces", ()
+        )
+        if unilateral_joints
+        else ()
+    )
     if unilateral_joints:
         case = with_unilateral_downstream_joints(case)
+        if formation_interfaces:
+            group_names = ", ".join(
+                f"'CRK_SLAVE_"
+                f"{int(interface['interface_id']):05d}'"
+                for interface in formation_interfaces
+            )
+            joint_anchor = (
+                "        _F(GROUP_MA='JOINTS', PHENOMENE='MECANIQUE', "
+                "MODELISATION='3D_JOINT'),"
+            )
+            if case.count(joint_anchor) != 1:
+                raise ValueError(
+                    "Controlled-contact model requires one joint assignment"
+                )
+            case = case.replace(
+                joint_anchor,
+                joint_anchor
+                + "\n        _F(GROUP_MA=("
+                + group_names
+                + "), PHENOMENE='MECANIQUE', MODELISATION='3D'),",
+                1,
+            )
 
     if law == "ENDO_ORTH_BETON" and heel_joint:
-        full_load_steps = PILOT_STEPS if unilateral_joints else 1
+        full_load_steps = CONTACT_LOAD_STEPS if unilateral_joints else 1
         reservoir_type = "FIXE_CSTE"
         pilot = ""
         line_search = "    RECH_LINEAIRE=_F(METHODE='CORDE', ITER_LINE_MAXI=12),\n"
@@ -643,7 +681,7 @@ def render_case(
     hydraulic_ramp = (
         """HYDRAULIC_RAMP = DEFI_FONCTION(
     NOM_PARA='INST',
-    VALE=(1.0, 0.0, 2.0, 1.0),
+    VALE=(1.0, 0.0, 1.2, 0.0, 2.0, 1.0),
     PROL_GAUCHE='CONSTANT',
     PROL_DROITE='CONSTANT',
 )
@@ -651,6 +689,40 @@ def render_case(
         if unilateral_joints
         else ""
     )
+    formation = ""
+    formation_excitation = ""
+    if formation_interfaces:
+        lines = []
+        for interface in formation_interfaces:
+            opening = float(interface["opening_m"])
+            normal = np.asarray(interface["normal"], dtype=float)
+            displacement = opening * normal
+            interface_id = int(interface["interface_id"])
+            lines.append(
+                "        _F("
+                f"GROUP_MA='CRK_SLAVE_{interface_id:05d}', "
+                f"DX={displacement[0]:.12g}, "
+                f"DY={displacement[1]:.12g}, "
+                f"DZ={displacement[2]:.12g}),"
+            )
+        formation = (
+            "CRACK_FORMATION = AFFE_CHAR_MECA(\n"
+            "    MODELE=MODELE,\n"
+            "    FACE_IMPO=(\n"
+            + "\n".join(lines)
+            + "\n    ),\n"
+            ")\n"
+            "CRACK_FORMATION_RAMP = DEFI_FONCTION(\n"
+            "    NOM_PARA='INST',\n"
+            "    VALE=(1.0, 0.0, 1.1, 1.0, 1.2, 0.0, 2.0, 0.0),\n"
+            "    PROL_GAUCHE='CONSTANT',\n"
+            "    PROL_DROITE='CONSTANT',\n"
+            ")\n"
+        )
+        formation_excitation = (
+            "_F(CHARGE=CRACK_FORMATION, FONC_MULT="
+            "CRACK_FORMATION_RAMP),"
+        )
     pressure_excitation = (
         "_F(CHARGE=PRESSIONS, FONC_MULT=HYDRAULIC_RAMP),"
         if unilateral_joints
@@ -667,6 +739,7 @@ COMPRESSION_RAMP = DEFI_FONCTION(
     PROL_DROITE='CONSTANT',
 )
 {hydraulic_ramp}\
+{formation}\
 COMPRESSION_TIMES = DEFI_LIST_REEL(
     DEBUT=0.0,
     INTERVALLE=_F(JUSQU_A=1.0, NOMBRE={gravity_load_steps}),
@@ -728,6 +801,7 @@ RESU = STAT_NON_LINE(
         _F(CHARGE=GRAVITE, TYPE_CHARGE='FIXE_CSTE'),
         _F(CHARGE=CREST_SURCHARGE, TYPE_CHARGE='FIXE_CSTE'),
         {pressure_excitation}
+        {formation_excitation}
     ),
     COMPORTEMENT=(
         _F(RELATION='ELAS', GROUP_MA={elastic_groups}),
@@ -970,8 +1044,9 @@ if _compression_crack_initial_state is not None:
             'Controlled-crack prescribed opening count is inconsistent')
     _prescribed_initial_opening = float(
         max(0.0, _prescribed_opening_rows.max(initial=0.0)))
-    _relative_heel_contact_vector += (
-        _prescribed_opening_rows[:, None] * _heel_contact_normals)
+    if {int(not unilateral_joints)}:
+        _relative_heel_contact_vector += (
+            _prescribed_opening_rows[:, None] * _heel_contact_normals)
     _relative_heel_contact_opening = np.einsum(
         'ij,ij->i',
         _relative_heel_contact_vector,
@@ -1032,6 +1107,44 @@ _compression_joint_maximum_normal_traction_pa = float(
     np.max(_compression_joint_sign_values))
 _compression_joint_minimum_normal_traction_pa = float(
     np.min(_compression_joint_sign_values))
+for _formation_interface in (
+    _compression_crack_initial_state.get('formation_interfaces', ())
+):
+    _interface_id = int(_formation_interface['interface_id'])
+    _interface_name = str(_formation_interface['interface_name'])
+    _interface_group = f'CRK_JNT_{_interface_id:05d}'
+    _interface_opening, _interface_cells = (
+        RESU.getField('VARI_ELGA', _compression_order)
+        .toSimpleFieldOnCells()
+        .getValuesWithDescription(['V7'], [_interface_group])
+    )
+    _interface_traction, _interface_traction_cells = (
+        _compression_joint_sief
+        .toSimpleFieldOnCells()
+        .getValuesWithDescription(['SIGN'], [_interface_group])
+    )
+    _interface_opening = np.asarray(_interface_opening, dtype=float)
+    _interface_traction = np.asarray(_interface_traction, dtype=float)
+    if not len(_interface_opening) or len(_interface_opening) != len(
+        _interface_traction
+    ):
+        raise RuntimeError(
+            'Compression-only joint interface fields are inconsistent')
+    _interface_report = _compression_interface_report.setdefault(
+        _interface_name, {}
+    )
+    _interface_report.update({
+        'open_gauss_points': int(np.count_nonzero(
+            _interface_opening > 1.0e-9)),
+        'closed_gauss_points': int(np.count_nonzero(
+            _interface_opening <= 1.0e-9)),
+        'maximum_normal_opening_m': float(
+            max(0.0, _interface_opening.max())),
+        'largest_joint_compression_pa': float(
+            max(0.0, -_interface_traction.min())),
+        'largest_joint_tension_pa': float(
+            max(0.0, _interface_traction.max())),
+    })
 """
             joint_traction_report = """
     'maximum_downstream_joint_normal_traction_pa':
@@ -1278,7 +1391,10 @@ if {heel_joint!r}:
     _crack_foundation_faces = np.asarray(
         _crack_state['foundation_faces'], dtype=np.int64)
     _point_opening_vector = np.asarray([
-        _pair_relative_vector[(int(wall_node), int(foundation_node))]
+        _pair_relative_vector.get(
+            (int(wall_node), int(foundation_node)),
+            np.zeros(3, dtype=float),
+        )
         for wall_face, foundation_face in zip(
             _crack_faces, _crack_foundation_faces
         )
@@ -1697,9 +1813,7 @@ def run(
         with np.load(arrays_path, allow_pickle=False) as stored:
             arrays = {key: stored[key] for key in stored.files}
             if bonded_regions_enabled:
-                from Aster.wall_regions import add_bonded_wall_regions
-
-                arrays = add_bonded_wall_regions(arrays)
+                arrays = configured_wall_regions(arrays, config)
             joint_arrays = arrays
             if horizontal_joint and mode == "upstream_heel_depth":
                 joint_arrays = with_upstream_heel_depth_contact(
@@ -1711,18 +1825,24 @@ def run(
                         )
                     ),
                 )
-                crack_nodes = np.asarray(
-                    joint_arrays["nodes"], dtype=float
-                ).copy()
-                for pair, normal in zip(
-                    joint_arrays["heel_contact_pairs"],
-                    joint_arrays["heel_contact_normals"],
-                ):
-                    crack_nodes[int(pair[0])] += (
-                        FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
-                        * np.asarray(normal, dtype=float)
+                if not bool(
+                    joint_arrays.get(
+                        "controlled_crack_unilateral_joints",
+                        np.asarray(False),
                     )
-                joint_arrays["nodes"] = crack_nodes
+                ):
+                    crack_nodes = np.asarray(
+                        joint_arrays["nodes"], dtype=float
+                    ).copy()
+                    for pair, normal in zip(
+                        joint_arrays["heel_contact_pairs"],
+                        joint_arrays["heel_contact_normals"],
+                    ):
+                        crack_nodes[int(pair[0])] += (
+                            FULL_HEEL_PRESCRIBED_MINIMUM_OPENING_M
+                            * np.asarray(normal, dtype=float)
+                        )
+                    joint_arrays["nodes"] = crack_nodes
             elif horizontal_joint and mode == "tensile_band":
                 baseline_report_path = baseline_dir / "aster_baseline_report.json"
                 if not baseline_report_path.is_file():
@@ -1862,18 +1982,32 @@ def run(
                 joint_arrays["controlled_crack_spring_rows"], dtype=np.int64
             ).tolist()
         )
+        uses_unilateral_contact = bool(
+            joint_arrays.get(
+                "controlled_crack_unilateral_joints", np.asarray(False)
+            )
+        )
+        crack_residual_fraction = (
+            0.0
+            if uses_unilateral_contact
+            else residual_stiffness_fraction(config)
+        )
         persist_joint_mesh_arrays(
             joint_arrays_path,
             joint_arrays,
             compact_all_edge_groups=all_edges_enabled,
             selected_spring_rows=selected_spring_rows,
-            residual_fraction=residual_stiffness_fraction(config),
+            residual_fraction=crack_residual_fraction,
         )
-        gravity_spring_lines = wall_foundation_spring_lines(joint_arrays)
+        gravity_spring_lines = wall_foundation_spring_lines(
+            joint_arrays,
+            selected_spring_rows,
+            crack_residual_fraction if uses_unilateral_contact else 1.0,
+        )
         crack_spring_lines = wall_foundation_spring_lines(
             joint_arrays,
             selected_spring_rows,
-            residual_stiffness_fraction(config),
+            crack_residual_fraction,
         )
         heel_contact_pairs = joint_arrays["heel_contact_pairs"].tolist()
         heel_contact_normals = joint_arrays["heel_contact_normals"].tolist()
@@ -2011,7 +2145,7 @@ def run(
                 else
                 (
                     "Full-axis heel interface with a prescribed initial "
-                    "opening and residual springs retained through preload"
+                    "gap formed and released under unilateral contact"
                 )
                 if mode == "upstream_heel_depth"
                 else (
@@ -2063,6 +2197,21 @@ def run(
                 ),
                 dtype=np.int64,
             ).tolist(),
+            "joint_cell_interface_ids": np.asarray(
+                joint_arrays.get(
+                    "controlled_crack_joint_cell_interface_ids",
+                    np.ones(
+                        int(
+                            joint_arrays.get(
+                                "controlled_crack_joint_cell_count",
+                                np.asarray(0),
+                            )
+                        ),
+                        dtype=np.int64,
+                    ),
+                ),
+                dtype=np.int64,
+            ).tolist(),
             "face_interface_ids": np.asarray(
                 joint_arrays.get(
                     "controlled_crack_face_interface_ids",
@@ -2077,11 +2226,13 @@ def run(
                 ).tolist()
             ),
             "activation_residual_spring_fraction":
-                residual_stiffness_fraction(config),
+                crack_residual_fraction,
             "interface_model": (
-                "controlled_reduced_springs"
+                "JOINT_MECA_FROT"
+                if uses_unilateral_contact
+                else "controlled_reduced_springs"
                 if region_joint_ids
-                else "upstream_heel_reduced_springs"
+                else "controlled_reduced_springs"
                 if horizontal_joint
                 else "controlled_joint"
             ),
@@ -2451,28 +2602,36 @@ def run(
                         np.empty(0, dtype=float),
                     ),
                     dtype=float,
-                ).tolist(),
-                "minimum_actual_elevations_m": np.asarray(
+                ).tolist() if np.isfinite(np.asarray(
+                    joint_arrays.get(
+                        "controlled_crack_requested_elevations_m",
+                        np.empty(0, dtype=float),
+                    ),
+                    dtype=float,
+                )).all() else finite_float_list_or_none(
+                    joint_arrays.get(
+                        "controlled_crack_requested_elevations_m",
+                        np.empty(0, dtype=float),
+                    )
+                ),
+                "minimum_actual_elevations_m": finite_float_list_or_none(
                     joint_arrays.get(
                         "controlled_crack_actual_minimum_elevations_m",
                         np.empty(0, dtype=float),
-                    ),
-                    dtype=float,
-                ).tolist(),
-                "maximum_actual_elevations_m": np.asarray(
+                    )
+                ),
+                "maximum_actual_elevations_m": finite_float_list_or_none(
                     joint_arrays.get(
                         "controlled_crack_actual_maximum_elevations_m",
                         np.empty(0, dtype=float),
-                    ),
-                    dtype=float,
-                ).tolist(),
-                "mean_actual_elevations_m": np.asarray(
+                    )
+                ),
+                "mean_actual_elevations_m": finite_float_list_or_none(
                     joint_arrays.get(
                         "controlled_crack_actual_mean_elevations_m",
                         np.empty(0, dtype=float),
-                    ),
-                    dtype=float,
-                ).tolist(),
+                    )
+                ),
                 "vertical_crack_interface_locations": [
                     {
                         "interface_id": 2 + index,
@@ -2512,6 +2671,11 @@ def run(
                             dtype=np.int64,
                         ),
                     ))
+                    if (
+                        math.isfinite(float(requested))
+                        and math.isfinite(float(actual))
+                        and math.isfinite(float(snap))
+                    )
                 ],
                 "minimum_z_m": float(
                     joint_arrays["controlled_crack_minimum_z_m"]
@@ -2558,6 +2722,28 @@ def run(
                 )
             controlled_crack_initial_state["pair_prescribed_openings_m"] = (
                 prescribed_openings.tolist()
+            )
+            pair_normals = np.asarray(
+                controlled_crack_initial_state["normals"], dtype=float
+            )
+            pair_interfaces = np.asarray(
+                controlled_crack_initial_state["pair_interfaces"],
+                dtype=object,
+            )
+            formation_interfaces = []
+            for interface_id in np.unique(pair_interface_ids):
+                mask = pair_interface_ids == interface_id
+                opening = float(np.mean(prescribed_openings[mask]))
+                normal = np.mean(pair_normals[mask], axis=0)
+                normal /= np.linalg.norm(normal)
+                formation_interfaces.append({
+                    "interface_id": int(interface_id),
+                    "interface_name": str(pair_interfaces[mask][0]),
+                    "opening_m": opening,
+                    "normal": normal.tolist(),
+                })
+            controlled_crack_initial_state["formation_interfaces"] = (
+                formation_interfaces
             )
         if bool(
             joint_arrays.get(
@@ -2700,7 +2886,10 @@ def run(
             else None
         ),
         "controlled_crack_residual_stiffness_fraction": (
-            residual_stiffness_fraction(config)
+            controlled_crack_initial_state.get(
+                "activation_residual_spring_fraction",
+                residual_stiffness_fraction(config),
+            )
             if controlled_crack_initial_state is not None
             else None
         ),

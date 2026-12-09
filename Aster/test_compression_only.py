@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -114,6 +115,36 @@ def config() -> dict:
 
 
 class CompressionOnlyTests(unittest.TestCase):
+    def test_one_joint_report_values_replace_nan_with_null(self):
+        values = compression_only.finite_float_list_or_none(
+            np.asarray([0.0, np.nan, 1.5, np.inf])
+        )
+        self.assertEqual(values, [0.0, None, 1.5, None])
+        json.dumps({"values": values}, allow_nan=False)
+
+    def test_runtime_regionalization_passes_current_job_config(self):
+        draft = config()
+        draft["damage_selection"].update(
+            use_bonded_wall_regions=True,
+            damaged_downstream_joints_m={
+                "joint_1": 80,
+                "joint_2": 90,
+                "joint_3": 100,
+                "joint_4": 110,
+                "joint_5": 120,
+            },
+            damaged_downstream_depth_m=3.0,
+        )
+        arrays = {"marker": np.asarray(1)}
+        expected = {"result": np.asarray(2)}
+        with mock.patch(
+            "Aster.wall_regions.add_bonded_wall_regions",
+            return_value=expected,
+        ) as partition:
+            result = compression_only.configured_wall_regions(arrays, draft)
+        partition.assert_called_once_with(arrays, draft)
+        self.assertIs(result, expected)
+
     def test_mode_is_opt_in(self):
         draft = config()
         self.assertTrue(compression_only.enabled(draft))
@@ -291,6 +322,7 @@ class CompressionOnlyTests(unittest.TestCase):
         self.assertIn("Crack_Opening_Vector_M", case)
         self.assertIn("Crack_Opening_Direction", case)
         self.assertIn("_relative_heel_contact_vector", case)
+        self.assertIn("_pair_relative_vector.get(", case)
         self.assertIn("_pair_relative_vector", case)
         self.assertNotIn("* _point_normal[int(node)]", case)
         self.assertIn("result.vtu", case)
@@ -407,6 +439,12 @@ class CompressionOnlyTests(unittest.TestCase):
                 "initial_opening_m": 0.0,
                 "unilateral_joint_cell_count": 1,
                 "pair_prescribed_openings_m": [0.0],
+                "formation_interfaces": [{
+                    "interface_id": 2,
+                    "interface_name": "downstream_wall_region_joint_1",
+                    "opening_m": 0.1,
+                    "normal": [1.0, 0.0, 0.0],
+                }],
             },
         )
 
@@ -414,8 +452,14 @@ class CompressionOnlyTests(unittest.TestCase):
         self.assertIn("MODELISATION='3D_JOINT'", case)
         self.assertIn("JOINT_MECA_FROT", case)
         self.assertIn("GROUP_MA='JOINTS'", case)
+        self.assertIn("CRACK_FORMATION = AFFE_CHAR_MECA(", case)
+        self.assertIn("CRK_SLAVE_00002", case)
+        self.assertIn("CRACK_FORMATION_RAMP", case)
+        self.assertIn("if 0:", case)
         self.assertNotIn("RELATION='ENDO_ORTH_BETON'", case)
         self.assertIn("maximum_downstream_joint_normal_traction_pa", case)
+        self.assertIn("_interface_name, {}", case)
+        self.assertNotIn("_interface_name, {{}}", case)
         gravity_block = case.split("RESU = STAT_NON_LINE(", 1)[1].split(
             "FULL_LOAD_TIMES", 1
         )[0]
@@ -430,7 +474,7 @@ class CompressionOnlyTests(unittest.TestCase):
         self.assertIn("SUBD_NIVEAU=8", case)
         self.assertIn("CHARGE=PRESSIONS, FONC_MULT=HYDRAULIC_RAMP", case)
         self.assertEqual(case.count("RELATION='JOINT_MECA_FROT'"), 2)
-        self.assertGreaterEqual(case.count("JUSQU_A=1.0, NOMBRE=10"), 1)
+        self.assertIn("JUSQU_A=2.0, NOMBRE=40", case)
         self.assertEqual(case.count("METHODE='CORDE'"), 2)
 
     def test_wall_region_joints_use_controlled_spring_openings(self):

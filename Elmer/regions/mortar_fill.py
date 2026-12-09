@@ -92,37 +92,59 @@ def _build_step(step: dict, nodes: np.ndarray, faces: np.ndarray, face_rows: np.
         raise MortarFillError(f"The ledge of the {label} is not a regular strip of the wall mesh")
     fractions = (wall_radius - layer_radii) / (wall_radius - edge_radius)
 
-    # Courses of the wall face above the ledge; the fill's top snaps to the one nearest the configured rise.
+    # Native courses follow the wall's station seat and therefore are not globally
+    # co-elevated. Keep the level from each station and pair columns by course rank.
     on_wall_face = np.unique(faces[(np.abs(radius[faces] - wall_radius) < TOLERANCE_M).all(axis=1)])
-    column = on_wall_face[np.abs(angle[on_wall_face] - angle[chain[0]]) < 1e-8]
-    courses = np.unique(np.round(z[column], 6))
-    courses = courses[(courses > z0 - TOLERANCE_M) & (courses < step["limit_z_m"] + TOLERANCE_M)]
-    if len(courses) < 2:
-        raise MortarFillError(f"The wall has no course above the {label} for the fill to stand against")
-    top = 1 + int(np.argmin(np.abs(courses[1:] - (z0 + step["rise_m"]))))
-    courses = courses[:top + 1]
-    rise = float(courses[-1] - z0)
-
-    located = {(round(float(angle[node]), ANGLE_DECIMALS), round(float(z[node]), 6)): int(node) for node in on_wall_face}
-    grid = np.empty((len(chain), len(courses)), dtype=np.int64)
-    for j, start in enumerate(chain):
-        for k, level in enumerate(courses):
-            node = located.get((round(float(angle[start]), ANGLE_DECIMALS), round(float(level), 6)))
-            if node is None:
-                raise MortarFillError(f"The wall face above the {label} is not a regular grid of courses")
-            grid[j, k] = node
+    columns: list[np.ndarray] = []
+    for station in chain:
+        column = on_wall_face[
+            np.abs(angle[on_wall_face] - angle[station]) < 1e-8
+        ]
+        column = column[
+            (z[column] > z0 - TOLERANCE_M)
+            & (z[column] < step["limit_z_m"] + TOLERANCE_M)
+        ]
+        column = column[np.argsort(z[column], kind="stable")]
+        if len(column) < 2:
+            raise MortarFillError(
+                f"The wall has no course above the {label} for the fill to stand against"
+            )
+        columns.append(column)
+    target_top_z = z0 + step["rise_m"]
+    common_count = min(map(len, columns))
+    common_tops = np.asarray([
+        np.mean([z[column[index]] - z0 for column in columns])
+        for index in range(1, common_count)
+    ])
+    top = 1 + int(np.argmin(
+        np.abs(common_tops - step["rise_m"])
+    ))
+    if any(len(column) <= top for column in columns):
+        raise MortarFillError(
+            f"The wall face above the {label} does not have matching courses"
+        )
+    grid = np.asarray([column[:top + 1] for column in columns], dtype=np.int64)
+    rises = z[grid[:, -1]] - z0
+    if np.any(rises <= TOLERANCE_M):
+        raise MortarFillError(f"The fill rise on the {label} is not positive")
+    rise = float(np.mean(rises))
     position = {int(node): (j, k) for (j, k), node in np.ndenumerate(grid)}
     on_grid = np.isin(faces, grid).all(axis=1) & ~on_ledge
+    on_grid = np.isin(
+        face_rows, np.unique(face_rows[on_grid])
+    ) & ~np.isin(face_rows, np.unique(face_rows[on_ledge]))
     wall_face = faces[on_grid]
-    if len(wall_face) != 2 * (len(chain) - 1) * (len(courses) - 1):
-        raise MortarFillError(f"The wall face above the {label} is not fully exposed where the fill would stand")
+    if not len(wall_face):
+        raise MortarFillError(
+            f"The wall face above the {label} is not exposed where the fill would stand"
+        )
 
     # The fill's own nodes: (layer, station, course). Layer 0 lies on the wall face; the top course is one line.
     points: list[np.ndarray] = []
     index: dict[tuple[int, int, int], int] = {}
 
     def node_id(layer: int, j: int, k: int) -> int:
-        key = (0 if k == len(courses) - 1 else layer, j, k)
+        key = (0 if k == grid.shape[1] - 1 else layer, j, k)
         if key not in index:
             wall_node = grid[j, k]
             if key[0] == 0:
@@ -130,9 +152,14 @@ def _build_step(step: dict, nodes: np.ndarray, faces: np.ndarray, face_rows: np.
             elif k == 0:
                 point = nodes[rows[key[0]][j]]  # exactly the wall's ledge node
             else:
-                thickness = step["run_m"] * (1.0 - (courses[k] - z0) / rise)
+                thickness = step["run_m"] * (
+                    1.0 - (z[wall_node] - z0) / rise
+                )
                 outward = (nodes[wall_node, :2] - centre) / radius[wall_node]
-                point = np.array([*(centre + (wall_radius - thickness * fractions[key[0]]) * outward), courses[k]])
+                point = np.array([
+                    *(centre + (wall_radius - thickness * fractions[key[0]]) * outward),
+                    z[wall_node],
+                ])
             index[key] = len(points)
             points.append(np.asarray(point, dtype=float))
         return index[key]
@@ -200,7 +227,9 @@ def _build_step(step: dict, nodes: np.ndarray, faces: np.ndarray, face_rows: np.
             ends.append(face)
         else:
             slope.append(face)
-    covered = np.concatenate([face_rows[on_ledge], face_rows[on_grid]])
+    covered = np.unique(
+        np.concatenate([face_rows[on_ledge], face_rows[on_grid]])
+    )
     span = float(angle[chain[-1]] - angle[chain[0]])
     return {
         "points": own, "tetrahedra": cells, "tie_faces": np.asarray(tie, dtype=np.int64).reshape(-1, 3),
@@ -208,8 +237,13 @@ def _build_step(step: dict, nodes: np.ndarray, faces: np.ndarray, face_rows: np.
         "end_faces": np.asarray(ends, dtype=np.int64).reshape(-1, 3), "wall_faces": covered,
         "report": {
             "top_z_m": z0, "run_m": step["run_m"], "requested_rise_m": step["rise_m"], "built_rise_m": rise,
-            "built_slope_run_per_rise": step["run_m"] / rise, "top_of_fill_z_m": float(courses[-1]),
-            "courses": int(len(courses) - 1), "radial_layers": int(len(layer_radii) - 1),
+            "built_slope_run_per_rise": step["run_m"] / rise,
+            "top_of_fill_z_m": float(np.mean(z[grid[:, -1]])),
+            "top_of_fill_z_range_m": [
+                float(np.min(z[grid[:, -1]])),
+                float(np.max(z[grid[:, -1]])),
+            ],
+            "courses": int(grid.shape[1] - 1), "radial_layers": int(len(layer_radii) - 1),
             "stations": int(len(chain)), "arc_length_at_wall_face_m": wall_radius * span,
             "volume_m3": float(np.abs(volumes).sum()), "tetrahedra": int(len(cells)), "nodes": int(len(own)),
             "tie_triangles": int(len(tie)), "slope_triangles": int(len(slope)), "end_triangles": int(len(ends)),
@@ -246,10 +280,22 @@ def build_mortar_fill(definition: dict, nodes, boundaries) -> MortarFill | None:
     """
     points = np.asarray(nodes, dtype=float)
     tags = np.asarray([tag for tag, _ in boundaries])
-    triangles = [face for _, face in boundaries]
-    if any(len(face) != 3 for face in triangles):
-        raise MortarFillError("The fill is built on a wall that has been split into tetrahedra")
-    triangles = np.asarray(triangles, dtype=np.int64)
+    from .tetrahedral import split_face
+
+    boundary_rows, triangle_tags = [], []
+    for row, (tag, face) in enumerate(boundaries):
+        for triangle in split_face(tuple(map(int, face))):
+            if len(set(triangle)) != 3:
+                continue
+            boundary_rows.append(row)
+            triangle_tags.append(tag)
+    triangles = np.asarray([
+        triangle
+        for _, face in boundaries
+        for triangle in split_face(tuple(map(int, face)))
+        if len(set(triangle)) == 3
+    ], dtype=np.int64).reshape(-1, 3)
+    tags = np.asarray(triangle_tags, dtype=np.int64)
     upstream = np.unique(triangles[tags == FACE_GROUP_IDS["UPSTREAM"]])
     if not len(upstream):
         raise MortarFillError("The wall has no upstream face to find the arch axis from")
@@ -261,7 +307,15 @@ def build_mortar_fill(definition: dict, nodes, boundaries) -> MortarFill | None:
 
     parts, skipped = [], []
     for step in definition["steps"]:
-        part = _build_step(step, points, downstream, downstream_rows, radius, angle, centre)
+        part = _build_step(
+            step,
+            points,
+            downstream,
+            np.asarray(boundary_rows, dtype=np.int64)[downstream_rows],
+            radius,
+            angle,
+            centre,
+        )
         if part is None:
             skipped.append(step["top_z_m"])
         else:
@@ -283,7 +337,13 @@ def build_mortar_fill(definition: dict, nodes, boundaries) -> MortarFill | None:
     # Every covered wall triangle has exactly one coincident fill triangle.
     def located(coordinates: np.ndarray) -> list[tuple]:
         return sorted(tuple(sorted(tuple(point) for point in np.round(face, 8))) for face in coordinates)
-    if located(fill.points[fill.tie_faces]) != located(points[triangles[fill.wall_faces]]):
+    covered_triangles = np.asarray([
+        triangle
+        for row in fill.wall_faces
+        for triangle in split_face(tuple(map(int, boundaries[row][1])))
+        if len(set(triangle)) == 3
+    ], dtype=np.int64)
+    if located(fill.points[fill.tie_faces]) != located(points[covered_triangles]):
         raise MortarFillError("The fill's underside does not repeat the wall faces it covers")
     volumes = _volumes(fill.points, fill.tetrahedra)
     edges = fill.points[fill.tetrahedra][:, [0, 0, 0, 1, 1, 2]] - fill.points[fill.tetrahedra][:, [1, 2, 3, 2, 3, 3]]

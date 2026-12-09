@@ -706,6 +706,24 @@ def with_upstream_heel_depth_contact(arrays: dict, depth_m: float) -> dict:
     result["controlled_crack_face_interface_ids"] = np.ones(
         len(result["tri3_heel_wall"]), dtype=np.int64
     )
+    all_joint_cells = joint_cells(arrays)
+    result["penta6_joints"] = all_joint_cells[selected]
+    result["joint_parent_faces"] = np.arange(
+        len(result["penta6_joints"]), dtype=np.int64
+    )
+    result["controlled_crack_unilateral_joints"] = np.asarray(True)
+    result["controlled_crack_joint_cell_count"] = np.asarray(
+        len(result["penta6_joints"])
+    )
+    result["tri3_controlled_crack_slave_faces"] = np.asarray(
+        master, dtype=np.int64
+    )
+    result["controlled_crack_slave_interface_ids"] = np.ones(
+        len(master), dtype=np.int64
+    )
+    result["controlled_crack_joint_cell_interface_ids"] = np.ones(
+        len(result["penta6_joints"]), dtype=np.int64
+    )
     return result
 
 
@@ -1614,6 +1632,58 @@ def controlled_crack_omits_bedrock_faces(
     return not bool(wall_region_joint_ids)
 
 
+def _remap_surface_faces(
+    faces: np.ndarray,
+    original: dict,
+    changed: dict,
+    body_keys: tuple[str, ...],
+) -> np.ndarray:
+    """Remap matched contact triangles through split concrete cell rows."""
+    rows_by_key: list[tuple[np.ndarray, np.ndarray]] = []
+    candidates: dict[int, list[tuple[np.ndarray, np.ndarray, int]]] = {}
+    for key in body_keys:
+        if key not in original or key not in changed:
+            continue
+        width = 8 if key.startswith("hexa") else 4
+        source = np.asarray(original[key], dtype=np.int64).reshape(-1, width)
+        target = np.asarray(changed[key], dtype=np.int64).reshape(-1, width)
+        if len(source) != len(target):
+            raise JointCaseError(
+                f"Split changed the number of {key} cells"
+            )
+        for row_index, (source_row, target_row) in enumerate(zip(source, target)):
+            rows_by_key.append((source_row, target_row))
+            for node in np.unique(source_row):
+                candidates.setdefault(int(node), []).append(
+                    (source_row, target_row, row_index)
+                )
+    remapped = []
+    for face in np.asarray(faces, dtype=np.int64).reshape(-1, 3):
+        possible = candidates.get(int(face[0]), ())
+        matching = None
+        wanted = set(map(int, face))
+        for source_row, target_row, unused in possible:
+            if not wanted.issubset(set(map(int, source_row))):
+                continue
+            mapping = {
+                int(source): int(target)
+                for source, target in zip(source_row, target_row)
+            }
+            mapped = np.asarray(
+                [mapping[int(node)] for node in face], dtype=np.int64
+            )
+            if matching is None or tuple(map(int, mapped)) < tuple(
+                map(int, matching)
+            ):
+                matching = mapped
+        if matching is None:
+            raise JointCaseError(
+                "Controlled contact face cannot be remapped after crack split"
+            )
+        remapped.append(matching)
+    return np.asarray(remapped, dtype=np.int64).reshape(-1, 3)
+
+
 def with_vertical_downstream_crack(
     arrays: dict,
     chainage_m: float,
@@ -1757,14 +1827,6 @@ def with_vertical_downstream_crack(
             old_to_copies[int(source)] = copies
     opening_base_pairs: list[tuple[int, int]] = []
     opening_base_normals: list[np.ndarray] = []
-    wall_copy_for_base_pair: dict[tuple[int, int], int] = {}
-    for pair, normal in zip(existing_pairs, existing_normals):
-        for wall_copy in old_to_copies.get(
-            int(pair[0]), np.asarray([pair[0]], dtype=np.int64)
-        ):
-            opening_base_pairs.append((int(wall_copy), int(pair[1])))
-            opening_base_normals.append(np.asarray(normal, dtype=float))
-            wall_copy_for_base_pair[(int(pair[0]), int(pair[1]))] = int(wall_copy)
 
     original_pairs = np.asarray(
         split_arrays["seg2_wall_foundation_springs"], dtype=np.int64
@@ -1982,29 +2044,58 @@ def with_vertical_downstream_crack(
         for triangle_indexes in indexes:
             triangle_first.append(first[list(triangle_indexes)])
             triangle_second.append(second[list(triangle_indexes)])
-    remapped_existing_wall_faces = np.empty_like(existing_wall_faces)
-    for row, (wall_face, foundation_face) in enumerate(zip(
-        existing_wall_faces, existing_foundation_faces
-    )):
-        for column, (wall_node, foundation_node) in enumerate(zip(
-            wall_face, foundation_face
-        )):
-            remapped_existing_wall_faces[row, column] = (
-                wall_copy_for_base_pair.get(
-                    (int(wall_node), int(foundation_node)),
-                    int(wall_node),
-                )
+    remapped_existing_wall_faces = _remap_surface_faces(
+        existing_wall_faces,
+        arrays,
+        split_arrays,
+        (
+            "hexa8_wall", "hexa20_wall", "tetra4_wall",
+            "hexa8_crest", "hexa20_crest", "tetra4_crest",
+        ),
+    )
+    remapped_existing_foundation_faces = _remap_surface_faces(
+        existing_foundation_faces,
+        arrays,
+        split_arrays,
+        ("hexa8_foundation", "hexa20_foundation", "tetra4_foundation"),
+    )
+    opening_base_pair_rows: dict[tuple[int, int], np.ndarray] = {}
+    for original_wall_face, original_foundation_face, wall_face, foundation_face in zip(
+        existing_wall_faces,
+        existing_foundation_faces,
+        remapped_existing_wall_faces,
+        remapped_existing_foundation_faces,
+    ):
+        for original_wall, original_foundation, wall_node, foundation_node in zip(
+            original_wall_face,
+            original_foundation_face,
+            wall_face,
+            foundation_face,
+        ):
+            normal = existing_normal_by_source.get(
+                int(original_wall),
+                np.asarray([0.0, 0.0, 1.0], dtype=float),
             )
+            pair = (int(wall_node), int(foundation_node))
+            opening_base_pair_rows.setdefault(
+                pair, np.asarray(normal, dtype=float)
+            )
+    opening_base_pairs = list(sorted(opening_base_pair_rows))
+    opening_base_normals = [
+        opening_base_pair_rows[pair] for pair in opening_base_pairs
+    ]
     split_arrays["tri3_controlled_crack_display_wall"] = np.vstack([
         remapped_existing_wall_faces,
         np.asarray(triangle_first, dtype=np.int64).reshape(-1, 3),
     ])
     split_arrays["tri3_controlled_crack_display_foundation"] = np.vstack([
-        existing_foundation_faces,
+        remapped_existing_foundation_faces,
         np.asarray(triangle_second, dtype=np.int64).reshape(-1, 3),
     ])
     split_arrays["tri3_heel_wall"] = remapped_existing_wall_faces
-    split_arrays["tri3_heel_foundation"] = existing_foundation_faces
+    split_arrays["tri3_heel_foundation"] = (
+        remapped_existing_foundation_faces
+    )
     split_arrays["heel_contact_pairs"] = np.asarray(
         opening_base_pairs + pairs, dtype=np.int64
     ).reshape(-1, 2)
@@ -2088,6 +2179,52 @@ def with_vertical_downstream_crack(
         ],
         dtype=np.int64,
     )
+    split_arrays["tri3_controlled_crack_slave_faces"] = np.asarray(
+        split_arrays["tri3_controlled_crack_display_foundation"],
+        dtype=np.int64,
+    )
+    split_arrays["controlled_crack_slave_interface_ids"] = np.asarray(
+        split_arrays["controlled_crack_face_interface_ids"],
+        dtype=np.int64,
+    )
+    quad_joint_interface_ids = [
+        2 + int(face_plane_indices[index])
+        for index in range(len(quad_joints))
+    ]
+    tri_joint_interface_ids = [
+        2 + int(face_plane_indices[len(quad_joints) + index])
+        for index in range(len(tri_joints))
+    ]
+    if len(remapped_existing_wall_faces):
+        contact_arrays = dict(split_arrays)
+        contact_arrays["joint_slave_tri3"] = remapped_existing_wall_faces
+        contact_arrays["joint_master_tri3"] = (
+            remapped_existing_foundation_faces
+        )
+        heel_joints = joint_cells(contact_arrays)
+        regional_joints = np.asarray(
+            split_arrays.get(
+                "penta6_joints", np.empty((0, 6), dtype=np.int64)
+            ),
+            dtype=np.int64,
+        ).reshape(-1, 6)
+        split_arrays["penta6_joints"] = np.vstack([
+            regional_joints,
+            heel_joints,
+        ])
+        split_arrays["joint_parent_faces"] = np.arange(
+            len(split_arrays.get("hexa8_joints", ()))
+            + len(split_arrays["penta6_joints"]),
+            dtype=np.int64,
+        )
+    split_arrays["controlled_crack_joint_cell_interface_ids"] = np.asarray([
+        *quad_joint_interface_ids,
+        *tri_joint_interface_ids,
+        *(1 for _ in range(
+            len(split_arrays.get("penta6_joints", ()))
+            - len(tri_joints)
+        )),
+    ], dtype=np.int64)
     split_arrays["controlled_crack_face_stress_pa"] = np.empty(0, dtype=float)
     split_arrays["controlled_crack_all_edges_enabled"] = np.asarray(
         all_edges_enabled
@@ -2105,11 +2242,9 @@ def with_vertical_downstream_crack(
         split_arrays["controlled_crack_reference_height_fraction"] = (
             np.asarray(selected["reference_height_fraction"], dtype=float)
         )
-    split_arrays["controlled_crack_unilateral_joints"] = np.asarray(
-        not bool(wall_region_joint_ids)
-    )
+    split_arrays["controlled_crack_unilateral_joints"] = np.asarray(True)
     split_arrays["controlled_crack_omit_redundant_bedrock_faces"] = np.asarray(
-        controlled_crack_omits_bedrock_faces(wall_region_joint_ids)
+        False
     )
     split_arrays["controlled_crack_neighbourhood_relief_copies"] = np.asarray(
         split.get("relief_copies", 0)
