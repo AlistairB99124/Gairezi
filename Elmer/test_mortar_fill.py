@@ -25,6 +25,7 @@ def stepped_config(steps, mortar=MORTAR, **mortar_changes) -> dict:
     wall = config["geometry"]["wall"]
     wall.update(radial_width_m=4.0, centerline_radius_m=78.0, downstream_radius_m=76.0,
                 thickness_steps=copy.deepcopy(steps), joint_support={"model": "bonded"})
+    wall.pop("element_joints", None)
     wall.pop("step_end_taper_ratio", None)
     config["geometry"]["target_wall_elements"] = 40000
     config["geometry"].pop("target_wall_tetrahedral_elements", None)

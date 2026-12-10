@@ -121,6 +121,23 @@ condition would ground an internal interface instead of bonding two deformable
 bodies. The historical spring-case results below are not results for the
 checked-in bonded-interface configuration.
 
+An experimental `geometry.wall.element_joints` block turns every retained
+native wall and crest HEXA8/TETRA4 cell into its own mechanically disconnected
+element body. Every former shared face is represented by coincident node pairs
+using the configured directional `spring_n_per_m3`. The checked-in 20,000-cell
+target therefore produces about 19,720 wall/crest bodies (the effective wall
+target excludes the native crest) and hundreds of thousands of discrete spring
+links. The accepted elastic baseline uses directional springs at those
+interfaces. When cracking is enabled, the automatic Code_Aster stage removes
+only those internal spring rows and replaces them with `3D_JOINT` cells using
+`CZM_LIN_REG` from the concrete tensile strength and cohesive fracture energy.
+Every wall/crest element interface is eligible; the report identifies the joint
+with the largest positive normal opening. Spring stiffness values are quantized
+to five significant digits to keep MED characteristic groups bounded; the
+measured relative change is below 0.005%. This remains an experimental
+Code_Aster interface network, not an Elmer/FEniCSx joint model or engineering
+validation.
+
 #### Condensed foundation for wall cracking
 
 Set `bedrock_analysis.condense_foundation` to `true` to replace the linear

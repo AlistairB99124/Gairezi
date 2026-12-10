@@ -720,7 +720,10 @@ def _split_mixed_wall_for_joints(
         second_block, second_local = cell_locations[second]
         centre_first = points[blocks[first_block][first_local]].mean(axis=0)
         centre_second = points[blocks[second_block][second_local]].mean(axis=0)
-        if np.dot(centre_second - centre_first, normal) < 0:
+        # Code_Aster's normal opening is positive when the right-hand normal
+        # points away from the plus-side element. Keep the mixed path
+        # consistent with the pure-HEXA splitter above.
+        if np.dot(centre_second - centre_first, normal) > 0:
             if len(face) == 4:
                 return face[[0, 3, 2, 1]]
             return face[[0, 2, 1]]
@@ -1318,10 +1321,22 @@ def _neighbour_counts(cells: list[np.ndarray], node_count: int, threshold: int) 
     return np.asarray(over, dtype=np.int64), (order, starts, owner, valence)
 
 
+def _relief_half(incident: np.ndarray, projection: np.ndarray, node: int) -> np.ndarray:
+    """Choose a deterministic nonempty half even when many projections tie."""
+    incident = np.asarray(incident, dtype=np.int64)
+    if len(incident) < 2:
+        raise CorroborationError(
+            f"Cannot relieve the neighbourhood of mesh node {node}"
+        )
+    ranking = np.lexsort((incident, projection))
+    return incident[ranking[len(ranking) // 2:]]
+
+
 def relieve_neighbourhoods(
     split: dict,
     threshold: int = NEIGHBOUR_TARGET,
     loaded_tri_keys: tuple[str, ...] = LOADED_TRI_KEYS,
+    allow_surface_relief: bool = False,
 ) -> int:
     """Keep every cell's vertex-neighbour count within Code_Aster's ``3D_JOINT`` limit.
 
@@ -1363,13 +1378,18 @@ def relieve_neighbourhoods(
     # back exactly, so the support displacement and stiffness are preserved.
     # Surface/interface connectivity is still pinned because it cannot be
     # moved without also remapping the corresponding face or joint.
-    pinned = set(np.unique(np.concatenate([o.ravel() for o in others[:-1]])).tolist())
+    pinned = (
+        set(np.unique(np.concatenate([o.ravel() for o in others[:-1]])).tolist())
+        if not allow_surface_relief else set()
+    )
     pairs = [tuple(pair) for pair in np.asarray(arrays["tie_node_pairs"], dtype=np.int64).reshape(-1, 2).tolist()]
     root = {copy: node for node, copy in pairs}
     pinned.update(root)
     pinned.update(node for node, _ in pairs)
     added = 0
-    relief_cell_limit = len(tets) + sum(len(cell) for cell in others[:-1])
+    all_cells = [tets, *others]
+    offsets = np.cumsum([0, *[len(rows) for rows in all_cells]])
+    relief_cell_limit = offsets[-1] - len(others[-1])
     for _ in range(64):
         over, (order, starts, owner, valence) = _neighbour_counts([tets] + others, len(points), threshold)
         over = over[over < relief_cell_limit]
@@ -1378,8 +1398,24 @@ def relieve_neighbourhoods(
         chosen = set()
         for cell in over.tolist():
             if cell >= len(tets):
-                raise CorroborationError("A joint, face or spring cell has too many neighbours for Code_Aster")
-            free = [int(v) for v in tets[cell] if int(v) not in pinned]
+                if not allow_surface_relief:
+                    raise CorroborationError(
+                        "A joint, face or spring cell has too many "
+                        "neighbours for Code_Aster"
+                    )
+                block = int(np.searchsorted(offsets, cell, side="right") - 1)
+                local = int(cell - offsets[block])
+                free = [
+                    int(v)
+                    for v in all_cells[block][local]
+                    if int(v) not in pinned
+                ]
+            else:
+                free = [
+                    int(v)
+                    for v in tets[cell]
+                    if int(v) not in pinned
+                ]
             if not free:
                 raise CorroborationError(f"Mesh cell {cell} has too many neighbours for Code_Aster joints")
             chosen.add(max(free, key=lambda v: valence[v]))
@@ -1389,13 +1425,23 @@ def relieve_neighbourhoods(
             centroids = points[tets[incident]].mean(axis=1) - points[node]
             axis = np.linalg.svd(centroids - centroids.mean(axis=0), full_matrices=False)[2][0]
             projection = centroids @ axis
-            moved = incident[projection > np.median(projection)]
-            if not len(moved) or len(moved) == len(incident):
-                raise CorroborationError(f"Cannot relieve the neighbourhood of mesh node {node}")
+            moved = _relief_half(incident, projection, node)
             copy = len(points)
             points = np.vstack([points, points[node][None, :]])
             sources.append(sources[node])
             tets[moved] = np.where(tets[moved] == node, copy, tets[moved])
+            if allow_surface_relief:
+                split_at = float(np.median(projection))
+                for rows in others:
+                    touched = np.flatnonzero(
+                        np.any(rows == node, axis=1)
+                    )
+                    for row in touched:
+                        centre = points[rows[row]].mean(axis=0)
+                        if float(centre @ axis) > split_at:
+                            rows[row] = np.where(
+                                rows[row] == node, copy, rows[row]
+                            )
             node_root = root.get(node, node)
             pairs.append((node_root, copy))
             root[copy] = node_root

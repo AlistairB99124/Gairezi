@@ -1298,6 +1298,23 @@ class MortarFillConfigTests(unittest.TestCase):
         del self.payload["geometry"]["foundation"]
         self.assertIn("requires geometry.foundation", self.issues()["material.mortar"])
 
+    def test_wall_element_joints_are_optional_spring_contracts(self):
+        wall = self.payload["geometry"]["wall"]
+        wall["element_joints"] = {
+            "model": "spring",
+            "spring_n_per_m3": {
+                "x": 1.0e9,
+                "y": 1.0e9,
+                "z": 3.0e9,
+            },
+        }
+        validate_config(self.payload)
+        wall["element_joints"]["spring_n_per_m3"]["z"] = 0.0
+        self.assertIn(
+            "geometry.wall.element_joints.spring_n_per_m3.z",
+            self.issues(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

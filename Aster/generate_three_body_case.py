@@ -105,6 +105,19 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
         }
         for spring in wall_foundation_springs
     ]
+    source_interface_coefficients = {
+        spring["interface"]: [
+            value / spring["tributary_area_m2"]
+            for value in spring["stiffness_n_per_m"]
+        ]
+        for spring in wall_foundation_springs
+    }
+    element_body_report = mesh_manifest.get("wall_element_bodies")
+    if element_body_report is not None:
+        source_interface_coefficients["wall_element_joint"] = [
+            element_body_report["spring_n_per_m3"][axis]
+            for axis in ("x", "y", "z")
+        ]
 
     inputs = {
         "schema_version": 1,
@@ -128,11 +141,7 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
         "rock_outer_spring_n_per_m3": rock_outer_spring,
         "rock_bottom_area_m2": rock_bottom_area_m2,
         "rock_bottom_global_stiffness_n_per_m": rock_bottom_global_stiffness_n_per_m,
-        "source_interface_coefficients_n_per_m3": {
-            spring["interface"]: [
-                value / spring["tributary_area_m2"] for value in spring["stiffness_n_per_m"]
-            ] for spring in wall_foundation_springs
-        },
+        "source_interface_coefficients_n_per_m3": source_interface_coefficients,
         "wall_foundation_spring_pairs": len(wall_foundation_spring_entries),
         "wall_foundation_spring_total_area_m2": mesh_manifest["wall_foundation_spring_total_area_m2"],
         "simplifications_vs_elmer": mesh_manifest["simplifications_vs_elmer"],

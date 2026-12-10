@@ -29,7 +29,7 @@
     },
     "global_element_size_m": 0.5,
     "local_element_size_m": 0.1,
-    "target_wall_elements": 150000,
+    "target_wall_elements": 20000,
     "concrete_hexahedral_order": 8,
     "wall": {
       "radial_width_m": 4.0,
@@ -40,6 +40,14 @@
       "step_end_taper_ratio": 1,
       "end_tetrahedral_band_m": 0,
       "joint_support": {
+        "model": "spring",
+        "spring_n_per_m3": {
+          "x": 1250000000.0,
+          "y": 1250000000.0,
+          "z": 3000000000.0
+        }
+      },
+      "element_joints": {
         "model": "spring",
         "spring_n_per_m3": {
           "x": 1250000000.0,

@@ -318,9 +318,10 @@ class _ConfigValidator:
                     self.issue(f"{row_path}.radial_width_m", "must be less than upstream_radius_m")
                 previous_width = width
 
-    def validate_wall_joint_support(self, value: object) -> None:
+    def validate_wall_joint_support(
+        self, value: object, path: str = "geometry.wall.joint_support"
+    ) -> None:
         """Joints between thickness bands: bonded, or linear springs in global x/y/z (N/m^3)."""
-        path = "geometry.wall.joint_support"
         values = self.object(value, path, {"model"}, {"spring_n_per_m3"})
         if values is None:
             return
@@ -794,7 +795,8 @@ class _ConfigValidator:
                 "geometry.wall",
                 RADIUS_KEYS | {"height_m"},
                 {
-                    "thickness_steps", "joint_support", "step_end_taper_ratio",
+                    "thickness_steps", "joint_support", "element_joints",
+                    "step_end_taper_ratio",
                     "end_tetrahedral_band_m",
                 },
             )
@@ -846,6 +848,10 @@ class _ConfigValidator:
                 )
             if wall is not None and "joint_support" in wall:
                 self.validate_wall_joint_support(wall["joint_support"])
+            if wall is not None and "element_joints" in wall:
+                self.validate_wall_joint_support(
+                    wall["element_joints"], "geometry.wall.element_joints"
+                )
             if wall is not None and "step_end_taper_ratio" in wall:
                 self.field_number(wall, "step_end_taper_ratio", "geometry.wall", positive=True)
                 if not wall.get("thickness_steps"):
@@ -1797,6 +1803,21 @@ def wall_joint_support(wall: Mapping[str, object]) -> dict[str, object] | None:
     return {
         "levels_m": levels,
         "spring_n_per_m3": {axis: float(springs[axis]) for axis in ("x", "y", "z")},  # type: ignore[index]
+    }
+
+
+def wall_element_joint_support(
+    wall: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Return the spring density for joints between individual wall elements."""
+    support = wall.get("element_joints")
+    if not isinstance(support, Mapping) or support.get("model") != "spring":
+        return None
+    springs = support["spring_n_per_m3"]
+    return {
+        "spring_n_per_m3": {
+            axis: float(springs[axis]) for axis in ("x", "y", "z")
+        },
     }
 
 

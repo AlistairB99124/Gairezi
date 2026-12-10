@@ -40,6 +40,86 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_each_native_wall_element_can_become_its_own_jointed_body(self):
+        from Aster.wall_element_bodies import split_wall_into_element_bodies
+
+        nodes = np.asarray([
+            [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+            [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+            [2, 0, 0], [2, 1, 0], [2, 0, 1], [2, 1, 1],
+        ], dtype=float)
+        arrays = {
+            "nodes": nodes,
+            "hexa8_wall": np.asarray([
+                [0, 1, 2, 3, 4, 5, 6, 7],
+                [1, 8, 9, 2, 5, 10, 11, 6],
+            ]),
+            "tetra4_wall": np.empty((0, 4), dtype=np.int64),
+            "hexa8_crest": np.empty((0, 8), dtype=np.int64),
+            "tetra4_crest": np.empty((0, 4), dtype=np.int64),
+            "tri3_upstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_downstream": np.empty((0, 3), dtype=np.int64),
+            "tri3_crest": np.empty((0, 3), dtype=np.int64),
+            "quad4_upstream": np.empty((0, 4), dtype=np.int64),
+            "quad4_downstream": np.empty((0, 4), dtype=np.int64),
+            "quad4_crest": np.empty((0, 4), dtype=np.int64),
+            "seg2_wall_foundation_springs": np.empty((0, 2), dtype=np.int64),
+            "wall_foundation_tributary_area_m2": np.empty(0),
+            "interface_stiffness_n_per_m": np.empty((0, 3)),
+            "interface_names": np.empty(0, dtype=object),
+            "joint_slave_tri3": np.empty((0, 3), dtype=np.int64),
+            "joint_master_tri3": np.empty((0, 3), dtype=np.int64),
+            "joint_coefficients_n_per_m3": np.empty((0, 3)),
+            "source_node_ids": np.arange(1, len(nodes) + 1),
+            "compact_interface_spring_groups": np.asarray(True),
+        }
+        split, report = split_wall_into_element_bodies(
+            arrays, {"x": 10.0, "y": 20.0, "z": 30.0}
+        )
+
+        self.assertEqual(report["body_count"], 2)
+        self.assertEqual(report["joint_face_count"], 1)
+        self.assertEqual(report["joint_spring_count"], 4)
+        self.assertEqual(len(split["nodes"]), len(nodes) + 4)
+        np.testing.assert_array_equal(
+            split["element_body_id_hexa8_wall"], [1, 2]
+        )
+        joint = split["wall_element_joint_hexa8"][0]
+        normal = np.cross(
+            split["nodes"][joint[1]] - split["nodes"][joint[0]],
+            split["nodes"][joint[2]] - split["nodes"][joint[0]],
+        )
+        plus_body = int(split["wall_element_joint_body_pairs"][0, 1]) - 1
+        plus_centre = split["nodes"][
+            split["hexa8_wall"][plus_body]
+        ].mean(axis=0)
+        self.assertLess(
+            float(normal @ (
+                plus_centre
+                - split["nodes"][joint[:4]].mean(axis=0)
+            )),
+            0.0,
+        )
+        self.assertEqual(
+            int(split["wall_element_joint_spring_count"]), 4
+        )
+        self.assertEqual(len(split["wall_element_joint_hexa8"]), 1)
+        np.testing.assert_array_equal(
+            split["wall_element_joint_body_pairs"], [[1, 2]]
+        )
+        np.testing.assert_allclose(
+            split["interface_stiffness_n_per_m"],
+            np.tile([2.5, 5.0, 7.5], (4, 1)),
+        )
+        left, right = (
+            split["seg2_wall_foundation_springs"][:, 0],
+            split["seg2_wall_foundation_springs"][:, 1],
+        )
+        np.testing.assert_allclose(
+            split["nodes"][left], split["nodes"][right]
+        )
+        self.assertTrue(np.all(left != right))
+
     def test_only_true_exterior_concrete_faces_are_exported(self):
         from Aster.build_three_body_mesh_arrays import (
             _exterior_concrete_faces,

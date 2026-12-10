@@ -277,6 +277,14 @@ FIN()
 
 
 class SplitTests(unittest.TestCase):
+    def test_neighbourhood_relief_splits_tied_incident_cells(self):
+        moved = ac._relief_half(
+            np.asarray([19, 3, 11, 7], dtype=np.int64),
+            np.zeros(4, dtype=float),
+            36064,
+        )
+        np.testing.assert_array_equal(moved, [11, 19])
+
     def test_dormant_constraints_are_independent_of_permanent_ties(self):
         from Aster.cohesive_continuation import dormant_ties
         joints = np.array([[0, 1, 2, 3, 4, 5], [3, 4, 5, 6, 7, 8], [0, 1, 2, 6, 7, 8]])

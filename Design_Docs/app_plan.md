@@ -660,17 +660,14 @@ job must be submitted.
 
 ## Current execution restriction
 
-Legacy seeded-crack app submission and cracking reruns are retired. New API jobs
-run the elastic baselines only; configured legacy cracking stages are blocked
-with explicit feedback rather than launching a fallback solver. The old
-single-point POST and stage-rerun POST return authenticated HTTP 410 responses.
-The desktop removes those launch controls and labels submission Run baselines.
-Manual painting and the painted-event solver launch are retired; new jobs use
-automatic element selection and automatic cohesive cracking (FEniCSx only, no
-Code_Aster fracture).
-Historical results and standalone numerical CLI defaults are preserved.
-The implementation sequence below must not be interpreted as permission to wire
-the preview into the legacy seed workflow.
+Legacy seeded-crack and FEniCSx fracture submission remain retired. Jobs whose
+wall has `geometry.wall.element_joints` run the elastic baseline followed by
+the native Code_Aster all-element cohesive stage. Every wall/crest shared face
+is an eligible `3D_JOINT`; the stage reports the largest positive normal
+opening rather than accepting a painted or selected crack path. Configurations
+without `element_joints` remain baseline-only. Manual painting, the old
+single-point POST, and legacy stage-rerun POSTs stay blocked. Historical
+results and standalone numerical CLI defaults are preserved.
 
 ### Painted-scenario history (retired)
 
