@@ -572,6 +572,43 @@ class SourceContractTests(unittest.TestCase):
                         run_three_body_pipeline.main()
                     self.assertEqual(error.exception.code, 2)
 
+    def test_large_intact_baseline_uses_relaxed_mumps_solver(self):
+        from Aster import run_three_body_pipeline as pipeline
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            np.savez(
+                output / "three_body_mesh_arrays.npz",
+                hexa8_wall=np.zeros((100000, 8), dtype=np.int64),
+                tetra4_wall=np.empty((0, 4), dtype=np.int64),
+                tetra4_bedrock=np.zeros((300000, 4), dtype=np.int64),
+            )
+            with patch.object(
+                pipeline, "export", return_value={}
+            ), patch.object(
+                pipeline, "freeze"
+            ), patch(
+                "Aster.export_paraview.export_whole_model_topology",
+                return_value={},
+            ), patch.object(
+                pipeline, "generate"
+            ) as generate, patch.object(
+                pipeline, "run_case", return_value={"status": "failed"}
+            ), patch.object(
+                pipeline, "aster_only_comparison"
+            ), patch(
+                "Elmer.model_config.load_config",
+                return_value={"damage_selection": {}},
+            ):
+                pipeline.run_pipeline(Path("source.msh"), output)
+
+        self.assertEqual(
+            generate.call_args.kwargs["linear_solver"], "MUMPS"
+        )
+        self.assertEqual(
+            generate.call_args.kwargs["linear_solver_residual"], 2e-5
+        )
+
     def test_aster_only_comparison_reports_elastic_layer_as_wall(self):
         from Aster.run_three_body_pipeline import aster_only_comparison
 

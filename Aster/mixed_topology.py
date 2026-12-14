@@ -7,6 +7,7 @@ QUAD4 faces. Legacy TETRA4 fixtures remain readable.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import numpy as np
 
 WALL = 1
@@ -174,6 +175,315 @@ def mixed_interior_faces(arrays: dict) -> tuple[
         np.asarray(tri_owners, dtype=np.int64).reshape(-1, 2),
         widths,
     )
+
+
+def selected_wall_joint_faces(
+    arrays: dict,
+    contours: list[dict],
+    *,
+    radial_section_chainage_min_m: float,
+    radial_section_chainage_max_m: float,
+    horizontal_courses_above_seat: int,
+    reference_radius_m: float = 80.0,
+) -> dict:
+    """Classify the requested radial-section and first base-course joints."""
+    from Elmer.regions.bedrock_contours import bedrock_elevation
+
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    quads, quad_owners, tris, tri_owners, _ = mixed_interior_faces(arrays)
+    if len(quads) + len(tris) == 0:
+        raise ValueError("No interior wall faces are available for joint selection")
+    if (
+        not math.isfinite(radial_section_chainage_min_m)
+        or not math.isfinite(radial_section_chainage_max_m)
+        or radial_section_chainage_max_m <= radial_section_chainage_min_m
+    ):
+        raise ValueError("Radial joint chainage bounds must be finite and increasing")
+    if (
+        isinstance(horizontal_courses_above_seat, bool)
+        or not isinstance(horizontal_courses_above_seat, int)
+        or horizontal_courses_above_seat < 1
+    ):
+        raise ValueError("Horizontal joint course count must be a positive integer")
+    if not math.isfinite(reference_radius_m) or reference_radius_m <= 0:
+        raise ValueError("Reference radius must be finite and positive")
+
+    def classify(faces: np.ndarray, owners: np.ndarray, width: int):
+        selected, selected_owners, kinds = [], [], []
+        centroids, normals, chainages, offsets = [], [], [], []
+        for face, owner in zip(faces, owners):
+            xyz = nodes[np.asarray(face, dtype=np.int64)]
+            centroid = xyz.mean(axis=0)
+            normal = (
+                np.cross(xyz[1] - xyz[0], xyz[2] - xyz[0])
+                if width == 3 else
+                np.linalg.svd(
+                    xyz - centroid, full_matrices=False
+                )[2][-1]
+            )
+            norm = float(np.linalg.norm(normal))
+            if not math.isfinite(norm) or norm <= 1e-12:
+                raise ValueError("Selected-joint candidate face is degenerate")
+            normal /= norm
+            radius = float(np.hypot(centroid[0], centroid[1]))
+            if radius <= 0:
+                raise ValueError("Interior wall face lies on the arch axis")
+            radial = np.asarray(
+                [centroid[0], centroid[1], 0.0], dtype=float
+            ) / radius
+            tangent = np.asarray(
+                [-radial[1], radial[0], 0.0], dtype=float
+            )
+            chainage = (
+                float(np.arctan2(centroid[0], centroid[1]))
+                * reference_radius_m
+            )
+            vertex_chainages = (
+                np.arctan2(xyz[:, 0], xyz[:, 1])
+                * reference_radius_m
+            )
+            in_range = (
+                radial_section_chainage_min_m - 1e-8
+                <= chainage
+                <= radial_section_chainage_max_m + 1e-8
+            )
+            radial_section = bool(
+                in_range
+                and abs(normal[2]) <= math.sin(math.radians(15.0))
+                and abs(float(normal @ tangent)) >= math.cos(math.radians(15.0))
+                and np.ptp(xyz[:, 2]) > 1e-8
+                and np.ptp(np.hypot(xyz[:, 0], xyz[:, 1])) > 1e-8
+            )
+            seat = np.asarray([
+                bedrock_elevation(contours, float(value))
+                for value in vertex_chainages
+            ], dtype=float)
+            vertex_offsets = xyz[:, 2] - seat
+            offset = float(vertex_offsets.mean())
+            horizontal = bool(
+                abs(normal[2]) >= math.cos(math.radians(30.0))
+                and np.ptp(vertex_offsets) <= 1e-6
+                and offset > 1e-6
+            )
+            selected.append(np.asarray(face, dtype=np.int64))
+            selected_owners.append(np.asarray(owner, dtype=np.int64))
+            centroids.append(centroid)
+            normals.append(normal)
+            chainages.append(chainage)
+            offsets.append(offset)
+            kinds.append((radial_section, horizontal, False))
+        return (
+            np.asarray(selected, dtype=np.int64).reshape(-1, width),
+            np.asarray(selected_owners, dtype=np.int64).reshape(-1, 2),
+            kinds,
+            np.asarray(centroids, dtype=float).reshape(-1, 3),
+            np.asarray(normals, dtype=float).reshape(-1, 3),
+            np.asarray(chainages, dtype=float),
+            np.asarray(offsets, dtype=float),
+        )
+
+    quad_data = classify(quads, quad_owners, 4)
+    tri_data = classify(tris, tri_owners, 3)
+    positive_horizontal = np.concatenate([
+        data[6][
+            np.asarray([kind[1] for kind in data[2]], dtype=bool)
+        ]
+        for data in (quad_data, tri_data)
+        if len(data[0])
+    ])
+    if not len(positive_horizontal):
+        raise ValueError("No horizontal interior wall interfaces exist")
+    minimum_course = float(np.min(positive_horizontal))
+    upper_offset = (
+        minimum_course * horizontal_courses_above_seat + 1e-6
+    )
+
+    def finalize(data):
+        faces, owners, kinds, centroids, normals, chainages, offsets = data
+        flags = np.asarray(kinds, dtype=bool)
+        if len(flags):
+            flags[:, 2] = flags[:, 1] & (
+                offsets <= upper_offset + 1e-6
+            )
+        keep = flags[:, 0] | flags[:, 2] if len(flags) else np.empty(0, bool)
+        return (
+            faces[keep],
+            owners[keep],
+            flags[keep].reshape(-1, 3),
+            centroids[keep],
+            normals[keep],
+            chainages[keep],
+            offsets[keep],
+        )
+
+    quad_final = finalize(quad_data)
+    tri_final = finalize(tri_data)
+    return {
+        "quads": quad_final[0],
+        "quad_owners": quad_final[1],
+        "quad_flags": quad_final[2],
+        "triangles": tri_final[0],
+        "triangle_owners": tri_final[1],
+        "triangle_flags": tri_final[2],
+        "minimum_course_height_m": minimum_course,
+        "maximum_base_course_height_m": upper_offset - 1e-6,
+        "quad_centroids": quad_final[3],
+        "quad_normals": quad_final[4],
+        "quad_chainages_m": quad_final[5],
+        "quad_offsets_m": quad_final[6],
+        "tri_centroids": tri_final[3],
+        "tri_normals": tri_final[4],
+        "tri_chainages_m": tri_final[5],
+        "tri_offsets_m": tri_final[6],
+    }
+
+
+def selected_wall_joint_region_faces(
+    arrays: dict,
+    contours: list[dict],
+    *,
+    center_y_m: float,
+    center_z_m: float,
+    radius_m: float,
+    horizontal_courses_above_seat: int = 2,
+) -> dict:
+    """Select base-course and user-circle interior faces for later splitting."""
+    from Elmer.regions.bedrock_contours import bedrock_elevation
+
+    for name, value in (
+        ("center_y_m", center_y_m),
+        ("center_z_m", center_z_m),
+        ("radius_m", radius_m),
+    ):
+        if not math.isfinite(value):
+            raise ValueError(f"Selected joint region {name} must be finite")
+    if radius_m <= 0.0:
+        raise ValueError("Selected joint region radius must be positive")
+    if (
+        isinstance(horizontal_courses_above_seat, bool)
+        or not isinstance(horizontal_courses_above_seat, int)
+        or horizontal_courses_above_seat < 1
+    ):
+        raise ValueError("Base course count must be a positive integer")
+
+    blocks, unused_bodies, unused_widths = crackable_cell_inventory(arrays)
+    points = np.asarray(arrays["nodes"], dtype=float)
+    cells = [
+        np.asarray(block, dtype=np.int64) for block in blocks
+    ]
+    centroids = np.vstack([
+        points[block].mean(axis=1) for block in cells
+    ])
+    reference_radius = float(
+        np.asarray(arrays.get("wall_chainage_radius_m", 80.0)).item()
+    )
+    chainages = (
+        np.arctan2(centroids[:, 0], centroids[:, 1])
+        * reference_radius
+    )
+    seats = np.asarray([
+        bedrock_elevation(contours, float(chainage))
+        for chainage in chainages
+    ], dtype=float)
+    offsets = centroids[:, 2] - seats
+    circle_cells = (
+        np.hypot(
+            centroids[:, 1] - center_y_m,
+            centroids[:, 2] - center_z_m,
+        ) <= radius_m
+    )
+
+    quads, quad_owners, tris, tri_owners, _ = mixed_interior_faces(arrays)
+    horizontal_offsets = []
+    for faces, owners in ((quads, quad_owners), (tris, tri_owners)):
+        for face, owner in zip(faces, owners):
+            xyz = points[np.asarray(face, dtype=np.int64)]
+            normal = (
+                np.cross(xyz[1] - xyz[0], xyz[2] - xyz[0])
+                if faces.shape[1] == 3
+                else np.linalg.svd(
+                    xyz - xyz.mean(axis=0), full_matrices=False
+                )[2][-1]
+            )
+            norm = float(np.linalg.norm(normal))
+            if norm <= 1e-12:
+                raise ValueError("Interior wall face is degenerate")
+            normal /= norm
+            face_chainages = (
+                np.arctan2(xyz[:, 0], xyz[:, 1]) * reference_radius
+            )
+            vertex_offsets = xyz[:, 2] - np.asarray([
+                bedrock_elevation(contours, float(chainage))
+                for chainage in face_chainages
+            ])
+            if (
+                abs(float(normal[2])) >= math.cos(math.radians(30.0))
+                and np.ptp(vertex_offsets) <= 1e-6
+                and vertex_offsets.mean() > 1e-6
+            ):
+                horizontal_offsets.append(
+                    float(vertex_offsets.mean())
+                )
+    if not horizontal_offsets:
+        raise ValueError(
+            "No horizontal interior wall interfaces exist above the seat"
+        )
+    minimum_course = float(np.min(horizontal_offsets))
+    base_limit = (
+        minimum_course * horizontal_courses_above_seat + 1e-6
+    )
+    base_cells = (
+        (offsets >= -1e-6)
+        & (offsets <= base_limit + 1e-6)
+    )
+    selected_cells = base_cells | circle_cells
+    if not selected_cells.any():
+        raise ValueError(
+            "The selected Y-Z region and base courses contain no wall cells"
+        )
+
+    def classify(faces, owners):
+        rows = np.asarray(faces, dtype=np.int64)
+        pairs = np.asarray(owners, dtype=np.int64).reshape(-1, 2)
+        circle_faces = circle_cells[pairs].all(axis=1)
+        keep = circle_faces
+        flags = np.zeros((len(rows), 3), dtype=bool)
+        flags[:, 0] = circle_faces
+        face_centroids = (
+            points[rows].mean(axis=1)
+            if len(rows) else np.empty((0, 3), dtype=float)
+        )
+        return (
+            rows[keep],
+            pairs[keep],
+            flags[keep],
+            face_centroids[keep],
+        )
+
+    quad = classify(quads, quad_owners)
+    tri = classify(tris, tri_owners)
+    if not len(quad[0]) and not len(tri[0]):
+        raise ValueError(
+            "The selected region contains no interior element interfaces"
+        )
+    return {
+        "quads": quad[0],
+        "quad_owners": quad[1],
+        "quad_flags": quad[2],
+        "triangles": tri[0],
+        "triangle_owners": tri[1],
+        "triangle_flags": tri[2],
+        "minimum_course_height_m": minimum_course,
+        "maximum_base_course_height_m": base_limit - 1e-6,
+        "selected_cell_ids": np.flatnonzero(selected_cells),
+        "base_cell_ids": np.flatnonzero(base_cells),
+        "circle_cell_ids": np.flatnonzero(circle_cells),
+        "quad_centroids": quad[3],
+        "tri_centroids": tri[3],
+        "center_y_m": float(center_y_m),
+        "center_z_m": float(center_z_m),
+        "radius_m": float(radius_m),
+    }
 
 
 def mixed_facet_normals(coordinates: np.ndarray, faces: np.ndarray) -> np.ndarray:

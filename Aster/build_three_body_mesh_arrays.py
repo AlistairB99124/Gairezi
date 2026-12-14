@@ -1242,35 +1242,6 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             contract["support_face_tensors_n_per_m3"],
         )
     element_body_report = None
-    source_configuration = json.loads(Path(contract["source_config"]).read_text(
-        encoding="utf-8"
-    ))
-    from Elmer.model_config import wall_element_joint_support
-    element_support = wall_element_joint_support(
-        source_configuration["geometry"]["wall"]
-    )
-    if element_support is not None:
-        from Aster.wall_element_bodies import split_wall_into_element_bodies
-        arrays, element_body_report = split_wall_into_element_bodies(
-            arrays, element_support["spring_n_per_m3"]
-        )
-        nodes = np.asarray(arrays["nodes"], dtype=float)
-        wall = np.asarray(
-            arrays.get("hexa8_wall", arrays.get("hexa20_wall")),
-            dtype=np.int64,
-        )
-        pairs = np.asarray(
-            arrays["seg2_wall_foundation_springs"], dtype=np.int64
-        )
-        dense_joint_slave = np.asarray(
-            arrays["tri3_wall_foundation_contact"], dtype=np.int64
-        )
-        hex_crest = np.asarray(
-            arrays.get("hexa8_crest", arrays.get("hexa20_crest", ())),
-            dtype=np.int64,
-        ).reshape(-1, 8)
-        tet_wall = np.asarray(arrays["tetra4_wall"], dtype=np.int64)
-        tet_crest = np.asarray(arrays["tetra4_crest"], dtype=np.int64)
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output_dir / "three_body_mesh_arrays.npz", **arrays)
     manifest = {
@@ -1285,6 +1256,11 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
                 if len(tet_wall)
                 else "HEXA8"
             )
+        ),
+        "wall_joint_selection": (
+            element_body_report["selection"]
+            if element_body_report is not None
+            and "selection" in element_body_report else None
         ),
         "native_foundation_topology": (
             "MIXED_HEXA8_TETRA4"
@@ -1336,6 +1312,12 @@ def _export_native_mixed(output_dir: Path, source_mesh: Path) -> dict:
             f"foundation cells, "
             f"and {('HEXA8 bedrock' if len(hex_bedrock) else 'TETRA4 bedrock' if len(tet_bedrock) else 'elastic-layer support')}; "
             "mixed TRI/QUAD boundaries."
+            + (
+                " Internal wall joints are limited to configured radial "
+                "sections and base courses; all other interior faces retain "
+                "shared nodes."
+                if element_body_report is not None else ""
+            )
         ],
         "node_count": int(len(nodes)),
         "wall_foundation_spring_pairs": len(pairs),

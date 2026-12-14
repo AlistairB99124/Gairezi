@@ -283,7 +283,42 @@ def convert(npz_path: Path, med_path: Path) -> None:
                 group = mc.DataArrayInt.New(ids.tolist())
                 group.setName(name)
                 volume_group_arrays.append(group)
-    if "damaged_cells" in data and not native_wall:
+    if "damaged_cells" in data and native_wall:
+        selected = np.asarray(data["damaged_cells"])
+        native_concrete_count = sum(
+            len(rows)
+            for unused_type, rows, group in volume_blocks[
+                :next(
+                    (
+                        index
+                        for index, (_, _, name) in enumerate(volume_blocks)
+                        if name == "BEDROCK"
+                    ),
+                    len(volume_blocks),
+                )
+            ]
+            if group
+            in ("WALL", "WALL_TETRA", "CREST_BODY", "FOUNDATION")
+        )
+        expected = len(data["source_cell_rows"])
+        if (
+            selected.dtype != np.dtype(bool)
+            or selected.shape != (expected,)
+            or selected[native_concrete_count:].any()
+        ):
+            raise ValueError(
+                "DAMAGED_ELEMENTS must contain only selected native "
+                "wall/crest/foundation volume cells"
+            )
+        if selected.any():
+            group = mc.DataArrayInt.New(
+                np.asarray(volume_old_to_new)[
+                    np.flatnonzero(selected)
+                ].tolist()
+            )
+            group.setName("DAMAGED_ELEMENTS")
+            volume_group_arrays.append(group)
+    elif "damaged_cells" in data:
         selected = np.asarray(data["damaged_cells"])
         bedrock_count = len(data["tetra4_bedrock"]) + (
             len(data["hexa8_bedrock"]) if "hexa8_bedrock" in data else 0
@@ -313,25 +348,9 @@ def convert(npz_path: Path, med_path: Path) -> None:
                    (~lift & ~damaged & ~vertical, "INTACT_JOINTS"))
         for selected, name in classes:
             mask = selected[data["joint_parent_faces"]]
-            concrete_count = (len(data["hexa8_wall"]) + (
-                len(data["tetra4_wall"]) if "tetra4_wall" in data else 0
-            ) + (
-                len(data["hexa20_crest"]) if "hexa20_crest" in data
-                else len(data["hexa8_crest"]) if "hexa8_crest" in data else 0
-            ) + (
-                len(data["tetra4_crest"]) if "tetra4_crest" in data else 0
-            ) + (
-                len(data["hexa20_foundation"])
-                if "hexa20_foundation" in data else
-                len(data["hexa8_foundation"])
-                if has_hexa_foundation and "hexa8_foundation" in data
-                else len(data["tetra4_foundation"])
-            )
-                              if native_wall else len(data["tetra4_concrete"]))
-            bedrock_count = len(data["tetra4_bedrock"]) + (
-                len(data["hexa8_bedrock"]) if "hexa8_bedrock" in data else 0
-            )
-            ids = np.flatnonzero(mask) + concrete_count + bedrock_count + mortar_count
+            ids = np.asarray(volume_old_to_new)[
+                joint_source_start + np.flatnonzero(mask)
+            ]
             if len(ids):
                 group = mc.DataArrayInt.New(ids.tolist())
                 group.setName(name)

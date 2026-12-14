@@ -1348,9 +1348,20 @@ def relieve_neighbourhoods(
     arrays = split["arrays"]
     native_wall = "hexa8_wall" in arrays
     if native_wall:
-        concrete_count = 0
-        tets = np.asarray(arrays["tetra4_bedrock"], dtype=np.int64)
-        if not len(tets):
+        volume_keys = [
+            key for key in (
+                "tetra4_foundation",
+                "hexa8_foundation",
+                "tetra4_bedrock",
+                "hexa8_bedrock",
+            )
+            if len(arrays.get(key, ()))
+        ]
+        volume_rows = [
+            np.asarray(arrays[key], dtype=np.int64)
+            for key in volume_keys
+        ]
+        if not volume_rows:
             split["relief_copies"] = 0
             return 0
     else:
@@ -1358,6 +1369,8 @@ def relieve_neighbourhoods(
         tets = np.vstack([
             arrays["tetra4_concrete"], arrays["tetra4_bedrock"]
         ]).astype(np.int64)
+        volume_keys = ["tetra4_concrete_bedrock"]
+        volume_rows = [tets]
     points = np.asarray(arrays["nodes"], dtype=float)
     sources = list(np.asarray(arrays["source_node_ids"], dtype=np.int64))
     others = (
@@ -1387,17 +1400,20 @@ def relieve_neighbourhoods(
     pinned.update(root)
     pinned.update(node for node, _ in pairs)
     added = 0
-    all_cells = [tets, *others]
+    all_cells = [*volume_rows, *others]
     offsets = np.cumsum([0, *[len(rows) for rows in all_cells]])
     relief_cell_limit = offsets[-1] - len(others[-1])
+    volume_cell_limit = offsets[len(volume_rows)]
     for _ in range(64):
-        over, (order, starts, owner, valence) = _neighbour_counts([tets] + others, len(points), threshold)
+        over, (order, starts, owner, valence) = _neighbour_counts(
+            all_cells, len(points), threshold
+        )
         over = over[over < relief_cell_limit]
         if not len(over):
             break
         chosen = set()
         for cell in over.tolist():
-            if cell >= len(tets):
+            if cell >= volume_cell_limit:
                 if not allow_surface_relief:
                     raise CorroborationError(
                         "A joint, face or spring cell has too many "
@@ -1411,9 +1427,13 @@ def relieve_neighbourhoods(
                     if int(v) not in pinned
                 ]
             else:
+                block = int(
+                    np.searchsorted(offsets, cell, side="right") - 1
+                )
+                local = int(cell - offsets[block])
                 free = [
                     int(v)
-                    for v in tets[cell]
+                    for v in volume_rows[block][local]
                     if int(v) not in pinned
                 ]
             if not free:
@@ -1421,15 +1441,33 @@ def relieve_neighbourhoods(
             chosen.add(max(free, key=lambda v: valence[v]))
         for node in sorted(chosen):
             incident = owner[order[starts[node]:starts[node + 1]]]
-            incident = incident[incident < len(tets)]
-            centroids = points[tets[incident]].mean(axis=1) - points[node]
+            incident = incident[incident < volume_cell_limit]
+            incident_centroids = []
+            for cell in incident:
+                block = int(
+                    np.searchsorted(offsets, int(cell), side="right") - 1
+                )
+                local = int(cell - offsets[block])
+                incident_centroids.append(
+                    points[volume_rows[block][local]].mean(axis=0)
+                )
+            centroids = np.asarray(incident_centroids) - points[node]
             axis = np.linalg.svd(centroids - centroids.mean(axis=0), full_matrices=False)[2][0]
             projection = centroids @ axis
             moved = _relief_half(incident, projection, node)
             copy = len(points)
             points = np.vstack([points, points[node][None, :]])
             sources.append(sources[node])
-            tets[moved] = np.where(tets[moved] == node, copy, tets[moved])
+            for cell in moved:
+                block = int(
+                    np.searchsorted(offsets, int(cell), side="right") - 1
+                )
+                local = int(cell - offsets[block])
+                volume_rows[block][local] = np.where(
+                    volume_rows[block][local] == node,
+                    copy,
+                    volume_rows[block][local],
+                )
             if allow_surface_relief:
                 split_at = float(np.median(projection))
                 for rows in others:
@@ -1450,9 +1488,12 @@ def relieve_neighbourhoods(
         raise CorroborationError("Could not bring the mesh within Code_Aster's joint neighbour limit")
     arrays["nodes"] = points
     arrays["source_node_ids"] = np.asarray(sources, dtype=np.int64)
-    if not native_wall:
+    if native_wall:
+        for key, rows in zip(volume_keys, volume_rows):
+            arrays[key] = rows
+    else:
         arrays["tetra4_concrete"] = tets[:concrete_count]
-    arrays["tetra4_bedrock"] = tets[concrete_count:]
+        arrays["tetra4_bedrock"] = tets[concrete_count:]
     arrays["tie_node_pairs"] = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
     split["relief_copies"] = added
     return added
@@ -2016,12 +2057,12 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
     if assignment is not None and assignment["selected_source_rows"] and assignment.get("properties") is not None:
         properties = assignment["properties"]
         comm = comm.replace(_ANCHORS["chmat"], (
-            "DAMAGED_MAT = DEFI_MATERIAU(\n"
+            "DAMAGED_CONCRETE = DEFI_MATERIAU(\n"
             f"    ELAS=_F(E={properties['youngs_modulus']:.12g}, NU={properties['poisson_ratio']:.12g}, "
             f"RHO={properties['density']:.12g}),\n"
             ")\n" + _ANCHORS["chmat"]))
         comm = comm.replace(anchors["concrete_mat"], anchors["concrete_mat"] +
-                            "        _F(GROUP_MA='DAMAGED_ELEMENTS', MATER=DAMAGED_MAT),\n")
+                            "        _F(GROUP_MA='DAMAGED_ELEMENTS', MATER=DAMAGED_CONCRETE),\n")
     targets = ", ".join(f"{value:.10g}" for value in factors)
     if not has_joints:
         comport_joints = ""

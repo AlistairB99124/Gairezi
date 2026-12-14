@@ -1,4 +1,4 @@
-"""Split native wall cells into independently joined element bodies."""
+"""Split selected native wall faces into independently joined components."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -41,8 +41,10 @@ def _body_block_keys(arrays: dict) -> list[str]:
 def split_wall_into_element_bodies(
     arrays: dict,
     spring_n_per_m3: dict[str, float],
+    *,
+    selection: dict | None = None,
 ) -> tuple[dict, dict]:
-    """Disconnect every native wall/crest cell and add nodal joints on shared faces."""
+    """Disconnect selected native wall/crest faces and add nodal joints."""
     from Aster.automatic_cohesive import split_for_joints
     from Aster.mixed_topology import mixed_interior_faces
 
@@ -67,12 +69,36 @@ def split_wall_into_element_bodies(
         raise ValueError("Element-body joints require native wall cells")
     old_points = np.asarray(source["nodes"], dtype=float)
     (
-        quad_faces,
-        quad_owners,
-        tri_faces,
-        tri_owners,
+        all_quad_faces,
+        all_quad_owners,
+        all_tri_faces,
+        all_tri_owners,
         _,
     ) = mixed_interior_faces(source)
+    if selection is None:
+        quad_faces = all_quad_faces
+        quad_owners = all_quad_owners
+        tri_faces = all_tri_faces
+        tri_owners = all_tri_owners
+        quad_flags = np.ones((len(quad_faces), 3), dtype=bool)
+        tri_flags = np.ones((len(tri_faces), 3), dtype=bool)
+    else:
+        quad_faces = np.asarray(selection["quads"], dtype=np.int64).reshape(-1, 4)
+        quad_owners = np.asarray(
+            selection["quad_owners"], dtype=np.int64
+        ).reshape(-1, 2)
+        tri_faces = np.asarray(
+            selection["triangles"], dtype=np.int64
+        ).reshape(-1, 3)
+        tri_owners = np.asarray(
+            selection["triangle_owners"], dtype=np.int64
+        ).reshape(-1, 2)
+        quad_flags = np.asarray(
+            selection["quad_flags"], dtype=bool
+        ).reshape(-1, 3)
+        tri_flags = np.asarray(
+            selection["triangle_flags"], dtype=bool
+        ).reshape(-1, 3)
     if not len(quad_faces) and not len(tri_faces):
         raise ValueError("Wall element-body joints found no shared wall faces")
 
@@ -231,10 +257,47 @@ def split_wall_into_element_bodies(
                 joint[:width].copy(),
                 joint[width:].copy(),
             ))
+    cell_count = sum(len(block) for block in old_blocks)
+    parent = np.arange(cell_count, dtype=np.int64)
+
+    def root(cell: int) -> int:
+        while parent[cell] != cell:
+            parent[cell] = parent[parent[cell]]
+            cell = int(parent[cell])
+        return cell
+
+    selected_quad = {
+        tuple(sorted(map(int, face))) for face in quad_faces
+    }
+    selected_tri = {
+        tuple(sorted(map(int, face))) for face in tri_faces
+    }
+    for face, pair in zip(all_quad_faces, all_quad_owners):
+        if tuple(sorted(map(int, face))) not in selected_quad:
+            left, right = map(int, pair)
+            a, b = root(left), root(right)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    for face, pair in zip(all_tri_faces, all_tri_owners):
+        if tuple(sorted(map(int, face))) not in selected_tri:
+            left, right = map(int, pair)
+            a, b = root(left), root(right)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    roots = [root(cell) for cell in range(cell_count)]
+    root_ids = {
+        value: index + 1
+        for index, value in enumerate(sorted(set(roots)))
+    }
+    cell_body_ids = np.asarray(
+        [root_ids[value] for value in roots], dtype=np.int64
+    )
+
     body_pairs = np.vstack([
         np.asarray(quad_owners, dtype=np.int64).reshape(-1, 2),
         np.asarray(tri_owners, dtype=np.int64).reshape(-1, 2),
-    ]) + 1
+    ])
+    body_pairs = cell_body_ids[body_pairs]
     quad_joints = np.asarray(
         split.get("quad_joints", ()), dtype=np.int64
     ).reshape(-1, 8)
@@ -314,12 +377,16 @@ def split_wall_into_element_bodies(
             for face in source["tri3_wall_foundation_contact"]
         ], dtype=np.int64).reshape(-1, 3)
 
-    body_id = 1
+    body_id = 0
     for key in block_keys:
-        ids = np.arange(body_id, body_id + len(result[key]), dtype=np.int64)
-        result[f"element_body_id_{key}"] = ids
-        body_id += len(ids)
-    result["wall_element_body_count"] = np.asarray(body_id - 1, dtype=np.int64)
+        rows = len(result[key])
+        result[f"element_body_id_{key}"] = cell_body_ids[
+            body_id:body_id + rows
+        ].copy()
+        body_id += rows
+    result["wall_element_body_count"] = np.asarray(
+        len(root_ids), dtype=np.int64
+    )
     result["wall_element_joint_face_count"] = np.asarray(
         len(internal_face_pairs), dtype=np.int64
     )
@@ -329,15 +396,25 @@ def split_wall_into_element_bodies(
     result["wall_element_joint_hexa8"] = quad_joints
     result["wall_element_joint_penta6"] = tri_joints
     result["wall_element_joint_body_pairs"] = body_pairs
+    result["wall_element_joint_cell_pairs"] = np.vstack([
+        np.asarray(quad_owners, dtype=np.int64).reshape(-1, 2),
+        np.asarray(tri_owners, dtype=np.int64).reshape(-1, 2),
+    ])
     result["wall_element_joint_face_widths"] = np.asarray(
         [4] * len(quad_joints) + [3] * len(tri_joints),
         dtype=np.int64,
     )
+    result["wall_element_joint_radial_section"] = np.concatenate((
+        quad_flags[:, 0], tri_flags[:, 0],
+    ))
+    result["wall_element_joint_base_course"] = np.concatenate((
+        quad_flags[:, 2], tri_flags[:, 2],
+    ))
     result["compact_interface_spring_groups"] = np.asarray(True)
 
     report = {
         "model": "spring",
-        "body_count": body_id - 1,
+        "body_count": len(root_ids),
         "joint_face_count": len(internal_face_pairs),
         "joint_spring_count": len(new_pairs) - element_spring_start,
         "added_nodes": len(points) - len(old_points),

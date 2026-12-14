@@ -267,8 +267,13 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
     )
     # Subset by cell identity, not coordinates: opposite interface sides
     # have coincident nodes with different stresses.
-    depl = depl[cell_ids.tolist()]
-    sigm = sigm[cell_ids.tolist()]
+    ids = (
+        np.asarray(cell_ids.toNumPyArray(), dtype=np.int64)
+        if hasattr(cell_ids, "toNumPyArray")
+        else np.asarray(cell_ids, dtype=np.int64)
+    ).tolist()
+    depl = depl[ids]
+    sigm = sigm[ids]
     print("Checking concrete result topology...", flush=True)
     points = np.array(depl.getMesh().getCoords().toNumPyArray(), dtype=np.float64)
     displacement = np.array(depl.getArray().toNumPyArray(), dtype=np.float64)

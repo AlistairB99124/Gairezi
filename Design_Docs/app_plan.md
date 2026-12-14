@@ -662,8 +662,10 @@ job must be submitted.
 
 Legacy seeded-crack and FEniCSx fracture submission remain retired. Jobs whose
 wall has `geometry.wall.element_joints` run the elastic baseline followed by
-the native Code_Aster all-element cohesive stage. Every wall/crest shared face
-is an eligible `3D_JOINT`; the stage reports the largest positive normal
+the native Code_Aster selected-joint cohesive stage. Radial vertical section
+faces from chainages 80–120 m and horizontal faces at the tops of the first two
+native courses above each local seat are eligible `3D_JOINT` cells; all other
+wall faces remain monolithic. The stage reports the largest positive normal
 opening rather than accepting a painted or selected crack path. Configurations
 without `element_joints` remain baseline-only. Manual painting, the old
 single-point POST, and legacy stage-rerun POSTs stay blocked. Historical

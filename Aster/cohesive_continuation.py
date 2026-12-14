@@ -38,12 +38,15 @@ def native_wall_tensors(field, cells, group="WALL"):
     return result
 
 
-def native_crackable_tensors(field, wall_cells, wall_tetra_cells):
+def native_crackable_tensors(
+    field, wall_cells, wall_tetra_cells, crest_cells=()
+):
     groups = [
         native_wall_tensors(field, np.asarray(cells, dtype=np.int64), group)
         for group, cells in (
             ("WALL", wall_cells),
             ("WALL_TETRA", wall_tetra_cells),
+            ("CREST_BODY", crest_cells),
         )
         if len(cells)
     ]
@@ -169,7 +172,12 @@ def assess_mixed_round(arrays: dict, displacement: ArrayLike,
     displacement = np.asarray(displacement, dtype=float)
     blocks = [
         np.asarray(arrays.get(key, ()), dtype=np.int64)
-        for key in ("hexa8_wall", "tetra4_wall")
+        for key in (
+            "hexa8_wall",
+            "tetra4_wall",
+            "hexa8_crest",
+            "tetra4_crest",
+        )
         if len(arrays.get(key, ()))
     ]
     count = sum(len(block) for block in blocks)
@@ -180,8 +188,39 @@ def assess_mixed_round(arrays: dict, displacement: ArrayLike,
     principal = np.linalg.eigvalsh(
         0.5 * (tensors + tensors.transpose(0, 2, 1))
     )[:, -1]
-    eligible = (principal[owners] > float(target)).all(axis=1)
+    valid_owners = (
+        (owners >= 0) & (owners < len(principal))
+    )
+    normals = np.asarray(
+        arrays.get("all_joint_face_normals", ()), dtype=float
+    )
+    if normals.shape != (len(owners), 3):
+        raise ValueError(
+            "Mixed continuation requires one normal per joint face"
+        )
+    valid_indices = np.flatnonzero(valid_owners.any(axis=1))
+    traction = np.full(
+        (len(owners), 2), -np.inf, dtype=float
+    )
+    for side in (0, 1):
+        side_ids = np.flatnonzero(valid_owners[:, side])
+        traction[side_ids, side] = np.einsum(
+            "fi,fi->f",
+            np.einsum(
+                "fij,fj->fi",
+                tensors[owners[side_ids, side]],
+                normals[side_ids],
+            ),
+            normals[side_ids],
+        )
+    eligible = np.zeros(len(owners), dtype=bool)
+    eligible[valid_indices] = np.max(
+        traction[valid_indices], axis=1
+    ) > float(target)
     eligible &= ~np.asarray(active, dtype=bool)
+    candidate = arrays.get("continuation_candidate_faces")
+    if candidate is not None:
+        eligible &= np.asarray(candidate, dtype=bool)
     peak = int(np.argmax(principal))
     peak_cell = None
     remaining = peak
@@ -193,6 +232,11 @@ def assess_mixed_round(arrays: dict, displacement: ArrayLike,
     if peak_cell is None:
         raise ValueError("Mixed peak-cell index is outside concrete blocks")
     all_nodes = np.unique(np.concatenate([block.ravel() for block in blocks]))
+    incident = np.flatnonzero((owners == peak).any(axis=1))
+    incident_traction = np.full(len(owners), -np.inf, dtype=float)
+    incident_traction[valid_indices] = np.max(
+        traction[valid_indices], axis=1
+    )
     return {
         "threshold_pa": float(target),
         "maximum_principal_tensile_stress_pa": float(principal[peak]),
@@ -201,11 +245,25 @@ def assess_mixed_round(arrays: dict, displacement: ArrayLike,
         "maximum_wall_displacement_m": float(
             np.linalg.norm(displacement[all_nodes], axis=1).max()
         ),
+        "peak_wall_cell_owner_index": int(peak),
+        "peak_incident_face_ids": incident.astype(int).tolist(),
+        "peak_incident_candidate_faces": int(
+            np.asarray(candidate, dtype=bool)[incident].sum()
+            if candidate is not None else len(incident)
+        ),
+        "peak_incident_active_faces": int(
+            np.asarray(active, dtype=bool)[incident].sum()
+        ),
+        "peak_incident_eligible_faces": int(eligible[incident].sum()),
+        "peak_incident_normal_traction_pa": float(
+            incident_traction[incident].max(initial=0.0)
+        ),
     }, eligible
 
 
 def activation_batch(eligible: ArrayLike, owners: ArrayLike, stress: ArrayLike,
-                     maximum_rounds: int, maximum_faces: int | None = None) -> np.ndarray:
+                     maximum_rounds: int, maximum_faces: int | None = None,
+                     normals: ArrayLike | None = None) -> np.ndarray:
     eligible = np.asarray(eligible, dtype=bool)
     selected = np.zeros_like(eligible)
     ids = np.flatnonzero(eligible)
@@ -215,10 +273,55 @@ def activation_batch(eligible: ArrayLike, owners: ArrayLike, stress: ArrayLike,
     principal = np.linalg.eigvalsh(np.asarray(stress, dtype=float))[:, -1]
     if owners.shape != (len(eligible), 2):
         raise ValueError("Continuation facet owners must match the eligible face bank")
-    score = principal[owners[ids]].max(axis=1)
-    size = max(1, int(np.ceil(len(ids) / max(1, int(maximum_rounds)))))
-    if maximum_faces is not None:
-        size = min(size, max(1, int(maximum_faces)))
+    if normals is None:
+        score = principal[owners[ids]].max(axis=1)
+    else:
+        normal = np.asarray(normals, dtype=float)
+        if normal.shape != (len(eligible), 3):
+            raise ValueError(
+                "Continuation normals must match the eligible face bank"
+            )
+        tensors = np.asarray(stress, dtype=float)
+        valid_left = (owners[ids, 0] >= 0) & (
+            owners[ids, 0] < len(tensors)
+        )
+        valid_right = (owners[ids, 1] >= 0) & (
+            owners[ids, 1] < len(tensors)
+        )
+        score = np.full(len(ids), -np.inf, dtype=float)
+        left_score = np.einsum(
+                "fi,fi->f",
+                np.einsum(
+                    "fij,fj->fi",
+                    tensors[owners[ids[valid_left], 0]],
+                    normal[ids[valid_left]],
+                ),
+                normal[ids[valid_left]],
+            )
+        right_score = np.einsum(
+                "fi,fi->f",
+                np.einsum(
+                    "fij,fj->fi",
+                    tensors[owners[ids[valid_right], 1]],
+                    normal[ids[valid_right]],
+                ),
+                normal[ids[valid_right]],
+            )
+        score[valid_left] = left_score
+        score[valid_right] = np.maximum(
+            score[valid_right], right_score
+        )
+        if np.isneginf(score).all():
+            raise ValueError(
+                "Eligible continuation facet has no valid cell owner"
+            )
+    if maximum_faces is None:
+        size = max(
+            1,
+            int(np.ceil(len(ids) / max(1, int(maximum_rounds)))),
+        )
+    else:
+        size = min(len(ids), max(1, int(maximum_faces)))
     selected[ids[np.argsort(-score, kind="stable")[:size]]] = True
     return selected
 
@@ -246,8 +349,10 @@ def render(comm: str, settings: dict) -> str:
         "'tetra4_crest', 'tetra4_concrete', "
         "'concrete_body_ids', 'penta6_joints', "
         "'hexa8_joints', 'quad8_joints', 'joint_parent_faces', 'tie_node_pairs', "
+        "'continuation_fixed_pairs', "
         "'continuation_active_faces', "
-        "'continuation_face_owners') "
+        "'continuation_face_owners', 'continuation_candidate_faces', "
+        "'all_joint_face_normals') "
         "if key in stored.files}\n"
         "if len(continuation_arrays.get('tetra4_wall', ())):\n"
         "    continuation_arrays['mixed_joints'] = True\n"
@@ -273,15 +378,21 @@ def render(comm: str, settings: dict) -> str:
 BASE_EXCIT = EXCIT
 
 def activation_load():
+    fixed_pairs = continuation_arrays['tie_node_pairs']
+    if 'continuation_fixed_pairs' in continuation_arrays:
+        fixed_pairs = np.concatenate((
+            fixed_pairs,
+            continuation_arrays['continuation_fixed_pairs'],
+        ))
     if continuation_arrays.get('mixed_joints'):
         pairs = mixed_dormant_ties(
             continuation_arrays['quad8_joints'],
             continuation_arrays['penta6_joints'],
-            continuation_active, continuation_arrays['tie_node_pairs'])
+            continuation_active, fixed_pairs)
     else:
         pairs = dormant_ties(
             continuation_arrays['penta6_joints'], continuation_active,
-            continuation_arrays['tie_node_pairs'])
+            fixed_pairs)
     if not len(pairs):
         return BASE_EXCIT
     load = AFFE_CHAR_MECA(MODELE=MODELE, LIAISON_DDL=tuple(
@@ -408,7 +519,8 @@ PRELOAD_RUNTIME = '''
                 cracked_stress = native_crackable_tensors(
                     RESU.getField('SIEF_ELGA', RESU.getLastIndex()),
                     list(MAIL.getCells('WALL')),
-                    list(MAIL.getCells('WALL_TETRA')))
+                    list(MAIL.getCells('WALL_TETRA')),
+                    list(MAIL.getCells('CREST_BODY')))
                 cracked_assessment, eligible = assess_mixed_round(
                     continuation_arrays, cracked_displacement,
                     continuation_arrays['continuation_face_owners'],
@@ -454,6 +566,7 @@ PRELOAD_RUNTIME = '''
                         continuation_settings['poissons_ratio'])
                 ),
                 max(1, phase_round_limit - cracked_round),
+                normals=continuation_arrays['all_joint_face_normals'],
             )
             previous = RESU
             next_instant = cracked_instant + 1.
@@ -559,7 +672,8 @@ PRELOAD_RUNTIME = '''
                 preload_stress = native_crackable_tensors(
                     RESU.getField('SIEF_ELGA', preload_last),
                     list(MAIL.getCells('WALL')),
-                    list(MAIL.getCells('WALL_TETRA')))
+                    list(MAIL.getCells('WALL_TETRA')),
+                    list(MAIL.getCells('CREST_BODY')))
                 preload_assessment, _ = assess_mixed_round(
                     continuation_arrays, preload_displacement,
                     continuation_arrays['continuation_face_owners'],
@@ -635,7 +749,8 @@ RUNTIME_ROUND = '''
             round_stress = native_crackable_tensors(
                 RESU.getField('SIEF_ELGA', last),
                 list(MAIL.getCells('WALL')),
-                list(MAIL.getCells('WALL_TETRA')))
+                list(MAIL.getCells('WALL_TETRA')),
+                list(MAIL.getCells('CREST_BODY')))
             assessment, eligible = assess_mixed_round(
                 continuation_arrays, displacement,
                 continuation_arrays['continuation_face_owners'], continuation_active,
@@ -677,10 +792,31 @@ RUNTIME_ROUND = '''
                              round_stress if 'hexa8_wall' in continuation_arrays
                              else np.empty((0, 3, 3))),
                          crest_cell_stress_pa=round_crest_stress)
-        DEFI_FICHIER(ACTION='ASSOCIER', UNITE=91, FICHIER=str(folder / 'accepted_result.med'))
-        IMPR_RESU(FORMAT='MED', UNITE=91, RESU=_F(RESULTAT=RESU, INST=target,
-                  NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
-        DEFI_FICHIER(ACTION='LIBERER', UNITE=91)
+        final_round = (
+            assessment['maximum_principal_tensile_stress_pa']
+                <= continuation_settings['target_pa']
+            or not eligible.any()
+            or continuation_round >= continuation_settings['maximum_rounds']
+            or continuation_active.sum() >= continuation_settings.get(
+                'maximum_active_joints',
+                continuation_settings['maximum_rounds'])
+        )
+        archive_med = (
+            final_round
+            or continuation_round % int(
+                continuation_settings.get('med_archive_interval', 1)
+            ) == 0
+        )
+        if archive_med:
+            DEFI_FICHIER(
+                ACTION='ASSOCIER', UNITE=91,
+                FICHIER=str(folder / 'accepted_result.med'))
+            IMPR_RESU(
+                FORMAT='MED', UNITE=91,
+                RESU=_F(
+                    RESULTAT=RESU, INST=target,
+                    NOM_CHAM=('DEPL', 'SIEF_ELGA', 'VARI_ELGA')))
+            DEFI_FICHIER(ACTION='LIBERER', UNITE=91)
         row = {
             'iteration': continuation_round, 'solver_status': 'completed', 'accepted': True,
             'reached_load_factor': 1.0, 'solver_instant': target,
@@ -697,6 +833,7 @@ RUNTIME_ROUND = '''
                 'initiated_joint_cells': int((history['damage_state'][-1] >= 1.).sum()),
                 'separated_joint_cells': int((history['damage_state'][-1] >= 2. - 1.e-9).sum()),
             },
+            'med_archived': bool(archive_med),
             'state_preservation': 'native EVOL_NOLI on unchanged mesh and integration points',
         }
         parents = continuation_arrays.get('joint_parent_faces')
@@ -764,8 +901,38 @@ RUNTIME_ROUND = '''
             status['continuation_stop_reason'] = 'no_additional_eligible_facets'
         elif continuation_round >= continuation_settings['maximum_rounds']:
             status['continuation_stop_reason'] = 'iteration_limit'
+        elif continuation_active.sum() >= continuation_settings.get(
+                'maximum_active_joints',
+                continuation_settings['maximum_rounds']):
+            status['continuation_stop_reason'] = 'active_joint_limit'
         else:
-            continuation_active |= eligible
+            selected = activation_batch(
+                eligible,
+                continuation_arrays['continuation_face_owners'],
+                (
+                    round_stress if round_stress is not None else
+                    wall_cell_stress(
+                        continuation_arrays['nodes'],
+                        continuation_arrays['tetra4_concrete'],
+                        displacement,
+                        continuation_settings['youngs_modulus_pa'],
+                        continuation_settings['poissons_ratio'])
+                ),
+                continuation_settings['maximum_rounds'],
+                int(continuation_settings.get('activation_batch_size', 1)),
+                normals=continuation_arrays['all_joint_face_normals'],
+            )
+            remaining = max(
+                0,
+                int(continuation_settings.get(
+                    'maximum_active_joints',
+                    continuation_settings['maximum_rounds'],
+                )) - int(continuation_active.sum()))
+            if selected.sum() > remaining:
+                ids = np.flatnonzero(selected)[:remaining]
+                selected[:] = False
+                selected[ids] = True
+            continuation_active |= selected
             continuation_round += 1
             continuation_round_started = time.perf_counter()
             EXCIT = activation_load()

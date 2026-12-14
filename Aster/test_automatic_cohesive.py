@@ -35,6 +35,56 @@ class FakeCellField:
 
 
 class NativeWallStressTests(unittest.TestCase):
+    def test_mixed_assessment_supports_one_sided_wall_foundation_owners(self):
+        from Aster.cohesive_continuation import assess_mixed_round
+
+        arrays = {
+            "nodes": np.zeros((16, 3), dtype=float),
+            "hexa8_wall": np.asarray([
+                list(range(8)),
+                list(range(8, 16)),
+            ]),
+            "continuation_candidate_faces": np.ones(2, dtype=bool),
+            "all_joint_face_normals": np.asarray([
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ]),
+        }
+        stress = np.zeros((2, 3, 3), dtype=float)
+        stress[:, 0, 0] = 2.0e6
+
+        _, eligible = assess_mixed_round(
+            arrays,
+            np.zeros((16, 3), dtype=float),
+            np.asarray([[0, 1], [0, 2]]),
+            np.zeros(2, dtype=bool),
+            1.0e6,
+            stress,
+        )
+
+        np.testing.assert_array_equal(eligible, [True, True])
+
+    def test_mixed_assessment_excludes_owners_without_wall_stress(self):
+        from Aster.cohesive_continuation import assess_mixed_round
+
+        arrays = {
+            "nodes": np.zeros((8, 3), dtype=float),
+            "hexa8_wall": np.asarray([list(range(8))]),
+            "continuation_candidate_faces": np.ones(1, dtype=bool),
+            "all_joint_face_normals": np.asarray([[0.0, 0.0, 1.0]]),
+        }
+        stress = np.zeros((1, 3, 3), dtype=float)
+        stress[:, 2, 2] = 2.0e6
+        _, eligible = assess_mixed_round(
+            arrays,
+            np.zeros((8, 3), dtype=float),
+            np.asarray([[2, 3]]),
+            np.zeros(1, dtype=bool),
+            1.0e6,
+            stress,
+        )
+        np.testing.assert_array_equal(eligible, [False])
+
     def test_activation_batch_limits_high_stress_facets(self):
         from Aster.cohesive_continuation import activation_batch
         eligible = np.ones(6, dtype=bool)
@@ -43,6 +93,48 @@ class NativeWallStressTests(unittest.TestCase):
         stress[:, 0, 0] = np.arange(6, dtype=float)
         selected = activation_batch(eligible, owners, stress, 2, maximum_faces=2)
         self.assertEqual(int(selected.sum()), 2)
+
+    def test_activation_batch_does_not_shrink_with_large_round_limit(self):
+        from Aster.cohesive_continuation import activation_batch
+
+        eligible = np.ones(12, dtype=bool)
+        owners = np.column_stack((
+            np.arange(12, dtype=np.int64),
+            np.arange(12, 24, dtype=np.int64),
+        ))
+        stress = np.zeros((24, 3, 3), dtype=float)
+        stress[:, 0, 0] = np.arange(24, dtype=float)
+
+        selected = activation_batch(
+            eligible, owners, stress, 3000, maximum_faces=4
+        )
+
+        self.assertEqual(int(selected.sum()), 4)
+
+    def test_activation_batch_ranks_current_normal_traction(self):
+        from Aster.cohesive_continuation import activation_batch
+
+        owners = np.asarray([[0, 1], [2, 3]])
+        stress = np.zeros((4, 3, 3), dtype=float)
+        stress[0, 0, 0] = 10.0e6
+        stress[1, 0, 0] = 10.0e6
+        stress[2, 1, 1] = 2.0e6
+        stress[3, 1, 1] = 2.0e6
+        normals = np.asarray([
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ])
+
+        selected = activation_batch(
+            np.ones(2, dtype=bool),
+            owners,
+            stress,
+            maximum_rounds=1,
+            maximum_faces=1,
+            normals=normals,
+        )
+
+        np.testing.assert_array_equal(selected, [False, True])
 
     def test_native_wall_tensors_reduce_each_gauss_component_independently(self):
         stress = native_wall_tensors(FakeCellField(), [10])
@@ -285,6 +377,23 @@ class SplitTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(moved, [11, 19])
 
+    def test_incremental_joint_activation_selects_one_peak_candidate(self):
+        from Aster.cohesive_continuation import activation_batch
+
+        eligible = np.array([True, True, True, False])
+        owners = np.array([[0, 1], [2, 3], [4, 5], [6, 7]])
+        stress = np.zeros((8, 3, 3))
+        stress[0, 0, 0] = 1.0e6
+        stress[1, 0, 0] = 0.8e6
+        stress[2, 0, 0] = 4.0e6
+        stress[3, 0, 0] = 0.1e6
+        stress[4, 0, 0] = 2.0e6
+        stress[5, 0, 0] = 1.5e6
+        selected = activation_batch(
+            eligible, owners, stress, maximum_rounds=256, maximum_faces=1
+        )
+        np.testing.assert_array_equal(selected, [False, True, False, False])
+
     def test_dormant_constraints_are_independent_of_permanent_ties(self):
         from Aster.cohesive_continuation import dormant_ties
         joints = np.array([[0, 1, 2, 3, 4, 5], [3, 4, 5, 6, 7, 8], [0, 1, 2, 6, 7, 8]])
@@ -365,7 +474,7 @@ class SplitTests(unittest.TestCase):
             },
         )
         np.testing.assert_array_equal(
-            split["arrays"]["tri3_upstream"], [[0, 1, 5]]
+            split["arrays"]["tri3_upstream"], [[8, 10, 5]]
         )
         self.assertEqual(split["split_nodes"], 3)
         self.assertEqual(len(split["tri_joints"]), 1)
@@ -2323,7 +2432,7 @@ CONDENSED_GRAVITY = AFFE_CHAR_MECA(MODELE=MODELE, FORCE_NODALE=tuple(
     def test_lift_and_damaged_joints_combine_in_one_native_run(self):
         """Three facet classes in one Code_Aster case: the upstream quarter of the z = 2 half-plane
         as weak lift joints, the rest of it as the degraded elements' CZM (DAMAGED_JOINTS with
-        DAMAGED_MAT on the adjacent cells), and the intact law everywhere else."""
+        DAMAGED_CONCRETE on the adjacent cells), and the intact law everywhere else."""
         arrays = column_fixture()
         faces = crack_faces(arrays)
         centroids = arrays["nodes"][faces].mean(axis=1)
@@ -2371,9 +2480,9 @@ CONDENSED_GRAVITY = AFFE_CHAR_MECA(MODELE=MODELE, FORCE_NODALE=tuple(
                                            (root / "run" / ac.STATUS_NAME).resolve(),
                                            tie_pairs=len(split["arrays"]["tie_node_pairs"]),
                                            interpolation=split["arrays"])
-            for text in ("LIFT_MAT = DEFI_MATERIAU", "DAMAGED_MAT = DEFI_MATERIAU", "INTACT_JOINT_MAT = DEFI_MATERIAU",
+            for text in ("LIFT_MAT = DEFI_MATERIAU", "DAMAGED_CONCRETE = DEFI_MATERIAU", "INTACT_JOINT_MAT = DEFI_MATERIAU",
                          "_F(GROUP_MA='LIFT_JOINTS', MATER=LIFT_MAT)", "_F(GROUP_MA='DAMAGED_JOINTS', MATER=JOINT_MAT)",
-                         "_F(GROUP_MA='DAMAGED_ELEMENTS', MATER=DAMAGED_MAT)",
+                         "_F(GROUP_MA='DAMAGED_ELEMENTS', MATER=DAMAGED_CONCRETE)",
                          "_F(RELATION='JOINT_MECA_RUPT', GROUP_MA='LIFT_JOINTS')",
                          "_F(RELATION='CZM_LIN_REG', GROUP_MA='DAMAGED_JOINTS')"):
                 self.assertIn(text, comm)

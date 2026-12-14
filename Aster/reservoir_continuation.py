@@ -93,12 +93,24 @@ def activation_runtime() -> str:
             row['warning'] = warning
             if final_level:
                 status['continuation_stop_reason'] = 'iteration_limit'
+        elif continuation_active.sum() >= continuation_settings.get(
+                'maximum_active_joints',
+                continuation_settings['maximum_rounds']):
+            warning = (f'Active-joint cap reached at water depth '
+                       f'{accepted_depth:g} m with '
+                       f'{int(eligible.sum())} eligible dormant facets unresolved.')
+            status['activation_history_complete'] = False
+            status.setdefault('activation_warnings', []).append(warning)
+            row['warning'] = warning
+            if final_level:
+                status['continuation_stop_reason'] = 'active_joint_limit'
         else:
             round_stress = (
                 native_crackable_tensors(
                     RESU.getField('SIEF_ELGA', RESU.getLastIndex()),
                     list(MAIL.getCells('WALL')),
-                    list(MAIL.getCells('WALL_TETRA')))
+                    list(MAIL.getCells('WALL_TETRA')),
+                    list(MAIL.getCells('CREST_BODY')))
                 if continuation_arrays.get('mixed_joints') else
                 native_wall_tensors(
                     RESU.getField('SIEF_ELGA', RESU.getLastIndex()),
@@ -113,7 +125,18 @@ def activation_runtime() -> str:
             selected = activation_batch(
                 eligible, continuation_arrays['continuation_face_owners'],
                 round_stress, continuation_settings['maximum_rounds'],
-                activation_batch_size)
+                activation_batch_size,
+                continuation_arrays['all_joint_face_normals'])
+            remaining = max(
+                0,
+                int(continuation_settings.get(
+                    'maximum_active_joints',
+                    continuation_settings['maximum_rounds'],
+                )) - int(continuation_active.sum()))
+            if selected.sum() > remaining:
+                ids = np.flatnonzero(selected)[:remaining]
+                selected[:] = False
+                selected[ids] = True
             continuation_active |= selected
             last_activation_faces = selected.copy()
             row['newly_activated_faces'] = int(selected.sum())
@@ -205,7 +228,10 @@ def reservoir_options(excit, initial_instant, final_instant, previous=None):
                    NEWTON=_F(MATRICE='TANGENTE', REAC_ITER=1),
                    CONVERGENCE=_F(RESI_GLOB_RELA=reservoir_loading['relative_residual_tolerance'],
                                   ITER_GLOB_MAXI=reservoir_loading['maximum_iterations']),
-                   SOLVEUR=_F(METHODE='MULT_FRONT'))
+                   SOLVEUR=_F(
+                       METHODE='MUMPS',
+                       NPREC=-1,
+                       RESI_RELA=2e-5))
     if reservoir_loading['line_search_iterations']:
         options['RECH_LINEAIRE'] = _F(METHODE='CORDE',
             ITER_LINE_MAXI=reservoir_loading['line_search_iterations'])
@@ -250,7 +276,8 @@ try:
             native_crackable_tensors(
                 RESU.getField('SIEF_ELGA', cracked_last),
                 list(MAIL.getCells('WALL')),
-                list(MAIL.getCells('WALL_TETRA')))
+                list(MAIL.getCells('WALL_TETRA')),
+                list(MAIL.getCells('CREST_BODY')))
             if continuation_arrays.get('mixed_joints')
             else native_wall_tensors(
                 RESU.getField('SIEF_ELGA', cracked_last),
@@ -309,6 +336,10 @@ try:
                     continuation_settings['poissons_ratio'])
             ),
             max(1, continuation_settings['maximum_rounds'] - cracked_round),
+            maximum_faces=int(
+                continuation_settings.get('activation_batch_size', 1)
+            ),
+            normals=continuation_arrays['all_joint_face_normals'],
         )
         continuation_active |= selected
         previous = RESU
@@ -454,7 +485,8 @@ try:
         preload_native_stress = native_crackable_tensors(
             RESU.getField('SIEF_ELGA', preload_last),
             list(MAIL.getCells('WALL')),
-            list(MAIL.getCells('WALL_TETRA')))
+            list(MAIL.getCells('WALL_TETRA')),
+            list(MAIL.getCells('CREST_BODY')))
         preload_assessment, eligible = assess_mixed_round(
             continuation_arrays, preload_displacement,
             continuation_arrays['continuation_face_owners'], continuation_active,
@@ -502,8 +534,10 @@ try:
             with open(folder / 'manifest.json', 'w', encoding='utf-8') as stream:
                 json.dump(status['preload'], stream, indent=2)
     if reservoir_selection_enabled:
-        activation_batch_size = max(1, int(np.ceil(
-            eligible.sum() / max(1, continuation_settings['maximum_rounds']))))
+        activation_batch_size = max(
+            1,
+            int(continuation_settings.get('activation_batch_size', 1)),
+        )
         selection_stress = (
             preload_native_stress
             if preload_native_stress is not None else

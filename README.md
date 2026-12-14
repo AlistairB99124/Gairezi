@@ -121,18 +121,22 @@ condition would ground an internal interface instead of bonding two deformable
 bodies. The historical spring-case results below are not results for the
 checked-in bonded-interface configuration.
 
-An experimental `geometry.wall.element_joints` block turns every retained
-native wall and crest HEXA8/TETRA4 cell into its own mechanically disconnected
-element body. Every former shared face is represented by coincident node pairs
-using the configured directional `spring_n_per_m3`. The checked-in 20,000-cell
-target therefore produces about 19,720 wall/crest bodies (the effective wall
-target excludes the native crest) and hundreds of thousands of discrete spring
-links. The accepted elastic baseline uses directional springs at those
-interfaces. When cracking is enabled, the automatic Code_Aster stage removes
-only those internal spring rows and replaces them with `3D_JOINT` cells using
-`CZM_LIN_REG` from the concrete tensile strength and cohesive fracture energy.
-Every wall/crest element interface is eligible; the report identifies the joint
-with the largest positive normal opening. Spring stiffness values are quantized
+The checked-in `geometry.wall.element_joints` block defines the post-baseline
+cracking capability. The accepted Code_Aster elastic baseline itself remains
+fully intact: it has normal shared-node wall/crest cells, no element-body
+springs, and no damaged material. After that baseline succeeds, WPF displays
+the native Aster Z–Y principal-stress map. A user clicks the damaged-region
+center and supplies a radius. The first two native wall courses above the
+foundation receive `DAMAGED_CONCRETE`; the Y–Z disk selects matching cells
+through the full radial thickness. Only interfaces with both owner cells in
+the disk are split and represented as `3D_JOINT` elements with `CZM_LIN_REG`.
+The first two base courses are material-damaged only; the retained
+wall/foundation interface is converted to one cohesive `3D_JOINT` facet per
+matched contact triangle after the intact baseline. These facets start
+dormant and become active from current normal traction using the same adaptive
+batch rule as the selected internal wall interfaces. Every selected interface is
+eligible and the report identifies the largest positive normal opening.
+Spring stiffness values used during initial topology preparation are quantized
 to five significant digits to keep MED characteristic groups bounded; the
 measured relative change is below 0.005%. This remains an experimental
 Code_Aster interface network, not an Elmer/FEniCSx joint model or engineering
@@ -474,12 +478,32 @@ be independently restarted: rerunning cracking recreates both stages.
 Progress polling does not impose a timeout on user jobs. Restart the local API
 and rebuild/relaunch WPF before testing these changes.
 
-The existing `fracture_debug.aster.adaptive_rounds` limits the number of accepted
-activation rounds, including round one. Numerical instants above 1 are
+The post-baseline stage assigns `DAMAGED_CONCRETE` to the wall/crest cells
+incident to the selected element interfaces. The checked-in properties are
+Young's modulus 7.5 GPa and tensile strength 0.8 MPa; density, Poisson ratio,
+compressive strength and fracture energy remain inherited from the supplied
+damaged-material block. Foundation, bedrock and concrete outside the selected
+joint region keep their baseline materials.
+The named bulk material is weakened elastic (`ELAS`); the 0.8 MPa tensile
+limit drives `CZM_LIN_REG` at interfaces rather than an implicit continuum
+damage law.
+
+Every selected wall/crest interface is a potential cohesive joint. The old
+frozen 1,024-face baseline ranking is retained only as audit data; activation
+is recomputed after every accepted equilibrium from current native normal
+traction on the complete selected bank. `jointing_activation_batch_size`
+releases four facets per round, while
+`jointing_maximum_rounds` bounds the Jointing phase independently of other
+cracking workflows. The active ceiling covers the complete physical selected
+bank rather than a 64-joint subset. A Newton nonconvergence halves an
+oversized batch and retries at the accepted load level. Numerical instants above 1 are
 continuation labels: reservoir, surcharge, gravity and crack-water loads remain
 at their design levels. Accepted rounds have separate `run/round_0001`, etc.,
 directories containing stress/activation summaries, Gauss-point damage/energy
-arrays and a native MED field archive (`DEPL`, `SIEF_ELGA`, `VARI_ELGA`).
+arrays. Full native MED fields (`DEPL`, `SIEF_ELGA`, `VARI_ELGA`) are archived
+at the configured `jointing_med_archive_interval` and on the terminal round;
+the checked-in interval is 16 rounds. Lightweight accepted-state NPZ and JSON
+evidence is still written after every round.
 Later solver failure preserves the previous accepted result. No new eligible
 facets, the round limit, resource limits and failure remain explicit non-success
 stops unless the residual target was achieved.

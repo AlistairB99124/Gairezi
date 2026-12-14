@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -167,9 +169,35 @@ def run_pipeline(source_mesh: Path | None = None, output_dir: Path = DEFAULT_OUT
 
     print("[2/6] Generating Code_Aster case from saved source inputs ...", file=sys.stderr)
     case_path = output_dir / "case.comm"
-    generate(case_path=case_path, inputs_path=output_dir / "case_inputs.json",
-             mesh_manifest_path=output_dir / "mesh_manifest.json",
-             linear_solver="MULT_FRONT")
+    with np.load(output_dir / "three_body_mesh_arrays.npz") as arrays:
+        concrete_elements = sum(
+            len(arrays.get(key, ()))
+            for key in (
+                "hexa8_wall",
+                "hexa20_wall",
+                "tetra4_wall",
+                "hexa8_crest",
+                "tetra4_crest",
+                "hexa8_foundation",
+                "hexa20_foundation",
+                "tetra4_foundation",
+            )
+        )
+        volume_elements = concrete_elements + sum(
+            len(arrays.get(key, ()))
+            for key in (
+                "hexa8_bedrock",
+                "tetra4_bedrock",
+            )
+        )
+    large_mesh = volume_elements >= 300000
+    generate(
+        case_path=case_path,
+        inputs_path=output_dir / "case_inputs.json",
+        mesh_manifest_path=output_dir / "mesh_manifest.json",
+        linear_solver="MUMPS" if large_mesh else "MULT_FRONT",
+        linear_solver_residual=2e-5 if large_mesh else None,
+    )
 
     print("[3/6] Solving (this is the slow step, several minutes) ...", file=sys.stderr)
     run_manifest = run_case(

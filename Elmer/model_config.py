@@ -114,7 +114,9 @@ FRACTURE_DEBUG_ASTER_KEYS = {
     "band_width_m", "softening_p", "load_factor_start", "load_increment", "maximum_iterations",
     "relative_residual_tolerance", "line_search_iterations", "subdivision_levels",
     "adaptive_rounds", "whole_wall_tension_tolerance_pa", "maximum_candidate_facets",
-    "maximum_condensation_memory_mb"}
+    "maximum_condensation_memory_mb", "jointing_activation_batch_size",
+    "jointing_maximum_active_joints", "jointing_maximum_candidate_joints",
+    "jointing_maximum_rounds", "jointing_med_archive_interval"}
 CRACK_SEED_FACES = {"upstream", "downstream"}
 CRACK_OPENING_RANGE_M = (0.001, 0.01)
 CRACK_BUFFER_MAX_M = 2.0
@@ -322,7 +324,19 @@ class _ConfigValidator:
         self, value: object, path: str = "geometry.wall.joint_support"
     ) -> None:
         """Joints between thickness bands: bonded, or linear springs in global x/y/z (N/m^3)."""
-        values = self.object(value, path, {"model"}, {"spring_n_per_m3"})
+        selection_keys = (
+            {
+                "radial_section_chainage_min_m",
+                "radial_section_chainage_max_m",
+                "horizontal_courses_above_seat",
+            }
+            if path == "geometry.wall.element_joints"
+            else set()
+        )
+        values = self.object(
+            value, path, {"model"},
+            {"spring_n_per_m3", *selection_keys},
+        )
         if values is None:
             return
         model = values.get("model")
@@ -336,6 +350,33 @@ class _ConfigValidator:
                 for axis in ("x", "y", "z"):
                     # A zero spring would leave a block free to drift.
                     self.field_number(springs, axis, f"{path}.spring_n_per_m3", positive=True)
+        if selection_keys:
+            minimum = self.field_number(
+                values,
+                "radial_section_chainage_min_m",
+                path,
+            )
+            maximum = self.field_number(
+                values,
+                "radial_section_chainage_max_m",
+                path,
+            )
+            courses = (
+                values.get("horizontal_courses_above_seat", 2)
+            )
+            self.debug_integer(
+                courses, f"{path}.horizontal_courses_above_seat", 1
+            )
+            if minimum is not None and maximum is not None and maximum <= minimum:
+                self.issue(
+                    f"{path}.radial_section_chainage_max_m",
+                    "must be greater than radial_section_chainage_min_m",
+                )
+            if isinstance(courses, (int, float)) and not isinstance(courses, bool) and courses > 2:
+                self.warn(
+                    f"{path}.horizontal_courses_above_seat",
+                    "selects more than the intended first two native courses above the seat",
+                )
 
     def validate_material(self, material: Mapping[str, object] | None) -> None:
         for name in ("concrete", "bedrock"):
@@ -1567,9 +1608,30 @@ class _ConfigValidator:
                 nonnegative=True)
             for key in ("maximum_iterations", "line_search_iterations",
                         "subdivision_levels", "adaptive_rounds", "maximum_candidate_facets",
-                        "maximum_condensation_memory_mb"):
+                    "maximum_condensation_memory_mb",
+                    "jointing_activation_batch_size",
+                    "jointing_maximum_active_joints",
+                    "jointing_maximum_candidate_joints",
+                    "jointing_maximum_rounds",
+                    "jointing_med_archive_interval"):
                 if key in (aster or {}):
                     self.debug_integer(aster[key], f"{path}.aster.{key}", 1)
+            if aster is not None:
+                active = aster.get("jointing_maximum_active_joints", 100000)
+                candidates = aster.get(
+                    "jointing_maximum_candidate_joints", 100000
+                )
+                batch = aster.get("jointing_activation_batch_size", 1)
+                if active > candidates:
+                    self.issue(
+                        f"{path}.aster.jointing_maximum_active_joints",
+                        "must not exceed jointing_maximum_candidate_joints",
+                    )
+                if batch > active:
+                    self.issue(
+                        f"{path}.aster.jointing_activation_batch_size",
+                        "must not exceed jointing_maximum_active_joints",
+                    )
 
     def debug_integer(self, value: object, path: str, minimum: int) -> None:
         if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -1818,6 +1880,15 @@ def wall_element_joint_support(
         "spring_n_per_m3": {
             axis: float(springs[axis]) for axis in ("x", "y", "z")
         },
+        "radial_section_chainage_min_m": float(
+            support.get("radial_section_chainage_min_m", 80.0)
+        ),
+        "radial_section_chainage_max_m": float(
+            support.get("radial_section_chainage_max_m", 120.0)
+        ),
+        "horizontal_courses_above_seat": int(
+            support.get("horizontal_courses_above_seat", 2)
+        ),
     }
 
 

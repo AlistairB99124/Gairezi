@@ -15,6 +15,7 @@ from Elmer.model_config import (
     load_config,
     residual_target_tensile_stress_pa,
     validate_config,
+    wall_element_joint_support,
 )
 from Elmer.regions.bedrock_contours import load_contours, wall_extent
 
@@ -1300,6 +1301,11 @@ class MortarFillConfigTests(unittest.TestCase):
 
     def test_wall_element_joints_are_optional_spring_contracts(self):
         wall = self.payload["geometry"]["wall"]
+        damaged = self.payload["damage_selection"][
+            "damaged_element_properties"
+        ]
+        self.assertEqual(damaged["youngs_modulus"], 7.5e9)
+        self.assertEqual(damaged["tensile_strength_pa"], 800000.0)
         wall["element_joints"] = {
             "model": "spring",
             "spring_n_per_m3": {
@@ -1314,6 +1320,38 @@ class MortarFillConfigTests(unittest.TestCase):
             "geometry.wall.element_joints.spring_n_per_m3.z",
             self.issues(),
         )
+        wall["element_joints"]["spring_n_per_m3"]["z"] = 3.0e9
+        wall["element_joints"].update({
+            "radial_section_chainage_min_m": 80.0,
+            "radial_section_chainage_max_m": 120.0,
+            "horizontal_courses_above_seat": 2,
+        })
+        validate_config(self.payload)
+        self.payload["fracture_debug"]["aster"][
+            "jointing_med_archive_interval"
+        ] = 0
+        self.assertIn(
+            "fracture_debug.aster.jointing_med_archive_interval",
+            self.issues(),
+        )
+        self.payload["fracture_debug"]["aster"][
+            "jointing_med_archive_interval"
+        ] = 16
+        validate_config(self.payload)
+        self.assertEqual(
+            wall_element_joint_support(wall)[
+                "horizontal_courses_above_seat"
+            ],
+            2,
+        )
+        self.payload["fracture_debug"]["aster"].update({
+            "jointing_activation_batch_size": 4,
+            "jointing_maximum_active_joints": 100000,
+            "jointing_maximum_candidate_joints": 100000,
+            "jointing_maximum_rounds": 25000,
+            "jointing_med_archive_interval": 16,
+        })
+        validate_config(self.payload)
 
 
 if __name__ == "__main__":

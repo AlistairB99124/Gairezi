@@ -482,15 +482,24 @@ FIN()
 
 
 def generate(root: Path = ROOT, case_path: Path = DEFAULT_CASE_PATH, inputs_path: Path = DEFAULT_INPUTS_PATH,
-             mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH, *, linear_solver: str = "MULT_FRONT") -> dict:
+             mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH, *,
+             linear_solver: str = "MULT_FRONT",
+             linear_solver_residual: float | None = None) -> dict:
     comm, inputs = render_comm(root, mesh_manifest_path)
     if linear_solver not in ("MULT_FRONT", "MUMPS"):
         raise ValueError("Unsupported native Aster linear solver")
+    solver = (
+        f"SOLVEUR=_F(METHODE='{linear_solver}'"
+        + (
+            f", NPREC=12, RESI_RELA={float(linear_solver_residual):.12g}"
+            if linear_solver == "MUMPS"
+            and linear_solver_residual is not None else ""
+        )
+        + "),"
+    )
     comm = comm.replace(
         "SOLVEUR=_F(METHODE='MULT_FRONT'),",
-        (
-            f"SOLVEUR=_F(METHODE='{linear_solver}'),"
-        ),
+        solver,
     )
     inputs["linear_solver"] = linear_solver
     case_path.parent.mkdir(parents=True, exist_ok=True)

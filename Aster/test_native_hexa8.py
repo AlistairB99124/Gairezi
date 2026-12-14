@@ -40,6 +40,100 @@ def two_hexes() -> dict:
 
 
 class NativeHexa8Tests(unittest.TestCase):
+    def test_selected_wall_joints_limit_center_sections_and_base_courses(self):
+        from Aster.mixed_topology import selected_wall_joint_faces
+
+        def point(chainage: float, radius: float, z: float):
+            angle = chainage / 80.0
+            return (
+                radius * np.sin(angle),
+                radius * np.cos(angle),
+                z,
+            )
+
+        nodes = []
+        index = {}
+
+        def node(chainage, radius, z):
+            key = (round(chainage, 9), round(radius, 9), round(z, 9))
+            if key not in index:
+                index[key] = len(nodes)
+                nodes.append(point(chainage, radius, z))
+            return index[key]
+
+        cells = []
+        for station in (99.5, 100.5, 130.0, 131.0):
+            for level in range(3):
+                rows = {}
+                for chainage, radial, vertical in (
+                    (station, 78.0, level),
+                    (station + 1.0, 78.0, level),
+                    (station + 1.0, 80.0, level),
+                    (station, 80.0, level),
+                    (station, 78.0, level + 1),
+                    (station + 1.0, 78.0, level + 1),
+                    (station + 1.0, 80.0, level + 1),
+                    (station, 80.0, level + 1),
+                ):
+                    rows[(chainage, radial, vertical)] = node(
+                        chainage, radial, float(vertical)
+                    )
+                cells.append([
+                    rows[(station, 78.0, level)],
+                    rows[(station + 1.0, 78.0, level)],
+                    rows[(station + 1.0, 80.0, level)],
+                    rows[(station, 80.0, level)],
+                    rows[(station, 78.0, level + 1)],
+                    rows[(station + 1.0, 78.0, level + 1)],
+                    rows[(station + 1.0, 80.0, level + 1)],
+                    rows[(station, 80.0, level + 1)],
+                ])
+        arrays = {"nodes": np.asarray(nodes), "hexa8_wall": np.asarray(cells)}
+        selected = selected_wall_joint_faces(
+            arrays,
+            [
+                {"chainage": 99.0, "height": 0.0},
+                {"chainage": 133.0, "height": 0.0},
+            ],
+            radial_section_chainage_min_m=100.0,
+            radial_section_chainage_max_m=101.0,
+            horizontal_courses_above_seat=2,
+        )
+        flags = np.vstack((
+            selected["quad_flags"], selected["triangle_flags"]
+        ))
+        self.assertEqual(int(flags[:, 0].sum()), 3)
+        self.assertEqual(int(flags[:, 2].sum()), 8)
+        self.assertEqual(len(selected["quads"]), 11)
+        self.assertEqual(len(selected["triangles"]), 0)
+        radial_chainages = selected["quad_chainages_m"][
+            selected["quad_flags"][:, 0]
+        ]
+        self.assertTrue(np.all(radial_chainages >= 99.999999))
+        self.assertTrue(np.all(radial_chainages <= 101.000001))
+        self.assertTrue(np.any(
+            selected["quad_chainages_m"][
+                selected["quad_flags"][:, 2]
+            ] > 120.0
+        ))
+        from Aster.automatic_cohesive import split_for_joints
+        split = split_for_joints(
+            arrays,
+            {
+                "quad": selected["quads"],
+                "tri": selected["triangles"],
+            },
+        )
+        changed = split["arrays"]["hexa8_wall"]
+        outside_shared = []
+        for level in range(3):
+            left = changed[6 + level]
+            right = changed[9 + level]
+            outside_shared.append(
+                len(set(map(int, left)) & set(map(int, right)))
+            )
+        self.assertEqual(outside_shared, [4, 4, 4])
+
     def test_each_native_wall_element_can_become_its_own_jointed_body(self):
         from Aster.wall_element_bodies import split_wall_into_element_bodies
 
@@ -119,6 +213,54 @@ class NativeHexa8Tests(unittest.TestCase):
             split["nodes"][left], split["nodes"][right]
         )
         self.assertTrue(np.all(left != right))
+
+    def test_yz_region_selects_circle_joints_but_only_damages_base_cells(self):
+        from Aster.mixed_topology import selected_wall_joint_region_faces
+
+        nodes, index = [], {}
+        for iz in range(3):
+            for iy in range(2):
+                for ix in range(3):
+                    index[ix, iy, iz] = len(nodes)
+                    nodes.append((ix, iy, iz))
+        cells = []
+        for iz in range(2):
+            for ix in range(2):
+                cells.append([
+                    index[ix, 0, iz],
+                    index[ix + 1, 0, iz],
+                    index[ix + 1, 1, iz],
+                    index[ix, 1, iz],
+                    index[ix, 0, iz + 1],
+                    index[ix + 1, 0, iz + 1],
+                    index[ix + 1, 1, iz + 1],
+                    index[ix, 1, iz + 1],
+                ])
+        arrays = {
+            "nodes": np.asarray(nodes, dtype=float),
+            "hexa8_wall": np.asarray(cells, dtype=np.int64),
+            "tetra4_wall": np.empty((0, 4), dtype=np.int64),
+            "hexa8_crest": np.empty((0, 8), dtype=np.int64),
+            "tetra4_crest": np.empty((0, 4), dtype=np.int64),
+        }
+        result = selected_wall_joint_region_faces(
+            arrays,
+            [
+                {"chainage": 0.0, "height": 0.0},
+                {"chainage": 160.0, "height": 0.0},
+            ],
+            center_y_m=0.5,
+            center_z_m=0.5,
+            radius_m=0.1,
+            horizontal_courses_above_seat=2,
+        )
+
+        self.assertEqual(len(result["base_cell_ids"]), 4)
+        self.assertEqual(len(result["circle_cell_ids"]), 2)
+        self.assertEqual(
+            len(result["quads"]) + len(result["triangles"]), 1
+        )
+        self.assertFalse(result["quad_flags"][:, 2].any())
 
     def test_only_true_exterior_concrete_faces_are_exported(self):
         from Aster.build_three_body_mesh_arrays import (
