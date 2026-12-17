@@ -121,14 +121,14 @@ def require_local_seed(generation: dict) -> None:
             f"The selected crack runs the full wall length at this elevation (chainage {span[0]:.1f}-"
             f"{span[1]:.1f} m, bedrock to bedrock). The Code_Aster crack submodel is a local wall block "
             "and cannot represent it; whole-model Code_Aster cracking is not implemented. "
-            "FEniCSx models the full-length crack on the whole dam.")
+            "The native whole-wall workflow models the full-length crack.")
 
 
 def block_layout(config: dict, shared_seed: dict, coordinates: np.ndarray, regions: np.ndarray,
                  element_size_m: float = DEFAULT_ELEMENT_SIZE_M,
                  margin_m: float = DEFAULT_MARGIN_M) -> dict:
     """Choose a wall-only curved block around the frozen seed without moving the seed."""
-    from FEniCSx.crack_contract import validate_selected_seed
+    from Aster.crack_contract import validate_selected_seed
 
     if not (math.isfinite(element_size_m) and 0.05 <= element_size_m <= 2.0):
         raise ValueError("Submodel element size must lie between 0.05 and 2 m")
@@ -237,7 +237,7 @@ def moving_least_squares(sources: np.ndarray, values: np.ndarray, targets: np.nd
 
 
 def load_inputs(config_path: Path) -> dict:
-    """Shared loads, matching the FEniCSx three-body definitions."""
+    """Loads matching the canonical three-body definitions."""
     from Elmer.model_config import load_config
     from Elmer.regions.combined_structure import load_environment
 
@@ -312,7 +312,7 @@ def run(dam_config: Path, prepared_seed: Path, baseline_fields: Path, output_roo
     from Aster.fracture_material import material_contract
     from Aster.run_case import bundled_python_for, detect_installation, run_solver
     from Elmer.model_config import load_config
-    from FEniCSx.selected_seed import fields_hash, validate_prepared_seed
+    from Aster.selected_seed import fields_hash, validate_prepared_seed
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     directory = output_root.resolve() / "aster_crack_submodel" / timestamp
@@ -421,7 +421,7 @@ def run(dam_config: Path, prepared_seed: Path, baseline_fields: Path, output_roo
             "limitations": [
                 "Cut faces follow the uncracked Elmer baseline displacement, so the surrounding dam "
                 "does not soften; damage near cut faces is boundary-driven.",
-                "Native ENDO_FISS_EXP damage is not FEniCSx phase-field (AT1/AT2) damage or crack opening.",
+                "Native ENDO_FISS_EXP damage is not a directly measured crack opening.",
                 "Crack-face water pressure is not modelled.",
                 "Mesh and band-width convergence of the dam submodel are unverified.",
             ],

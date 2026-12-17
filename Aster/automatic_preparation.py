@@ -12,12 +12,12 @@ from pathlib import Path
 import numpy as np
 
 from Aster.automatic_cohesive import file_hash
-from FEniCSx.automatic_cracking import candidate_region, region_cell_stresses, region_candidate_faces
-from FEniCSx.automatic_cracking import maximum_overload_factor
-from FEniCSx.automatic_screening import (COMPLETED, config_digest, crack_base, crack_thickness,
-                                         lift_joints, max_damage_count, screen_cells, selection_enabled)
-from FEniCSx.fracture_topology import split_interior_wall_faces
-from FEniCSx.lift_joints import lift_joint_settings
+from Aster.automatic_selection import (candidate_region, maximum_overload_factor,
+                                       region_candidate_faces, region_cell_stresses)
+from Aster.automatic_screening import (COMPLETED, config_digest, crack_base, crack_thickness,
+                                       lift_joints, max_damage_count, screen_cells, selection_enabled)
+from Aster.fracture_topology import split_interior_wall_faces
+from Aster.lift_joints import lift_joint_settings
 
 PREPARED = "prepared_aster_candidates"
 BASELINE_FILES = ("mesh_manifest.json", "run_manifest.json", "three_body_mesh_arrays.npz",

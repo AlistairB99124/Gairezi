@@ -40,14 +40,14 @@ LOAD_FACTORS = tuple(round(0.1 * step, 10) for step in range(1, 11))
 # Wall cells whose centroid lies within this distance of the crack plane are quadratic and can damage.
 DEFAULT_BAND_HALF_HEIGHT_M = 0.75
 DEFAULT_THREADS = 8
-# Aster cracking runs alone (after FEniCSx), so it may use most of a 24 GB WSL allocation.
+# Native Aster cracking runs alone, so it may use most of a 24 GB WSL allocation.
 DEFAULT_MEMORY_MIB = 20480
 # run_aster's configured tmpdir is /tmp, which WSL backs with RAM (tmpfs); MUMPS out-of-core
 # files written there consume the memory they are meant to relieve, so work on the ext4 disk.
 LINUX_WORK_ROOT = "/var/tmp/lamb_aster_crack"
 UNBOUNDED_S = 30 * 24 * 3600
 LIVE_LOG_NAME = "solver.live.log"
-DEFAULT_WSL_DISTRIBUTION = "Ubuntu"
+DEFAULT_WSL_DISTRIBUTION = "Debian12"
 ROOT_ENVIRONMENT = "LAMB_LINUX_CODE_ASTER_ROOT"
 DISTRIBUTION_ENVIRONMENT = "LAMB_ASTER_WSL_DISTRIBUTION"
 CONVERSION_TIMEOUT_S = 1800
@@ -85,9 +85,10 @@ def linux_command(distribution: str, root: str, directory: Path, program: list[s
 
 
 def find_linux_installation(distribution: str) -> str:
-    """Install root from ``LAMB_LINUX_CODE_ASTER_ROOT`` or the newest ``~/opt/code_aster_*``."""
+    """Install root from config or the newest user/system ``code_aster_*`` directory."""
     configured = os.environ.get(ROOT_ENVIRONMENT)
-    probe = ('for d in "$HOME"/opt/code_aster_*; do [ -x "$d/bin/run_aster" ] && echo "$d"; done'
+    probe = ('for d in "$HOME"/opt/code_aster_* /opt/code_aster_*; do '
+             '[ -x "$d/bin/run_aster" ] && echo "$d"; done'
              if not configured else f'[ -x "{configured}/bin/run_aster" ] && echo "{configured}"')
     try:
         found = subprocess.run(["wsl.exe", "-d", distribution, "--exec", "sh", "-c", probe],
@@ -97,8 +98,9 @@ def find_linux_installation(distribution: str) -> str:
     roots = sorted(line.strip() for line in found.stdout.splitlines() if line.strip().startswith("/"))
     if not roots:
         raise RuntimeError(
-            f"Linux Code_Aster was not found in WSL {distribution}; install it under ~/opt/code_aster_<version> "
-            f"or set {ROOT_ENVIRONMENT} to its install root")
+            f"Linux Code_Aster was not found in WSL {distribution}; install it under "
+            f"~/opt/code_aster_<version> or /opt/code_aster_<version>, or set "
+            f"{ROOT_ENVIRONMENT} to its install root")
     return roots[-1]
 
 
@@ -192,8 +194,8 @@ def prepare(directory: Path, dam_config: Path, prepared_seed: Path, source_mesh:
     from Aster.generate_three_body_case import render_comm
     from Aster.whole_model_crack_mesh import archive_arrays, build
     from Elmer.model_config import load_config
-    from FEniCSx.crack_contract import apply_fracture_debug, validate_selected_seed
-    from FEniCSx.selected_seed import validate_prepared_seed
+    from Aster.crack_contract import apply_fracture_debug, validate_selected_seed
+    from Aster.selected_seed import validate_prepared_seed
 
     config_bytes = dam_config.read_bytes()
     prepared = json.loads(prepared_seed.read_text(encoding="utf-8"))
@@ -378,7 +380,7 @@ def run(dam_config: Path, prepared_seed: Path, source_mesh: Path, output_root: P
                 "The seed is a horizontal annular sector cut into the mesh as a 2 mm layer; it does not "
                 "follow the sloped bedrock at its ends.",
                 "Band mid-edge nodes are tied to neighbouring linear cells, which stiffens the band edge slightly.",
-                "Native ENDO_FISS_EXP damage is not FEniCSx phase-field (AT1/AT2) damage or crack opening.",
+                "Native ENDO_FISS_EXP damage is not phase-field (AT1/AT2) damage or a measured crack opening.",
                 "Crack water pressure acts on the seeded crack faces only (full hydrostatic head of the "
                 "seeded face, no drainage); it does not follow damage that grows beyond the seed, and "
                 "base uplift at the wall-foundation interface is not modelled.",

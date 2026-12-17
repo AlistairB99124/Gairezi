@@ -309,7 +309,7 @@ def locate_crack(config: dict, location, fields):
     stress_pa, node_regions) from the Elmer baseline; they confirm the crack crosses wall
     concrete and record the peak principal stress near the selection.
     """
-    from FEniCSx.crack_contract import (
+    from Aster.crack_contract import (
         CrackSpecification, PhaseFieldSolverOptions, apply_fracture_debug, calibrate_phase_field_defaults,
     )
     if __package__:

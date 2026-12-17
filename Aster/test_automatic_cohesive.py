@@ -1,4 +1,4 @@
-"""Tests for the Code_Aster corroboration of FEniCSx automatic cohesive cracking."""
+"""Tests for the Code_Aster corroboration of native automatic cohesive cracking."""
 from __future__ import annotations
 
 import itertools
@@ -352,7 +352,7 @@ class CaseTests(unittest.TestCase):
         self.assertIn("_F(GROUP_MA='JOINTS', MATER=JOINT_MAT)", comm)
         compile(comm, "reduced.comm", "exec")
 
-    def test_load_factors_follow_fenicsx(self):
+    def test_load_factors_follow_candidate_schedule(self):
         self.assertEqual(ac.load_factors({"load_factor": 1.0}), [0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
         self.assertEqual(ac.load_factors({"load_factor": 1.25})[-2:], [1.2, 1.25])
 
@@ -366,7 +366,7 @@ class CaseTests(unittest.TestCase):
         self.assertEqual(overload[:7], factors[:7])
         self.assertEqual(overload[-1], 2.0)
 
-    def test_joint_law_matches_the_fenicsx_softening(self):
+    def test_joint_law_matches_candidate_softening(self):
         arrays = column_fixture()
         joint = ac.joint_parameters(arrays, crack_faces(arrays), {"tensile_strength_pa": 8e5,
                                                                  "fracture_energy_j_m2": 200.0}, 3e10, 0.2)
@@ -476,16 +476,12 @@ class IntegratedJointTests(unittest.TestCase):
                                     {"tensile_strength_pa": strength, "fracture_energy_j_m2": 100.}, 30e9, .2)
 
 
-def fake_fenicsx(directory: Path, faces_count: int, *, initiated=None, opened=None, factor=1.0,
-                 first=0.75) -> Path:
+def fake_candidates(directory: Path, faces_count: int, *, factor=1.0, first=0.75) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    initiated = np.zeros(faces_count, bool) if initiated is None else initiated
-    opened = np.zeros(faces_count, bool) if opened is None else opened
-    status = np.where(opened, "softening", np.where(initiated, "closed", "bonded"))
-    np.savez(directory / "cohesive_state.npz", areas_m2=np.full(faces_count, 0.125), initiated=initiated,
-             face_status=status, load_factor=np.array(factor))
+    np.savez(directory / "cohesive_state.npz", areas_m2=np.full(faces_count, 0.125))
     (directory / "summary.json").write_text(json.dumps({
-        "tensile_strength_pa": 8e5, "fracture_energy_j_m2": 200.0, "load_factor": factor,
+        "status": "prepared_aster_candidates", "tensile_strength_pa": 8e5,
+        "fracture_energy_j_m2": 200.0, "load_factor": factor,
         "design_load": {"first_initiation_load_factor": first},
         "network": {"maximum_face_opening_m": 1e-5, "wet_area_m2": 0.0}}), encoding="utf-8")
     return directory
@@ -563,8 +559,8 @@ class PostprocessTests(unittest.TestCase):
             np.savez(candidate / "cohesive_state.npz", areas_m2=np.full(4, .125))
             report = ac.postprocess(root, candidate, status)
             self.assertEqual(report["status"], "completed")
-            self.assertEqual(report["corroboration"]["verdict"], "not_available")
-            self.assertNotIn("fenicsx_initiated_faces", report["corroboration"])
+            self.assertEqual(report["corroboration"]["verdict"], "not_required")
+            self.assertNotIn("candidate_initiated_faces", report["corroboration"])
 
     def write_case(self, root: Path, damage, jump, traction, factors, status="completed"):
         joint = {"elastic_limit_opening_m": 1e-8, "tensile_strength_pa": 8e5,
@@ -583,9 +579,8 @@ class PostprocessTests(unittest.TestCase):
             root = Path(tmp)
             status = self.write_case(root, [[0, 0, 0, 0], [1, 1, 0, 0]], [[0, 0, 0, 0], [2e-5, 0, 0, 0]],
                                      [[4e5, 2e5, 1e5, 0], [8e5, 8e5, 3e5, 0]], [0.5, 1.0])
-            fenicsx = fake_fenicsx(root / "f", 4, initiated=np.array([1, 1, 0, 0], bool),
-                                   opened=np.array([1, 0, 0, 0], bool))
-            report = ac.postprocess(root, fenicsx, status)
+            candidate = fake_candidates(root / "f", 4)
+            report = ac.postprocess(root, candidate, status)
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["first_initiation_bracket"], [0.5, 1.0])
         self.assertAlmostEqual(report["linear_first_initiation_estimate"], 1.0)
@@ -594,24 +589,23 @@ class PostprocessTests(unittest.TestCase):
         self.assertEqual(report["opening_assessment"]["separated_faces"], 0)
         self.assertIn("not full separation", report["opening_assessment"]["note"])
         corroboration = report["corroboration"]
-        self.assertEqual(corroboration["verdict"], "corroborated")
-        self.assertEqual(corroboration["initiated_overlap"], 1.0)
+        self.assertEqual(corroboration["verdict"], "not_required")
+        self.assertIn("authoritative", corroboration["message"])
 
     def test_disagreement_and_early_stop_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             status = self.write_case(root, [[0, 0, 0, 0], [0, 0, 0, 0]], [[0] * 4, [0] * 4],
                                      [[1e5] * 4, [2e5] * 4], [0.5, 1.0])
-            fenicsx = fake_fenicsx(root / "f", 4, initiated=np.array([1, 0, 0, 0], bool),
-                                   opened=np.array([1, 0, 0, 0], bool))
-            self.assertEqual(ac.postprocess(root, fenicsx, status)["corroboration"]["verdict"],
-                             "not_corroborated")
+            candidate = fake_candidates(root / "f", 4)
+            self.assertEqual(ac.postprocess(root, candidate, status)["corroboration"]["verdict"],
+                             "not_required")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             status = self.write_case(root, [[0, 0, 0, 0]], [[0] * 4], [[1e5] * 4], [0.5], status="stopped")
-            report = ac.postprocess(root, fake_fenicsx(root / "f", 4), status)
+            report = ac.postprocess(root, fake_candidates(root / "f", 4), status)
         self.assertEqual(report["status"], "partial")
-        self.assertEqual(report["corroboration"]["verdict"], "incomplete")
+        self.assertEqual(report["corroboration"]["verdict"], "not_required")
 
     def test_convergence_stop_is_reported_without_claiming_structural_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -619,7 +613,7 @@ class PostprocessTests(unittest.TestCase):
             status = self.write_case(root, [[0, 0, 0, 0], [1, 1, 0, 0]], [[0] * 4, [2e-5, 0, 0, 0]],
                                      [[4e5] * 4, [8e5] * 4], [0.5, 0.9], status="stopped")
             status["stopped_at_load_factor"] = 1.0
-            report = ac.postprocess(root, fake_fenicsx(root / "f", 4), status)
+            report = ac.postprocess(root, fake_candidates(root / "f", 4), status)
         self.assertEqual(report["status"], "partial")
         self.assertEqual(report["outcome"], "capacity_limit")
         capacity = report["capacity_assessment"]
@@ -639,7 +633,7 @@ class PostprocessTests(unittest.TestCase):
             root = Path(tmp)
             status = self.write_case(root, [[0, 0, 0, 0]], [[0] * 4], [[1e5] * 4], [0.5], status="failed")
             status["stopped_at_load_factor"] = 1.0
-            report = ac.postprocess(root, fake_fenicsx(root / "f", 4), status)
+            report = ac.postprocess(root, fake_candidates(root / "f", 4), status)
         self.assertEqual(report["status"], "partial")
         self.assertNotIn("outcome", report)
         self.assertNotIn("capacity_assessment", report)
@@ -657,7 +651,7 @@ class PostprocessTests(unittest.TestCase):
                           native_joint_cells=12)
             path.write_text(json.dumps(inputs))
             np.savez(root / ac.SPLIT_ARRAYS_NAME, joint_parent_faces=np.repeat(np.arange(4), 3))
-            candidate = fake_fenicsx(root / "f", 4)
+            candidate = fake_candidates(root / "f", 4)
             report = ac.postprocess(root, candidate, status)
             self.assertEqual(report["design_load"]["initiated_faces"], 1)
             self.assertEqual(report["design_load"]["opened_faces"], 1)
@@ -831,7 +825,7 @@ class AsterFixtureRun(unittest.TestCase):
             report = ac.postprocess(root, candidate, status)
             self.assertEqual(report["status"], "completed")
             self.assertEqual(report["design_load"]["opened_faces"], 0)
-            self.assertEqual(report["corroboration"]["verdict"], "not_available")
+            self.assertEqual(report["corroboration"]["verdict"], "not_required")
             self.assertTrue(np.isfinite(report["maximum_wall_displacement_m"]))
             with np.load(root / "run" / ac.STEPS_NAME.replace(".npz", "_displacement.npz")) as fields:
                 self.assertTrue(np.isfinite(fields["final"]).all())
@@ -866,8 +860,8 @@ class AsterFixtureRun(unittest.TestCase):
             status = ac.solve(root, time_limit_s=480, memory_limit_mb=2048)
             log = (root / "run" / "solver.live.log").read_text(encoding="utf-8", errors="replace")
             self.assertEqual(status["status"], "completed", f"{status}\n{log[-4000:]}")
-            fenicsx = fake_fenicsx(root / "f", len(faces))
-            report = ac.postprocess(root, fenicsx, status)
+            candidate = fake_candidates(root / "f", len(faces))
+            report = ac.postprocess(root, candidate, status)
         self.assertEqual(report["reached_load_factor"], 1.0)
         first, last = report["steps"][0], report["steps"][-1]
         self.assertEqual(first["initiated_faces"], 0, report)
@@ -939,8 +933,8 @@ class AsterFixtureRun(unittest.TestCase):
             status = ac.solve(root, time_limit_s=480, memory_limit_mb=2048)
             log = (root / "run" / "solver.live.log").read_text(encoding="utf-8", errors="replace")
             self.assertEqual(status["status"], "completed", f"{status}\n{log[-4000:]}")
-            fenicsx = fake_fenicsx(root / "f", len(faces))
-            report = ac.postprocess(root, fenicsx, status)
+            candidate = fake_candidates(root / "f", len(faces))
+            report = ac.postprocess(root, candidate, status)
         self.assertEqual(report["reached_load_factor"], 1.0)
         self.assertEqual(report["lift_joints"]["law"], "JOINT_MECA_RUPT")
         self.assertEqual(report["lift_joints"]["lift_joint_faces"], len(faces))
@@ -1048,7 +1042,7 @@ class AsterFixtureRun(unittest.TestCase):
             # The stand-in candidate state carries placeholder areas; resultants need the real ones.
             points = arrays["nodes"][faces]
             areas = np.linalg.norm(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1) / 2
-            candidates = fake_fenicsx(root / "f", len(faces))
+            candidates = fake_candidates(root / "f", len(faces))
             with np.load(candidates / "cohesive_state.npz") as state:
                 stored = {key: state[key] for key in state.files}
             np.savez(candidates / "cohesive_state.npz", **{**stored, "areas_m2": areas})
@@ -1171,8 +1165,8 @@ class AsterFixtureRun(unittest.TestCase):
             status = ac.solve(root, time_limit_s=480, memory_limit_mb=2048)
             log = (root / "run" / "solver.live.log").read_text(encoding="utf-8", errors="replace")
             self.assertEqual(status["status"], "completed", f"{status}\n{log[-4000:]}")
-            fenicsx = fake_fenicsx(root / "f", len(faces))
-            report = ac.postprocess(root, fenicsx, status)
+            candidate = fake_candidates(root / "f", len(faces))
+            report = ac.postprocess(root, candidate, status)
         self.assertEqual(report["reached_load_factor"], 1.0)
         self.assertEqual(report["lift_joints"]["lift_joint_faces"], int(lift_mask.sum()))
         self.assertEqual(report["material_assignment"]["properties"], properties)

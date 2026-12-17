@@ -8,7 +8,7 @@ There is no plinth. The Elmer solver optionally places the wall on a concrete-fi
 trench: wall (1), bedrock (2), foundation (3). The checked-in configuration enables
 this foundation; omitting `geometry.foundation` retains the historical two-body
 wall-on-bedrock model exactly. Historical `three_body` filenames remain compatible.
-Foundation-aware API/WPF and FEniCSx integration is not included in this Elmer change.
+Foundation-aware API/WPF and Code_Aster integration use this same canonical model.
 
 ## Integrated wall/foundation/bedrock solver
 
@@ -19,8 +19,7 @@ through its `--config-root`, `--output-dir`, `--report-path` job adapter.
 The desktop opens the 5 m reporting VTU by default, retains a full-domain
 ParaView action, and shows separate wall/near-field rock principal
 stresses. Bedrock is read-only in the editor. Historical jobs retain their
-old result paths; legacy FEniCSx baseline/fracture is explicitly blocked for
-new three-body jobs, not silently run with incompatible joints. Restart the
+old result paths. Restart the
 updated API and rebuild/relaunch the desktop. See the parent app README.
 
 **Elmer: Run solver** (the default build task) and **Elmer: Run combined solver**
@@ -177,7 +176,7 @@ have separate displacement node IDs. Exact wall coordinates and matching quad
 diagonals are preserved before tetrahedral splitting; all cut floor/side
 triangles also match the rock one-to-one.
 The geometry-only legacy preview still shows the two-body seat; use the solved
-three-body source mesh/PVTU to inspect the trench. The FEniCSx adapter accepts the
+three-body source mesh/PVTU to inspect the trench. The Code_Aster adapter accepts the
 same saved foundation mesh and interface contract, with concrete material on body
 3 but damage restricted to wall body 1. The local API checks foundation metadata
 and spring-pair consistency before accepting a baseline/fracture report. The WPF
@@ -434,8 +433,7 @@ foundation/rock **0.000548423 m**, wall joint 1 **0.000369104 m**, wall joint 2
 **0.000587948 m**. Per-plane gap details are saved in report.json and diagnostic.json.
 The paired source areas remain 1012.700568 m2 wall/foundation (8282 triangles per
 side) and 1612.038554 m2 foundation/rock (13216 per side). All plane-side source
-coordinates and areas match; spring node IDs remain duplicated. Downstream
-FEniCSx/API consumers must adapt to the nested contract and independent plane
+coordinates and areas match; spring node IDs remain duplicated. Downstream API and Code_Aster consumers must adapt to the nested contract and independent plane
 elimination; this Elmer-only change does not claim a new downstream parity run.
 
 #### Localisation and staircase wall corner sensitivity
@@ -618,7 +616,7 @@ residuals rather than assuming that an active CPU means useful progress.
 
 The prior two-body CLI `Elmer\structure_assembly.py combined-solve` and its
 defaults remain unchanged, available as **Elmer: Run legacy wall-only
-foundation-spring solver**. Legacy client reports and the existing FEniCSx
+foundation-spring solver**. Legacy client reports and the existing Code_Aster
 tasks still consume that two-body result; they are not three-body post-processing.
 Use the labelled ParaView fields for the new analysis, not the legacy
 concrete-only report generator.
@@ -715,7 +713,7 @@ fill rising 5 m against the wall face above it.
   the fill. Its volume is reported apart (`mortar_fill.volume_m3`).
 - **Solvers.** Elmer, the Code_Aster elastic baseline (group `MORTAR`,
   material `MORTAR_MAT`), the Code_Aster contact-joint stage (the tie springs
-  are kept as linear springs) and FEniCSx read the same body and tie.
+  are kept as linear springs) and Code_Aster read the same body and tie.
 - **Refused.** `material.mortar` with spring wall joints
   (`joint_support.model: "spring"`), with `step_end_taper_ratio`, without a
   foundation, with a bedrock mode other than `elastic_layer`, or with a slope
@@ -743,10 +741,10 @@ with the fill (172.9 m3):
 | Contact joint, largest opening, water in joint (mm) | 1.272 | 1.261 | -0.9% |
 
 The Code_Aster vertical support reaction rose by the fill's weight
-(3,731.9 kN) to five figures. FEniCSx reproduced Elmer's displacements to
+(3,731.9 kN) to five figures. Code_Aster reproduced Elmer's displacements to
 0.009% with the fill, as without it. This is one coarse comparison, not a
 mesh-convergence study or design verification. Not verified: the same at the
-default mesh. On this coarse mesh FEniCSx's stress-agreement gate (0.01%)
+default mesh. On this coarse mesh Code_Aster's stress-agreement gate (0.01%)
 fails with and without the fill (0.016%); default-mesh jobs without a fill
 pass it at about 0.006%. Elmer took 168 s with the fill against 50 s without
 it at this mesh, so expect a longer Elmer stage.
@@ -847,7 +845,7 @@ surface alone does not assign a contact/bond law. The integrated solver assigns
 the configured spring laws and the bottom restraint described above.
 The optional `bedrock_top_cross_section` draft is
 validated and retained, but not used as a second source of survey data.
-No API, FEniCSx, existing support or solver changes are made by this
+No API, existing support or solver changes are made by this
 preview command.
 
 ### Isolated bonded three-body static diagnostic
@@ -972,21 +970,16 @@ it defaults to the installation directory above the selected solver's `bin`
 directory. Missing solver or launcher errors are reported before rebuilding the
 mesh.
 
-## FEniCSx migration and configurable scenarios
+## Code_Aster workflow
 
-The new [FEniCSx workflow](FEniCSx/README.md) runs in Ubuntu/WSL2 and reads
-[cracking.json](FEniCSx/cracking.json) for task-driven scenario updates.
-It provides environment checks, a dam migration inventory, an exact elastic
-benchmark, a checked tetrahedral dam import and a provisional elastic comparison
-against Elmer, an exact two-bar normal-contact benchmark, and a staggered hybrid
-AT2 phase-field fracture solver. Explicit 3-D crack-face contact remains
-unimplemented; the phase-field solver therefore does not prevent crack-face
-interpenetration under compression.
+The supported nonlinear workflow is native Code_Aster. Candidate selection and
+contact preparation are runtime-neutral Python modules under `Aster/`; all
+solver execution uses the installed `Debian12` Code_Aster runtime.
 
 ## Root dam configuration
 
 [config.json](config.json) supplies the dam properties for the combined Elmer
-solver and shared Code_Aster/FEniCSx mesh. Neither the deleted `Data` inputs nor
+solver and shared Code_Aster mesh. Neither the deleted `Data` inputs nor
 the deleted `Elmer/load_cases.json` is read by these workflows.
 
 | Section | Meaning |
@@ -1000,7 +993,7 @@ the deleted `Elmer/load_cases.json` is read by these workflows.
 | `material.bedrock` | Rock material data; no rock volume is currently meshed |
 | `loads` | Gravity, water density, reference water depth, overflow and tailwater heads |
 | `outputs` | Requested result metadata; the existing solver/post-processor still writes its standard result fields |
-| `crack_simulations` | Optional; declared phase-field cracks consumed by [FEniCSx/crack_field.py](FEniCSx/crack_field.py) |
+| `crack_simulations` | Retired historical crack field; current validation rejects it |
 | `fracture_debug` | Optional; per-job overrides of the fracture defaults (see the cracking section below) |
 
 Contour `height` is a signed elevation relative to crest z = 0, not a positive
@@ -1018,80 +1011,23 @@ unknown fields, non-numeric/nonfinite values, invalid geometry and material
 values, mismatched contour stations, incorrect support mappings, and invalid
 output-flag types. Validation errors include JSON-style field paths.
 
-### Crack simulations
+### Automatic cracking
 
-`crack_simulations` is an optional array describing pre-existing cracks. Each
-entry declares `type` (`phase_field`), `shape` (`rectangular`),
-`central_crack_pos_m`, `size_m`, an `orientation` normal,
-`phase_field_parameters`, loading increments and explicit solver/refinement
-controls. `model` may be `AT2` or `AT1`, and only `energy_split:
-volumetric_deviatoric` is currently supported; unsupported alternatives fail
-validation. AT1 (`w = alpha`) is linear elastic until its homogeneous strength
-`sqrt(3 E Gc / (8 l))`; AT2 (`w = alpha^2`) starts damaging at any tensile energy.
-
-`size_m.x` and `size_m.y` span the crack plane while `size_m.z` is the opening
-measured **along the orientation normal**, so a crack is a thin rectangular box
-rather than a zero-thickness surface. The crack axes come from the shortest-arc
-rotation carrying global +z onto the configured normal, so the default normal
-`(0, 0, 1)` leaves `size_m.x`/`size_m.y` aligned with the global axes.
-
-[FEniCSx/crack_field.py](FEniCSx/crack_field.py) turns these entries into a
-`dolfinx.fem.Function` holding the regularised damage of the crack, built from
-the exact signed distance to that box. **Damage is 1 for fully cracked material
-and 0 for intact material**, the usual AT1/AT2 convention and the opposite of a
-stiffness-retention factor. The field is an *initial condition* representing a
-declared crack: it is neither a computed crack path nor a physical crack opening
-displacement, and producing it asserts nothing about dam safety.
-
-The initial field saturates at 1 inside the crack box and uses the optimal
-profile of the selected model outside it: `exp(-d / l)` for AT2 and
-`(1 - d / (2 l))^2` (support `2 l`) for AT1. Overlapping cracks combine by maximum damage.
-The solver locally refines the diffuse band until the configured minimum
-elements per `length_scale_m` is reached or fails after the configured maximum
-levels. It preserves cell and exterior-facet tags through refinement.
-
-The checked-in serial WSL example targets `0.9` length scales per maximum
-tetrahedron diameter and at most three refinements. This produces a runnable
-preliminary mesh (`h_max` about `0.109 m` near this crack) but does **not**
-resolve `l=0.1 m` to the recommended 2-4 elements. Raising the target to `2.0`
-requires five refinements and generated approximately 12.5 million crack-band
-tetrahedra plus a 1.8 GB mesh in testing; that exceeded the available serial WSL
-memory. Use parallel/distributed meshing and solve resources for that target,
-then perform a mesh/length-scale convergence study. The app workflow instead
-pauses after the elastic baseline and asks the user to click the crack location
-on a Z-Y plot of baseline wall stress (no automatic placement), then
-seeds a horizontal crack at that elevation running along the wall to within
-the configured `cracking[0].buffer_m` (default 1 m) of the foundation contour at each end, or for a
-centred `cracking[0].length_m` when `full_width` is false (opened `depth_m`, default 3 m, from the
-configured `face`, default upstream, with a Z thickness of `opening_m`, default 2 mm; a config
-without `cracking` uses these defaults; clicks within the buffer of the foundation are
-snapped to the nearest valid point and the snap is logged and shown) so that the wall (but not bedrock) can damage, with an AT1 model whose length scale is calibrated to the
-configured concrete tensile strength (`l = 3 E Gc / (8 ft^2)`, Tanné et al.
-2018; 0.656 m for E = 35 GPa, Gc = 200 J/m2, ft = 2 MPa) and a 4,000,000-cell
-refinement budget; see [FEniCSx/README.md](FEniCSx/README.md). Refinement
-bisects only the wall edges longer than `l / target` near the crack, so a
-101 m crack at z = -15.7 m reaches 2.15 elements per length scale with
-3.25 million cells (whole-cell refinement predicted over 7 million). After
-FEniCSx cracking ends, app jobs run Code_Aster cracking on the whole three-body
-model with the same
-wall-length seed (`Aster.whole_model_crack`, Linux Code_Aster in WSL;
-only the wall can damage, foundation and bedrock respond elastically); see
-[Aster_Porting.md](Aster_Porting.md). Both solvers load the crack with the
-full hydrostatic head of the seeded face at the crack elevation (reservoir or
-tailwater, the Elmer datums, no drainage), stored in the shared prepared seed;
-seeds prepared earlier carry 0 Pa and must be selected again. Uplift on the
-wall-foundation interface is still not modelled. The earlier AT2
-default `l = 0.25 m` implied only about 1.72 MPa and had no elastic phase.
+Current configurations do not accept predeclared phase-field cracks. The
+automatic workflow starts from the accepted Code_Aster elastic baseline,
+screens native stress results into candidate facets, prepares an isolated
+candidate mesh with [Aster/automatic_preparation.py](Aster/automatic_preparation.py),
+and solves the cohesive joints with
+[Aster/automatic_cohesive.py](Aster/automatic_cohesive.py). Only the wall can
+damage; foundation and bedrock remain elastic.
 
 For process-of-elimination debugging, an optional top-level `fracture_debug`
 block (Configuration > Cracking > Debug in the app) overrides, per job, the
-values in [FEniCSx/fracture_defaults.json](FEniCSx/fracture_defaults.json) and
-[Aster/fracture_defaults.json](Aster/fracture_defaults.json) without editing
-them: `model` (AT1/AT2), `critical_energy_release_rate_j_m2` (both solvers),
+values in [Aster/fracture_defaults.json](Aster/fracture_defaults.json) without editing
+them: `model` (AT1/AT2), `critical_energy_release_rate_j_m2`,
 `length_scale_m` (null = calibrate to the tensile strength, otherwise fixed; the
 report records the implied strength), `residual_stiffness`,
-`crack_water_pressure_factor` (0 = dry crack, 1 = full head; both solvers),
-FEniCSx `load_steps`, the ten `solver` fields of `PhaseFieldSolverOptions`, and
+`crack_water_pressure_factor` (0 = dry crack, 1 = full head), and
 `aster.band_width_m`/`aster.softening_p`. Any subset may be given; validation is
 in `Elmer/model_config.py` `validate_fracture_debug`. The block is nullable:
 `"fracture_debug": null` (or omitting it) means the solvers use the shipped
@@ -1149,7 +1085,7 @@ section are always global Cartesian coordinates, not chainage/radius values.
 | `loads.overflow_water_level` | Reservoir depth above the deepest seat; must equal `water_height + overflow_head` |
 | `outputs.*` flags | Validated metadata only; the current solver still writes its standard fields and reports. The app fixes `max_displacement`/`max_tensile_stress` to true and sets `cracking_risk` to whether `cracking` defines a crack (no Outputs tab) |
 | `outputs.cracking_risk` | Must be true when `cracking` defines a crack and false for an empty `cracking` array (no crack: app jobs run baselines only); the elastic Elmer model itself does not implement crack propagation |
-| `crack_simulations[*]` | Active in the FEniCSx `run-fracture` action; placement, refinement, load stepping and solver controls are validated |
+| `crack_simulations[*]` | Retired; current validators reject this field |
 
 The supplied model has a **4 m wall** at radii **76-80 m** (centreline 78 m)
 seated directly on the bedrock. The deepest wall/rock seat is z = -29 m.
@@ -1181,7 +1117,7 @@ Run **Elmer: Run combined solver**, or in PowerShell:
 Then run **Elmer: Regenerate combined client results** to refresh plots/reports.
 Directly running an existing SIF does not reload JSON. Code_Aster's
 `build_med_mesh.py` derives mesh and generated `case_inputs.json` from the same
-root configuration. Rebuild existing Code_Aster cases and FEniCSx imports before
+root configuration. Rebuild existing Code_Aster cases before
 comparing new results; archived results are not automatically migrated.
 The separate calibration and crack/scenario JSONs remain scenario-specific
 inputs, not additional sources for the shared baseline dam properties.
@@ -1362,7 +1298,7 @@ tetrahedral count, and rebuilds until the wall body is at or below
 `geometry.target_wall_tetrahedral_elements` (default 150,000)
 tetrahedra. Other bodies are not included in this limit. The current
 configuration (150,000) produces a wall target spacing of 0.833333 m and 141,846 wall
-tetrahedra. The FEniCSx run manifest records the suggestion, effective target
+tetrahedra. The Aster run manifest records the suggestion, effective target
 size and achieved count. No wedge crosses a wall joint: each belongs to the
 block below its higher endpoint. Without a foundation, the thickness steps
 remain independent of the global course grid.
@@ -1604,5 +1540,5 @@ remain construction checks only. Production BiCGStabl/ILU1 is retained; the
 prior grouped ILU2 residual 6.222e-9 versus required 1e-10 remains the best logged
 bounded iterative progress. A user-submitted app job may run without the
 agent-development cap, but the verified internal-AMG implementation failure
-will not be fixed merely by allowing more time. No FEniCSx/API/WPF/config edits,
+will not be fixed merely by allowing more time. No API/WPF/config edits,
 no contract change, no commits.

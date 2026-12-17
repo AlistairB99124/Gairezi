@@ -14,7 +14,7 @@ from Aster.fracture_material import material_contract
 from Aster.seed_specimen_mesh import lateral_edges, normal_edges
 from Aster.run_case import bundled_python_for, detect_installation, file_hash, run_solver
 from Elmer.model_config import load_config
-from FEniCSx.crack_contract import CrackSpecification, freeze_selected_seed
+from Aster.crack_contract import CrackSpecification, freeze_selected_seed
 
 CASE = Path(__file__).with_name("cases") / "seed_benchmark.comm"
 
@@ -288,7 +288,7 @@ def run(specimen_divisions: int | None = None, native_budget_s: int = 240,
             f"Initially intact points reach damage {surrounding:.9g} at small imposed strain. "
             "This nonlocal response is not verified crack propagation or physical accuracy.",
             "The synthetic specimen does not validate full-dam seed equilibration, regularisation "
-            "convergence or equivalence to the FEniCSx AT2 seed.",
+            "mesh convergence or equivalence to a phase-field seed.",
         ]
         report["warnings"].extend(visualisation_warnings(visualisation, "native_seed.json"))
         if finite_sector and report["finite_sector_metrics"]["maximum_final_damage_in_outer_lateral_0_05_m"] > 1e-7:

@@ -702,15 +702,28 @@ STRESS_COMPONENTS = ('SIXX', 'SIYY', 'SIZZ', 'SIXY', 'SIXZ', 'SIYZ')
 STRESS_EVERY_INSTANT = {bool(cooling)!r}
 
 
+def simple_component(field, component, group=None):
+    cell_field = hasattr(field, 'toSimpleFieldOnCells')
+    simple = field.toSimpleFieldOnCells() if cell_field else field
+    try:
+        if group is None:
+            return simple.getValuesWithDescription([component])
+        return simple.getValuesWithDescription([component], [group])
+    except TypeError:
+        if not cell_field:
+            return simple.getValuesWithDescription(component)
+        return simple.getValuesWithDescription(list(MAIL.getCells(group)), component)
+
+
 def gauss(field, component):
-    values, description = field.toSimpleFieldOnCells().getValuesWithDescription([component], ['JOINTS'])
+    values, description = simple_component(field, component, 'JOINTS')
     return np.asarray(values, dtype=float), np.asarray(description[0], dtype=np.int64)
 
 
 def nodal(field, components):
     result = np.full((MAIL.getNumberOfNodes(), len(components)), np.nan)
     for column, component in enumerate(components):
-        values, description = field.getValuesWithDescription([component])
+        values, description = simple_component(field, component)
         result[np.asarray(description[0], dtype=np.int64), column] = np.asarray(values, dtype=float)
     return result
 

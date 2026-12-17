@@ -199,6 +199,22 @@ class OrchestrationTest(unittest.TestCase):
         self.assertIn("TMPDIR=/var/tmp", command)
         self.assertEqual(command[-2:], ["/opt/ca/bin/run_aster", "c.export"])
 
+    def test_linux_installation_defaults_to_debian_and_searches_system_root(self):
+        from unittest import mock
+
+        self.assertEqual(wm.DEFAULT_WSL_DISTRIBUTION, "Debian12")
+        with mock.patch.object(
+            wm.subprocess, "run",
+            return_value=mock.Mock(stdout="/opt/code_aster_16.9.0\n"),
+        ) as run:
+            self.assertEqual(
+                wm.find_linux_installation(wm.DEFAULT_WSL_DISTRIBUTION),
+                "/opt/code_aster_16.9.0",
+            )
+        command = run.call_args.args[0]
+        self.assertEqual(command[:3], ["wsl.exe", "-d", "Debian12"])
+        self.assertIn('/opt/code_aster_*', command[-1])
+
     def test_solver_works_on_disk_and_removes_its_work_directory_after_failure(self):
         import subprocess
         from unittest import mock

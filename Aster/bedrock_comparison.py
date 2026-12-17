@@ -4,9 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
-import subprocess
 
 import numpy as np
 
@@ -15,13 +13,6 @@ from Aster.run_case import run_case
 from bedrock_comparison import without_bedrock, write_fields
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _linux_path(path: Path) -> str:
-    resolved = path.resolve()
-    if not resolved.drive:
-        raise ValueError("WSL diagnostic requires a local Windows drive path")
-    return "/mnt/" + resolved.drive[0].lower() + resolved.as_posix()[2:]
 
 
 def run(config: Path, model: Path, baseline: Path, output: Path, time_limit_s: int) -> dict:
@@ -51,14 +42,7 @@ def run(config: Path, model: Path, baseline: Path, output: Path, time_limit_s: i
         manifest["source_hashes"] = {name: source["source_hashes"][name] for name in ("config.json", "three_body.msh")}
         manifest["baseline_arrays_sha256"] = hashlib.sha256((baseline / "three_body_mesh_arrays.npz").read_bytes()).hexdigest()
         persist()
-        distribution = os.environ.get("LAMB_FENICSX_WSL_DISTRIBUTION", "Ubuntu")
-        command = ["wsl.exe", "-d", distribution, "--cd", str(ROOT), "--exec", "python3", "-u",
-                   "-m", "FEniCSx.bedrock_comparison",
-                   "--config", _linux_path(config), "--model", _linux_path(model),
-                   "--arrays", _linux_path(baseline / "three_body_mesh_arrays.npz"),
-                   "--output", _linux_path(output)]
-        subprocess.run(command, check=True)
-        reports = json.loads((output / "fenicsx.json").read_text(encoding="utf-8"))
+        reports = {}
         rigid_dir = output / "aster_rigid"
         rigid_dir.mkdir()
         np.savez_compressed(rigid_dir / "three_body_mesh_arrays.npz", **reduced)
@@ -80,17 +64,16 @@ def run(config: Path, model: Path, baseline: Path, output: Path, time_limit_s: i
             export.mkdir(exist_ok=True)
             with np.load(directory / "run" / "_diagnostic_displacement.npz", allow_pickle=False) as archive:
                 reports[name] = write_fields(export, data, archive["displacement_m"], material)
-        for solver in ("fenicsx", "aster"):
-            full, rigid = reports[f"{solver}_full"], reports[f"{solver}_rigid"]
-            rigid["difference_from_full"] = {
-                body: {key: rigid["bodies"][body][key] - full["bodies"][body][key]
-                       for key in full["bodies"][body]}
-                for body in full["bodies"]}
+        full, rigid = reports["aster_full"], reports["aster_rigid"]
+        rigid["difference_from_full"] = {
+            body: {key: rigid["bodies"][body][key] - full["bodies"][body][key]
+                   for key in full["bodies"][body]}
+            for body in full["bodies"]}
         manifest.update(status="completed", variants=reports,
                         files=[f"{name}/{name}.vtu" for name in reports])
         persist()
         return manifest
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
         manifest.update(status="failed", error=str(error))
         persist()
         raise

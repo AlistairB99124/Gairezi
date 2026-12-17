@@ -1,4 +1,4 @@
-"""Automatic whole-wall tensile screening of native intact FEniCSx cell stresses.
+"""Automatic whole-wall tensile screening of native intact Code_Aster cell stresses.
 
 This is initial screening, not a predicted final crack set: it reports wall
 cells whose unsmoothed maximum principal stress exceeds the configured intact
@@ -511,7 +511,7 @@ def screen_cells(cell_stress_pa, cell_region_tags, source_cell_rows, coordinates
         "screening_version": SCREENING_VERSION,
         "status": "overstressed_cells_found" if over.any() else "no_overstressed_cells",
         "criterion": "native unsmoothed cell maximum principal stress > f_t * (1 + relative_tolerance)",
-        "stress_association": "cellwise intact FEniCSx equilibrium tensors; not recovered nodal Elmer stress",
+        "stress_association": "cellwise intact Code_Aster equilibrium tensors; not recovered nodal Elmer stress",
         "tensile_strength_pa": float(tensile_strength_pa),
         "relative_tolerance": float(relative_tolerance),
         "wall_cells": int(len(wall)), "wall_volume_m3": float(volumes.sum()),

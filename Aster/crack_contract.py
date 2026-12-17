@@ -80,7 +80,7 @@ def calibrate_phase_field_defaults(defaults: dict, concrete: dict) -> tuple[dict
 
 @dataclass(frozen=True)
 class CrackSpecification:
-    """One physical seed with explicit FEniCSx constitutive/loading controls."""
+    """One physical seed with explicit native constitutive/loading controls."""
 
     type: str
     shape: str

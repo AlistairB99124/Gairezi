@@ -9,8 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from FEniCSx.automatic_crack import locate_crack
-from FEniCSx.crack_contract import (
+from Aster.crack_placement import locate_crack
+from Aster.crack_contract import (
     CrackSpecification, PhaseFieldSolverOptions, freeze_selected_seed, validate_selected_seed,
 )
 

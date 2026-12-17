@@ -8,7 +8,7 @@ import numpy as np
 from Aster.native_seed import seed_damage, stiffness_ratio
 from Aster.seed_benchmark import finite_sector_metrics, history_checks, run, specimen_metrics
 from Aster.seed_specimen_mesh import lateral_edges, normal_edges
-from FEniCSx.crack_contract import CrackSpecification, freeze_selected_seed
+from Aster.crack_contract import CrackSpecification, freeze_selected_seed
 
 
 def selected_seed():

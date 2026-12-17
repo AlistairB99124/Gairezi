@@ -10,9 +10,8 @@ with the bulk elements left intact.
 This module picks those planes out of the automatic selection: among the interior
 wall-wall facets whose two owner cells are both selected, the near-horizontal ones
 (unit normal within ``max_normal_deviation_deg`` of vertical) are lift-joint facets.
-It is pure numpy so the Aster preparation (which has no dolfinx) and the FEniCSx runner
-compute the same mask from the same geometry; Aster cross-checks the count against the
-screening.
+It is pure numpy so Aster preparation computes the mask directly from the
+screened geometry and cross-checks it against the selection.
 
 Poorly bonded lift joints keep roughly a tenth of the parent tensile strength (often taken
 as zero) and a 27-35 degree friction angle (FERC Engineering Guidelines ch. III; EPRI
@@ -26,7 +25,7 @@ import numpy as np
 
 try:
     from Elmer.model_config import LIFT_JOINT_DEFAULTS, LIFT_JOINT_LAWS, LIFT_JOINT_UPLIFT_MODES
-except ImportError:  # FEniCSx runs from its own directory under WSL
+except ImportError:  # Standalone Aster preparation fixtures may run without package setup.
     LIFT_JOINT_DEFAULTS = {"max_normal_deviation_deg": 15.0, "include_base_contact": False,
                            "law": "JOINT_MECA_RUPT", "alpha": 1.0, "pena_contact": 1.0, "uplift": "none"}
     LIFT_JOINT_LAWS = {"JOINT_MECA_RUPT", "JOINT_MECA_FROT"}

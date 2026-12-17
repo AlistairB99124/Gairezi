@@ -9,7 +9,6 @@ from Elmer.model_config import load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS = Path(__file__).with_name("fracture_defaults.json")
-FENICSX_DEFAULTS = ROOT / "FEniCSx" / "fracture_defaults.json"
 DOCUMENTATION = (
     "https://codeaster.gitlab.io/doc/docaster/manuals/man_u/u4/u4.42.07/"
     "Mot_clef_facteur_ENDO_FISS_EXP.html"
@@ -30,7 +29,7 @@ def material_contract(
     band_width_m: float | None = None,
     softening_p: float | None = None,
     defaults_path: Path = DEFAULTS,
-    fenicsx_defaults_path: Path = FENICSX_DEFAULTS,
+    shared_defaults_path: Path = DEFAULTS,
 ) -> dict:
     """Read shared strengths/energy without altering the source configuration.
 
@@ -43,7 +42,7 @@ def material_contract(
     if "compressive_strength_pa" not in concrete:
         raise ValueError("material.concrete.compressive_strength_pa is required for Aster damage")
     defaults = json.loads(defaults_path.read_text(encoding="utf-8"))
-    shared = json.loads(fenicsx_defaults_path.read_text(encoding="utf-8"))
+    shared = json.loads(shared_defaults_path.read_text(encoding="utf-8"))
     # Precedence: explicit argument (sensitivity studies), then fracture_debug, then defaults.
     if band_width_m is None:
         band_width_m = aster_debug.get("band_width_m", defaults["band_width_m"])
@@ -89,7 +88,7 @@ def material_contract(
             "strengths_and_elasticity": "submitted config: material.concrete",
             "fracture_energy": ("submitted config: fracture_debug.critical_energy_release_rate_j_m2"
                                 if "critical_energy_release_rate_j_m2" in debug
-                                else str(fenicsx_defaults_path.resolve())),
+                                else str(shared_defaults_path.resolve())),
             "regularisation_and_softening": ("submitted config: fracture_debug.aster" if aster_debug
                                              else str(defaults_path.resolve())),
             "documentation": DOCUMENTATION,
@@ -101,14 +100,14 @@ def material_contract(
             "softening_basis": "P=5 is a provisional starting value used in installed ssnv234b.comm",
             "width_basis": (
                 "0.5 m is a provisional numerical full band, not a measured crack width "
-                "or an equivalence to the FEniCSx phase-field length scale"
+                "or an equivalence to a phase-field length scale"
             ),
         },
         "limitations": [
             "Not calibrated to concrete fracture tests; requires width, mesh and softening sensitivity.",
             "Shared fracture energy is a provisional fib Model Code 2010 estimate with a "
             "large-aggregate allowance, not a measured dam-concrete value.",
-            "Damage V1 is not a literal crack opening or directly comparable to FEniCSx phase-field damage.",
+            "Damage V1 is not a literal crack opening.",
             "Material admissibility does not establish seeded dam convergence or engineering validity.",
         ],
     }

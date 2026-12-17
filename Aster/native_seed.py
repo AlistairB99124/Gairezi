@@ -5,8 +5,8 @@ import math
 
 import numpy as np
 
-from FEniCSx.automatic_crack import sector_signed_distance
-from FEniCSx.crack_contract import validate_selected_seed
+from Aster.crack_placement import sector_signed_distance
+from Aster.crack_contract import validate_selected_seed
 
 
 def seed_damage(points: np.ndarray, contract: dict, initial_damage: float) -> np.ndarray:

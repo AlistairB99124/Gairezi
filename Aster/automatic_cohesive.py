@@ -1,26 +1,23 @@
-"""Independent Code_Aster corroboration of the FEniCSx automatic cohesive cracking run.
+"""Native Code_Aster cohesive cracking from accepted candidate preparation.
 
-The FEniCSx run (FEniCSx/automatic_cracking.py) releases mesh facets of the wall
-through a bespoke cohesive network solver. This module re-solves the same problem
-with Code_Aster's own nonlinear machinery so the two codes can be compared:
+The preparation stage selects and splits wall facets. This module solves the
+prepared candidate network with Code_Aster:
 
-* the job's Aster elastic-baseline mesh is split along exactly the FEniCSx
-  candidate facets (same parent nodes, verified), and each split facet becomes a
+* the accepted Aster elastic-baseline mesh is split along the prepared
+  candidate facets (same parent nodes, verified), and each split facet becomes
   three zero-thickness, fully integrated ``3D_JOINT`` HEXA8 patches with exact
   P1 trace interpolation and the ``CZM_LIN_REG`` law
   (linear softening, ``SIGM_C`` = f_t, ``GC`` = G_f, so the opening at full
-  separation is 2 G_f / f_t, the FEniCSx critical opening);
+  separation is 2 G_f / f_t);
 * every load (self weight, reservoir/tailwater pressure, crest surcharge) is
   ramped proportionally with ``STAT_NON_LINE`` through the same load factors
-  FEniCSx used, recording joint damage and opening at each converged factor;
-* the corroboration report compares first initiation, initiated/opened facets
-  (count, area, overlap), peak opening and the cracked wall stress state.
+  through the configured design range, recording joint damage and opening;
+* the report contains first initiation, initiated/opened facets, peak opening
+  and the cracked wall stress state.
 
 Known modelling differences are reported, not hidden: ``CZM_LIN_REG`` uses a
-mixed-mode jump norm (FEniCSx is mode I with tied tangential response), it is
-an intrinsic law with a stiff initial penalty (FEniCSx is rigid until
-initiation), Aster evaluates joint traction at integration points (FEniCSx
-initiates on the larger one-cell facet stress). Historical cases without the
+mixed-mode jump norm and a stiff intrinsic initial penalty; Aster evaluates
+traction at integration points. Historical cases without the
 explicit crack_water_pressure setting retain dry cracks. New configurations
 can enable reservoir-connected opened-crack pressure without uplift.
 Isolated hydraulic campaigns opt in through the
@@ -81,12 +78,11 @@ NEIGHBOUR_TARGET = 150
 # OpenMP threads for the cohesive solve (export ncpus; run_aster ignores the caller's
 # OMP_NUM_THREADS). Matches whole_model_crack.DEFAULT_THREADS.
 SOLVER_THREADS = 8
-DIFFERENCES = (
-    "CZM_LIN_REG damages on the mixed-mode jump norm; FEniCSx opens in mode I with a tied tangential response.",
-    "Aster joints are intrinsic: a stiff initial penalty (1000 E/h) instead of FEniCSx's rigid tie before initiation.",
-    "Aster evaluates traction and mixed-mode initiation at fully integrated joint points; "
-    "FEniCSx initiates on the larger one-cell facet stress. Initiation factors need not match.",
-    "No water pressure is applied inside opened cracks in Aster.",
+MODEL_ASSUMPTIONS = (
+    "CZM_LIN_REG damages on the mixed-mode jump norm.",
+    "Aster joints are intrinsic, with a stiff initial penalty (1000 E/h).",
+    "Aster evaluates traction and mixed-mode initiation at fully integrated joint points.",
+    "No water pressure is applied inside opened cracks unless the configured hydraulic stage is active.",
 )
 
 
@@ -115,7 +111,7 @@ def split_for_joints(arrays: dict, faces: np.ndarray) -> dict:
 
     Around each crack node, tetrahedra stay attached through every shared face that
     is not a candidate face; each further connected group gets a copy of the node.
-    Crack-tip nodes (one group) are not split, so the tip stays tied as in FEniCSx;
+    Crack-tip nodes (one group) are not split, so the tip stays tied at the crack front;
     their joints use a joint-only node copy listed in ``tie_node_pairs`` (node, copy)
     that the case ties back to the node. Returns the new arrays plus ``joints``
     (one PENTA6 row per face, in ``faces`` order: minus triangle then plus triangle).
@@ -532,7 +528,7 @@ def relieve_neighbourhoods(split: dict, threshold: int = NEIGHBOUR_TARGET) -> in
 
 # ---------------------------------------------------------------- inputs
 
-def find_fenicsx_output(job_dir: Path) -> Path:
+def find_candidate_output(job_dir: Path) -> Path:
     """The single successful automatic cracking output of a job."""
     job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
     run_id = job.get("automatic_cracking_run_id")
@@ -545,18 +541,17 @@ def find_fenicsx_output(job_dir: Path) -> Path:
 
 
 def candidate_faces(state) -> np.ndarray:
-    """FEniCSx candidate facets as Aster parent-node triples (FEniCSx face order)."""
+    """prepared candidate facets as Aster parent-node triples."""
     parents = np.asarray(state["parent_node_ids"], dtype=np.int64)
     minus = np.sort(parents[np.asarray(state["minus"])], axis=1)
     plus = np.sort(parents[np.asarray(state["plus"])], axis=1)
     if not np.array_equal(minus, plus):
-        raise CorroborationError("FEniCSx candidate facet sides do not share parent nodes")
+        raise CorroborationError("prepared candidate facet sides do not share parent nodes")
     return minus
 
 
 def load_factors(summary: dict) -> list[float]:
-    """The proportional load factors to solve: FEniCSx's first step, then fixed increments
-    to the larger of 1 and the factor FEniCSx finished at.
+    """The proportional load factors to solve for the native candidate schedule.
 
     Friction runs instead start at FRICTION_FINE_INCREMENT and climb in fine steps up to
     FRICTION_FINE_LIMIT: the first dam-scale run stalled inside a single 0->0.5 target at
@@ -633,7 +628,7 @@ def vertical_crack_facets(coordinates_m: np.ndarray, faces: np.ndarray, peak_xyz
     A facet qualifies when it is near-vertical, its normal lies along that tangent, and its
     centroid is within ``band_m`` of the plane.
     """
-    from FEniCSx.lift_joints import facet_unit_normals
+    from Aster.lift_joints import facet_unit_normals
     if not 0 < float(max_normal_deviation_deg) < 90:
         raise CorroborationError("Vertical joint max_normal_deviation_deg must lie in (0, 90)")
     if not np.isfinite(band_m) or band_m <= 0:
@@ -844,7 +839,7 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
         f"                 PENA_ADHERENCE={joint['pena_adherence']:.12g}, PENA_CONTACT=1.0),\n"
         ")\n"
         "# Doc R7.02.11 CZM_LIN_REG: linear softening, full separation at 2 GC / SIGM_C\n"
-        "# (the FEniCSx critical opening); the elastic branch ends at PENA_ADHERENCE times that\n"
+        "# (the configured critical opening); the elastic branch ends at PENA_ADHERENCE times that\n"
         "# opening, so the initial stiffness is SIGM_C**2 / (2 * GC * PENA_ADHERENCE).\n"
         "# ELAS carries the concrete values; the joint response is RUPT_FRAG.\n\n"
         + _ANCHORS["chmat"]))
@@ -1039,7 +1034,7 @@ def render_cohesive_comm(base_comm: str, joint: dict, factors: list[float], step
                    if toggling_law is not None else
                    "CONVERGENCE=_F(ITER_GLOB_MAXI=30, RESI_GLOB_RELA=1.0e-6),")
     comm += f'''{gravity_ramp}RAMP = DEFI_FONCTION(NOM_PARA='INST', VALE=(0.0, 0.0, 100.0, 100.0), PROL_DROITE='LINEAIRE')
-# Every load is scaled by the load factor (= INST), as in the FEniCSx proportional ramp.
+# Every load is scaled by the load factor (= INST).
 
 STEPS_PATH = {_comm_string(steps_path)}
 STATUS_PATH = {_comm_string(status_path)}
@@ -1052,11 +1047,25 @@ LIFT_CELLS = {lift_cells}
 LIFT_GF = {(lift_law or {}).get('fracture_energy_j_m2', 0.0)!r}
 
 
+def simple_component(field, component, entity_ids=None, group=None):
+    cell_field = hasattr(field, 'toSimpleFieldOnCells')
+    simple = field.toSimpleFieldOnCells() if cell_field else field
+    try:
+        if group is None:
+            return simple.getValuesWithDescription([component])
+        return simple.getValuesWithDescription([component], [group])
+    except TypeError:
+        if not cell_field:
+            return simple.getValuesWithDescription(component)
+        ids = list(entity_ids if entity_ids is not None else (
+            MAIL.getCells(group) if group is not None else MAIL.getNodes()))
+        return simple.getValuesWithDescription(ids, component)
+
+
 def joint_component(field, component):
     if not JOINT_CELLS:
         return np.empty(0)
-    values, description = field.toSimpleFieldOnCells().getValuesWithDescription(
-        [component], ['JOINTS'])
+    values, description = simple_component(field, component, JOINT_CELLS, 'JOINTS')
     values = np.asarray(values, dtype=float)
     cells = np.asarray(description[0], dtype=np.int64)
     index = {{cell: row for row, cell in enumerate(JOINT_CELLS)}}
@@ -1066,8 +1075,7 @@ def joint_component(field, component):
 
 
 def joint_gauss(field, component):
-    values, description = field.toSimpleFieldOnCells().getValuesWithDescription(
-        [component], ['JOINTS'])
+    values, description = simple_component(field, component, JOINT_CELLS, 'JOINTS')
     return np.asarray(values, dtype=float), np.asarray(description[0], dtype=np.int64)
 
 
@@ -1084,7 +1092,7 @@ def joint_mean(values, cells):
 def nodal_displacement(field):
     result = np.full((MAIL.getNumberOfNodes(), 3), np.nan)
     for column, component in enumerate(('DX', 'DY', 'DZ')):
-        values, description = field.getValuesWithDescription([component])
+        values, description = simple_component(field, component)
         result[np.asarray(description[0], dtype=np.int64), column] = np.asarray(values, dtype=float)
     return result
 
@@ -1262,37 +1270,37 @@ def file_hash(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
+def prepare(baseline_dir: Path, candidate_output: Path, output_dir: Path) -> dict:
     """Write the split mesh arrays, mesh manifest and cohesive case into ``output_dir``."""
     from Aster.generate_three_body_case import render_comm
 
-    summary = json.loads((fenicsx_output / "summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((candidate_output / "summary.json").read_text(encoding="utf-8"))
     if summary.get("status") == "prepared_aster_candidates":
-        manifest = json.loads((fenicsx_output / "manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads((candidate_output / "manifest.json").read_text(encoding="utf-8"))
         if (manifest.get("status") != "prepared_aster_candidates"
-                or manifest.get("summary_sha256") != file_hash(fenicsx_output / "summary.json")
-                or manifest.get("candidate_state_sha256") != file_hash(fenicsx_output / "cohesive_state.npz")
+                or manifest.get("summary_sha256") != file_hash(candidate_output / "summary.json")
+                or manifest.get("candidate_state_sha256") != file_hash(candidate_output / "cohesive_state.npz")
                 or any(file_hash(baseline_dir / name) != digest
                        for name, digest in summary["baseline_sha256"].items())):
             raise CorroborationError("Aster candidate preparation does not match the current accepted baseline")
-    with np.load(fenicsx_output / "cohesive_state.npz") as state:
+    with np.load(candidate_output / "cohesive_state.npz") as state:
         faces = candidate_faces(state)
-        fenicsx_nodes = len(state["coordinates_m"])
+        candidate_nodes = len(state["coordinates_m"])
         parent_nodes = np.asarray(state["parent_node_ids"], dtype=np.int64)
-        fenicsx_coordinates = np.asarray(state["coordinates_m"], dtype=float)
+        candidate_coordinates = np.asarray(state["coordinates_m"], dtype=float)
     with np.load(baseline_dir / SPLIT_ARRAYS_NAME, allow_pickle=True) as stored:
         arrays = {key: stored[key] for key in stored.files}
-    if (parent_nodes.shape != (fenicsx_nodes,) or parent_nodes.min() < 0
+    if (parent_nodes.shape != (candidate_nodes,) or parent_nodes.min() < 0
             or parent_nodes.max() >= len(arrays["nodes"])
-            or not np.allclose(arrays["nodes"][parent_nodes], fenicsx_coordinates, rtol=0., atol=1e-8)):
+            or not np.allclose(arrays["nodes"][parent_nodes], candidate_coordinates, rtol=0., atol=1e-8)):
         raise CorroborationError("Aster source node identities/coordinates differ from the candidate mesh")
     split = split_for_joints(arrays, faces)
     ties = len(split["arrays"]["tie_node_pairs"])
     support_aux = len(arrays.get("support_interpolation_nodes", []))
-    if len(split["arrays"]["nodes"]) - ties - support_aux != fenicsx_nodes:
+    if len(split["arrays"]["nodes"]) - ties - support_aux != candidate_nodes:
         raise CorroborationError(
             f"The Aster split mesh has {len(split['arrays']['nodes']) - ties - support_aux} nodes but the candidate mesh has "
-            f"{fenicsx_nodes}; the two crack topologies differ")
+            f"{candidate_nodes}; the two crack topologies differ")
     relieve_neighbourhoods(split)
     ties = len(split["arrays"]["tie_node_pairs"])
     integrate_joint_faces(split)
@@ -1313,7 +1321,7 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
     # friction); everything else is intact. A lift facet is never also a damaged facet.
     lift_faces = np.zeros(len(faces), dtype=bool)
     if lift_properties is not None:
-        with np.load(fenicsx_output / "cohesive_state.npz") as state:
+        with np.load(candidate_output / "cohesive_state.npz") as state:
             if "lift_joint_faces" not in state.files:
                 raise CorroborationError("Lift joints are configured but the prepared candidates carry no lift facet mask")
             lift_faces = np.asarray(state["lift_joint_faces"], dtype=bool)
@@ -1321,7 +1329,7 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
             raise CorroborationError("The lift facet mask does not match the candidate facets or selects none")
         if int(lift_faces.sum()) != int(lift_properties.get("lift_joint_facets", -1)):
             raise CorroborationError("The lift facet mask disagrees with the screening's lift-joint facet count")
-        from FEniCSx.lift_joints import facet_unit_normals
+        from Aster.lift_joints import facet_unit_normals
         limit = math.cos(math.radians(float(lift_properties["max_normal_deviation_deg"]))) - 1e-12
         if np.any(np.abs(facet_unit_normals(arrays["nodes"], faces[lift_faces])[:, 2]) < limit):
             raise CorroborationError("A recorded lift-joint facet is not near-horizontal in the Aster mesh")
@@ -1386,7 +1394,7 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         # degraded, else the intact concrete's); the lift planes take their own law. The
         # neighbouring element stiffness is E/h over the lift facets themselves, the same
         # measure the element selection checks before any solve is spent.
-        from FEniCSx.lift_joints import mean_facet_edge
+        from Aster.lift_joints import mean_facet_edge
         neighbour = float(concrete["youngs_modulus_pa"]) / mean_facet_edge(arrays["nodes"], faces[lift_faces])
         joint["lift_joint"] = lift_joint_parameters(lift_properties, joint["initial_stiffness_pa_per_m"], neighbour)
         joint["lift_joint"]["residual_tolerance_n"] = residual_tolerance_n
@@ -1459,8 +1467,8 @@ def prepare(baseline_dir: Path, fenicsx_output: Path, output_dir: Path) -> dict:
         "tangent_update_interval": 1,
         "shared_interface_springs": len(split["spring_shares"]),
         "support_degradation": degradation,
-        "fenicsx_summary_sha256": file_hash(fenicsx_output / "summary.json"),
-        "fenicsx_state_sha256": file_hash(fenicsx_output / "cohesive_state.npz"),
+        "candidate_summary_sha256": file_hash(candidate_output / "summary.json"),
+        "candidate_state_sha256": file_hash(candidate_output / "cohesive_state.npz"),
         "baseline_arrays_sha256": file_hash(baseline_dir / SPLIT_ARRAYS_NAME),
         "case_sha256": file_hash(output_dir / CASE_NAME),
         "baseline_manifest_sha256": file_hash(baseline_dir / MESH_MANIFEST_NAME),
@@ -1847,17 +1855,14 @@ def assessment_notes(report: dict) -> list[str]:
     return notes
 
 
-def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
+def postprocess(output_dir: Path, candidate_output: Path, status: dict) -> dict:
     inputs = json.loads((output_dir / "case_inputs.json").read_text(encoding="utf-8"))
     joint = inputs["joint"]
-    summary = json.loads((fenicsx_output / "summary.json").read_text(encoding="utf-8"))
-    preparation_only = summary.get("status") == "prepared_aster_candidates"
-    with np.load(fenicsx_output / "cohesive_state.npz") as state:
+    summary = json.loads((candidate_output / "summary.json").read_text(encoding="utf-8"))
+    if summary.get("status") != "prepared_aster_candidates":
+        raise CorroborationError("Native Aster accepts prepared candidate state only")
+    with np.load(candidate_output / "cohesive_state.npz") as state:
         areas = np.asarray(state["areas_m2"], dtype=float)
-        if not preparation_only:
-            f_initiated = np.asarray(state["initiated"], dtype=bool)
-            f_opened = np.isin(np.asarray(state["face_status"]), ("softening", "separated"))
-            f_factor = float(state["load_factor"])
     run_dir = output_dir / "run"
     steps_path = run_dir / STEPS_NAME
     report = {
@@ -1872,7 +1877,7 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         "solve_status": status.get("status"),
         "returncode": status.get("returncode"),
         "solve_message": status.get("message"),
-        "differences_from_fenicsx": list(DIFFERENCES),
+        "model_assumptions": list(MODEL_ASSUMPTIONS),
         "joint_integration": inputs.get("joint_integration", "PENTA6_FPG1"),
         "native_joint_cells": inputs.get("native_joint_cells", inputs["candidate_faces"]),
         "tangent_update_interval": inputs.get("tangent_update_interval", 1),
@@ -1880,14 +1885,14 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
     if "hydraulic_loads" in joint:
         report["hydraulic_loads"] = joint["hydraulic_loads"]
         report["hydraulic_steps"] = status.get("hydraulic_steps", [])
-        report["differences_from_fenicsx"] = [
-            note for note in report["differences_from_fenicsx"]
+        report["model_assumptions"] = [
+            note for note in report["model_assumptions"]
             if "water" not in note.lower() and "uplift" not in note.lower()]
         uplift = joint["hydraulic_loads"]["settings"]["base_uplift"] != "none"
         plane_uplift = (joint["hydraulic_loads"].get("lift_plane_uplift") or {}).get("mode", "none") != "none"
         if plane_uplift:
             report["lift_plane_uplift"] = status.get("lift_plane_uplift")
-        report["differences_from_fenicsx"].append(
+        report["model_assumptions"].append(
             "Aster applies reservoir-connected opened crack-face pressure"
             + (" and undrained heel-to-toe uplift." if uplift else "; base uplift is disabled.")
             + (" The lift plane's closed faces carry a pore pressure linear from the reservoir head upstream "
@@ -1934,7 +1939,7 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
             "Peak over three FPG4 quadrilateral patches per original facet; initiated/opened areas "
             "are the areas of candidate facets touched, not fully separated surface areas.")
     if damage.shape[1] != len(areas):
-        raise CorroborationError("Aster joint results do not match the FEniCSx candidate facets")
+        raise CorroborationError("Aster joint results do not match the prepared candidate facets")
     initiated = damage >= 1.0 - 1e-9
     opening_limit = joint["elastic_limit_opening_m"]
     lift_law = joint.get("lift_joint")
@@ -2193,76 +2198,25 @@ def postprocess(output_dir: Path, fenicsx_output: Path, status: dict) -> dict:
         }
 
     report["assessment_notes"] = assessment_notes(report)
-    if preparation_only:
-        report["corroboration"] = {
-            "verdict": "not_available",
-            "message": "Candidates came from accepted Aster displacement; no supporting nonlinear solve was run.",
-        }
-        return report
-    corroboration = {"fenicsx_load_factor": f_factor, "aster_load_factor": float(factors[-1])}
-    fenicsx_design = summary.get("design_load") or {}
-    corroboration["first_initiation"] = {
-        "fenicsx_load_factor": fenicsx_design.get("first_initiation_load_factor"),
-        "aster_bracket": bracket,
-        "aster_linear_estimate": linear_estimate,
+    report["corroboration"] = {
+        "verdict": "not_required",
+        "message": "Candidates came from accepted Aster displacement; native Aster is authoritative.",
     }
-    at_final = state_at(f_factor)
-    if at_final is not None:
-        a_init, a_open = initiated[at_final], opened[at_final]
-        corroboration.update(
-            fenicsx_initiated_faces=int(f_initiated.sum()), aster_initiated_faces=int(a_init.sum()),
-            fenicsx_initiated_area_m2=float(areas[f_initiated].sum()),
-            aster_initiated_area_m2=float(areas[a_init].sum()),
-            fenicsx_opened_faces=int(f_opened.sum()), aster_opened_faces=int(a_open.sum()),
-            fenicsx_opened_area_m2=float(areas[f_opened].sum()), aster_opened_area_m2=float(areas[a_open].sum()),
-            initiated_overlap=_jaccard(f_initiated, a_init),
-            opened_overlap=_jaccard(f_opened, a_open),
-            fenicsx_peak_opening_m=float((summary.get("network") or {}).get("maximum_face_opening_m") or 0.0),
-            aster_peak_opening_m=step_rows[at_final]["peak_opening_m"],
-        )
-    corroboration["verdict"], corroboration["message"] = _verdict(corroboration, complete)
-    wet = float((summary.get("network") or {}).get("wet_area_m2") or 0.0)
-    if wet > 0 and "hydraulic_loads" not in joint:
-        corroboration["message"] += (f" FEniCSx applied reservoir water on {wet:.3g} m2 of open crack; "
-                                     "Aster has no crack-face water, so this part is not corroborated.")
-    report["corroboration"] = corroboration
     return report
 
-
-def _verdict(c: dict, complete: bool) -> tuple[str, str]:
-    """Agreement category with a one-line explanation (both codes at FEniCSx's final load factor)."""
-    if "aster_initiated_faces" not in c:
-        return "incomplete", (f"Code_Aster stopped at load factor {c['aster_load_factor']:g} before FEniCSx's "
-                              f"{c['fenicsx_load_factor']:g}; only the steps it reached can be compared.")
-    f_open, a_open = c["fenicsx_opened_faces"] > 0, c["aster_opened_faces"] > 0
-    f_init, a_init = c["fenicsx_initiated_faces"] > 0, c["aster_initiated_faces"] > 0
-    counts = (f"FEniCSx {c['fenicsx_initiated_faces']} initiated / {c['fenicsx_opened_faces']} opened; "
-              f"Code_Aster {c['aster_initiated_faces']} initiated / {c['aster_opened_faces']} opened")
-    if f_open != a_open or f_init != a_init:
-        return "not_corroborated", f"The codes disagree on whether the wall cracks: {counts}."
-    if not f_init:
-        return "corroborated", f"Neither code initiates a crack: {counts}."
-    overlap = c["initiated_overlap"] or 0.0
-    area_ratio = _ratio(c["aster_opened_area_m2"], c["fenicsx_opened_area_m2"]) if f_open else 1.0
-    if overlap >= 0.5 and area_ratio is not None and 0.5 <= area_ratio <= 2.0:
-        return "corroborated", f"Both codes crack the same facets: {counts}; initiated overlap {overlap:.0%}."
-    return "partially_corroborated", (f"Both codes crack, but the extent differs: {counts}; "
-                                      f"initiated overlap {overlap:.0%}.")
-
-
-def run(baseline_dir: Path, fenicsx_output: Path, output_dir: Path, time_limit_s: int) -> dict:
+def run(baseline_dir: Path, candidate_output: Path, output_dir: Path, time_limit_s: int) -> dict:
     started = time.time()
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / REPORT_NAME).unlink(missing_ok=True)
-    print("[1/3] Splitting the Aster mesh along the FEniCSx candidate facets ...", flush=True)
-    inputs = prepare(baseline_dir, fenicsx_output, output_dir)
+    print("[1/3] Splitting the Aster mesh along the prepared candidate facets ...", flush=True)
+    inputs = prepare(baseline_dir, candidate_output, output_dir)
     print(f"      {inputs['candidate_faces']} candidate facets, {inputs['native_joint_cells']} integrated joints, "
           f"{inputs['interpolation_nodes']} interpolation nodes; load factors "
           f"{', '.join(f'{v:g}' for v in inputs['load_factors'])}", flush=True)
     print("[2/3] Solving the cohesive model with Code_Aster (one nonlinear solve per load factor) ...", flush=True)
     status = solve(output_dir, time_limit_s)
-    print("[3/3] Comparing with FEniCSx ...", flush=True)
-    report = postprocess(output_dir, fenicsx_output, status)
+    print("[3/3] Checking the native Aster result ...", flush=True)
+    report = postprocess(output_dir, candidate_output, status)
     if (inputs["joint"].get("hydraulic_loads", {}).get("settings", {}).get("base_uplift") == "none"
             and report.get("status") == "completed"):
         from Aster.hydraulic_loads import validate_crack_water_evidence
@@ -2290,13 +2244,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--baseline-dir", type=Path, required=True,
                         help="the job's Code_Aster elastic baseline directory")
-    parser.add_argument("--fenicsx-output", type=Path, required=True,
+    parser.add_argument("--candidate-output", type=Path, required=True,
                         help="the automatic cracking output directory (summary.json, cohesive_state.npz)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--time-limit-s", type=int, default=30 * 24 * 3600)
     args = parser.parse_args()
     try:
-        report = run(args.baseline_dir.resolve(), args.fenicsx_output.resolve(), args.output_dir.resolve(),
+        report = run(args.baseline_dir.resolve(), args.candidate_output.resolve(), args.output_dir.resolve(),
                      args.time_limit_s)
     except CorroborationError as error:
         print(f"Code_Aster corroboration failed: {error}", file=sys.stderr, flush=True)

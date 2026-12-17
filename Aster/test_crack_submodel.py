@@ -32,7 +32,7 @@ def wall_nodes(chainage=(90.0, 115.0), z=(-25.0, 0.0), abutment=None):
 
 
 def layout_for(shared, points, regions, **options):
-    with patch("FEniCSx.crack_contract.validate_selected_seed", side_effect=lambda value: value):
+    with patch("Aster.crack_contract.validate_selected_seed", side_effect=lambda value: value):
         return block_layout(CONFIG, shared, points, regions, **options)
 
 

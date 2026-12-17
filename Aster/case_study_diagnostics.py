@@ -127,7 +127,7 @@ def corrected_mesh(run: Path, directory: Path) -> dict:
     import numpy as np
     from Aster.build_three_body_mesh_arrays import export
     from Aster.whole_model_crack_mesh import archive_arrays, build
-    from FEniCSx.crack_contract import validate_selected_seed
+    from Aster.crack_contract import validate_selected_seed
 
     baseline = read(run / "baseline_mesh" / "mesh_manifest.json")
     source = directory / "baseline_mesh"

@@ -41,7 +41,7 @@ OPTIONAL_CONFIG_KEYS = {
 # never smuggle markup/script into logs, reports or web views that render it.
 CUSTOM_STRING_MAX_LENGTH = 4000
 BEDROCK_ANALYSIS_MODES = {"full_volume", "elastic_layer"}
-# Automatic element selection (see FEniCSx/automatic_screening.select_damage_cells).
+# Automatic element selection (see Aster/automatic_screening.select_damage_cells).
 DAMAGE_SELECTION_KEYS = {"max_damage_count", "maximum_overload_factor", "damaged_element_properties",
                          "damaged_joint_friction", "crack_base", "enabled", "support_degradation",
                          "crack_thickness", "crack_water_pressure", "lift_joints", "vertical_joint"}
@@ -51,7 +51,7 @@ DAMAGE_SELECTION_KEYS = {"max_damage_count", "maximum_overload_factor", "damaged
 VERTICAL_JOINT_KEYS = {"fracture_energy_j_m2", "critical_opening_m"}
 VERTICAL_JOINT_OPTIONAL_KEYS = {"enabled", "max_normal_deviation_deg", "band_m"}
 # Weak construction (lift) joints: the near-horizontal facets between selected cells get a
-# weakened joint law (FEniCSx/lift_joints.py, Aster/automatic_cohesive.lift_joint_parameters).
+# weakened joint law (Aster/lift_joints.py, Aster/automatic_cohesive.lift_joint_parameters).
 # May be combined with damaged_element_properties (degraded elements plus a weak lift plane).
 # Laws: JOINT_MECA_RUPT (tensile rupture, no slip limit) or JOINT_MECA_FROT (Mohr-Coulomb
 # friction; adhesion = friction_coefficient * tensile_strength_pa so the configured tensile
@@ -64,13 +64,13 @@ LIFT_JOINT_LAWS = {"JOINT_MECA_RUPT", "JOINT_MECA_FROT"}
 LIFT_JOINT_UPLIFT_MODES = {"none", "linear_upstream_to_downstream"}
 LIFT_JOINT_DEFAULTS = {"max_normal_deviation_deg": 15.0, "include_base_contact": False,
                        "law": "JOINT_MECA_RUPT", "alpha": 1.0, "pena_contact": 1.0, "uplift": "none"}
-# Proportional overload search beyond the design load (FEniCSx/automatic_cracking.maximum_overload_factor).
+# Proportional overload search beyond the design load (Aster/automatic_selection.maximum_overload_factor).
 MAXIMUM_OVERLOAD_FACTOR = 10.0
 # One cohesive facet needs both owner cells, so fewer than two cells can never crack.
 MINIMUM_DAMAGE_COUNT = 2
-# Optional UI crack-seed settings (see FEniCSx/automatic_crack.cracking_settings).
+# Optional UI crack-seed settings (see Aster/crack_placement.cracking_settings).
 CRACKING_KEYS = {"face", "depth_m", "opening_m", "full_width", "buffer_m", "length_m"}
-# Optional fracture debug overrides (see FEniCSx/crack_contract.apply_fracture_debug).
+# Optional fracture debug overrides (see Aster/crack_contract.apply_fracture_debug).
 FRACTURE_DEBUG_KEYS = {
     "model", "critical_energy_release_rate_j_m2", "length_scale_m", "residual_stiffness",
     "crack_water_pressure_factor", "load_steps", "solver", "aster", "compare_with_no_bedrock",
@@ -878,7 +878,7 @@ class _ConfigValidator:
                 self.issue(path, "requires max_damage_count to be null (the base band is uncapped)")
         if selection is not None and selection.get("crack_thickness") is not None:
             # Partial-thickness crack band: element count from the chosen wall face
-            # (FEniCSx/automatic_screening._layer_band_selection).
+            # (Aster/automatic_screening._layer_band_selection).
             path = "damage_selection.crack_thickness"
             thickness = self.object(selection["crack_thickness"], path, {"elements", "from"})
             if thickness is not None:
@@ -1052,7 +1052,7 @@ class _ConfigValidator:
                           "holds on for longer. A poorly bonded surface has low strength and low fracture energy.")
 
     def validate_fracture_debug(self, value: object) -> None:
-        """Optional per-job overrides of FEniCSx/fracture_defaults.json (and Aster softening).
+        """Optional per-job overrides of Aster/fracture_defaults.json (and softening).
 
         Null (or an absent block) means the solvers use their shipped defaults.
         """
