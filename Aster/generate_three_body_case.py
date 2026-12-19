@@ -57,14 +57,20 @@ def load_rock_outer_spring(path: Path) -> dict:
     return {axis: float(values[axis]) for axis in ("x", "y", "z")}
 
 
-def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH) -> tuple[str, dict]:
+def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH,
+                free_compressed: bool = False) -> tuple[str, dict]:
     mesh_manifest = json.loads(mesh_manifest_path.read_text(encoding="utf-8"))
+    free_tied_seat = (
+        free_compressed and (mesh_manifest.get("free_compressed") or {}).get("seat") == "tied"
+    )
     no_bedrock = mesh_manifest.get("rigid_seat_sensitivity") is True
     layer_mode = mesh_manifest.get("bedrock_analysis_mode") == "elastic_layer"
     has_bedrock_volume = not no_bedrock and not layer_mode
     config_path = Path(mesh_manifest["source_config"])
     if file_hash(config_path) != mesh_manifest["source_hashes"]["config.json"]:
         raise ValueError("Saved source configuration changed since mesh export")
+    config_values = json.loads(config_path.read_text(encoding="utf-8"))
+    free_settings = config_values.get("free_compressed") or {}
     from Aster.source_contract import audit_source_materials
     audit_source_materials(Path(mesh_manifest["source_mesh"]))
     concrete = load_material(config_path)
@@ -73,6 +79,8 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     loads = load_environment(config_path)
     # Optional mortar fill on the wall's thickness steps: its own soft material and weight.
     mortar = None
+    if free_compressed and mesh_manifest.get("mortar_cells"):
+        raise ValueError("The free-compressed stage does not support attached mortar fill")
     if mesh_manifest.get("mortar_cells"):
         values = json.loads(config_path.read_text(encoding="utf-8"))["material"].get("mortar")
         if values is None or not layer_mode:
@@ -95,7 +103,7 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
 
     wall_foundation_springs = mesh_manifest["wall_foundation_springs"]
     wall_foundation_spring_group_all = mesh_manifest["wall_foundation_spring_group_all"]
-    wall_foundation_spring_entries = [
+    wall_foundation_spring_entries = [] if (free_compressed and not free_tied_seat) else [
         {
             "group": spring["group"],
             "vale": tuple(spring["stiffness_n_per_m"]),
@@ -137,9 +145,20 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
 
     arrays_path = mesh_manifest_path.parent / "three_body_mesh_arrays.npz"
     compact_groups = False
+    contact_zone_count = 0
+    predictor_tie_pairs = []
     if arrays_path.is_file():
         with np.load(arrays_path, allow_pickle=False) as stored:
             compact_groups = bool(stored.get("compact_spring_groups", False))
+            if free_compressed and "block_contact_zone_count" in stored:
+                contact_zone_count = int(stored["block_contact_zone_count"])
+            if free_compressed and "predictor_tie_pairs" in stored:
+                predictor_tie_pairs = stored["predictor_tie_pairs"].astype(int).tolist()
+    contact_zone_names = [
+        name
+        for zone in range(contact_zone_count)
+        for name in (f"BLOCK_CONTACT_MAIT_{zone:02d}", f"BLOCK_CONTACT_ESCL_{zone:02d}")
+    ]
     wall_foundation_discret_entries = ",\n        ".join(
         f"_F(GROUP_MA={entry['group']!r}, REPERE='GLOBAL', CARA='K_T_D_L', "
         f"VALE=({entry['vale'][0]:.12g}, {entry['vale'][1]:.12g}, {entry['vale'][2]:.12g}))"
@@ -149,15 +168,37 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
         {"group": spring["group"],
          "vale": tuple(spring["matrix_n_per_m"][i][j] for j in range(3) for i in range(3))}
         for spring in mesh_manifest["support_springs"]], "K_OUT_" if compact_groups else None)
-    outer_discret_entries = ",\n        ".join(
-        f"_F(GROUP_MA={entry['group']!r}, REPERE='GLOBAL', CARA='K_T_N', SYME='NON', "
-        f"VALE={entry['vale']!r})"
-        for entry in outer_entries
+    if free_compressed:
+        diagonal_outer_entries = []
+        for entry in outer_entries:
+            matrix = np.asarray(entry["vale"], dtype=float).reshape(3, 3)
+            if not np.allclose(matrix, np.diag(np.diag(matrix)), rtol=0.0, atol=1.0e-6):
+                raise ValueError(
+                    "Free-compressed nonlinear support requires diagonal outer springs")
+            diagonal_outer_entries.append(
+                "_F(GROUP_MA=%r, REPERE='GLOBAL', CARA='K_T_N', "
+                "VALE=(%.12g, 0.0, 0.0, %.12g, 0.0, %.12g))" % (
+                    entry["group"], matrix[0, 0], matrix[1, 1], matrix[2, 2])
+            )
+        outer_discret_entries = ",\n        ".join(diagonal_outer_entries)
+    else:
+        outer_discret_entries = ",\n        ".join(
+            f"_F(GROUP_MA={entry['group']!r}, REPERE='GLOBAL', CARA='K_T_N', SYME='NON', "
+            f"VALE={entry['vale']!r})"
+            for entry in outer_entries
+        )
+    volume_groups = (
+        "('WALL_BLOCKS', 'FOUNDATION')" if free_compressed
+        else "('CONCRETE',)" if not has_bedrock_volume
+        else "('CONCRETE', 'BEDROCK')"
     )
-    volume_groups = "('CONCRETE',)" if not has_bedrock_volume else "('CONCRETE', 'BEDROCK')"
     model_groups = ("'CONCRETE', 'UPSTREAM', 'DOWNSTREAM', 'CREST'," if not has_bedrock_volume else
                     "'CONCRETE', 'BEDROCK', 'UPSTREAM', 'DOWNSTREAM', 'CREST', 'ROCK_BOTTOM', 'ROCK_SIDES',")
     outer_model = "" if no_bedrock else "_F(GROUP_MA='OUTER_SPRINGS', PHENOMENE='MECANIQUE', MODELISATION='DIS_T'),"
+    interface_model = "" if (free_compressed and not free_tied_seat) else (
+        f"_F(GROUP_MA='{wall_foundation_spring_group_all}', "
+        "PHENOMENE='MECANIQUE', MODELISATION='DIS_T'),"
+    )
     rock_assignment = "" if not has_bedrock_volume else "_F(GROUP_MA='BEDROCK', MATER=BEDROCK_MAT),"
     mortar_material = ""
     if mortar is not None:
@@ -205,6 +246,46 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
         inputs["hydraulic_loads"] = dict(settings=settings, uplift=uplift_report,
                                         crack_water="inactive in intact elastic baseline")
         uplift_excitation = "_F(CHARGE=UPLIFT)," if uplift_code else ""
+    if free_compressed:
+        uplift_code = ""
+        uplift_excitation = ""
+    pressure_faces = "_F(GROUP_MA='UPSTREAM', PRES=UPSTREAM_PRES)," if free_compressed else (
+        "_F(GROUP_MA='UPSTREAM', PRES=UPSTREAM_PRES),\n"
+        "        _F(GROUP_MA='DOWNSTREAM', PRES=DOWNSTREAM_PRES),"
+    )
+    gravity_values = tuple(float(value) for value in np.linspace(0.0, 1.0,
+                                                                 int(free_settings.get("gravity_steps", 5)) + 1))
+    water_values = tuple(float(value) for value in 1.0 + np.arange(
+        int(free_settings.get("water_steps", 8)) + 1) / int(free_settings.get("water_steps", 8)))
+    relative_tolerance = float(free_settings.get("relative_tolerance", 1.0e-5))
+    contact_settings = free_settings.get("contact") or {}
+    contact_friction = contact_settings.get("friction", "coulomb")
+    contact_coefficient = float(contact_settings.get("coefficient", 0.7))
+    friction_solver = "\n    ALGO_RESO_FROT='NEWTON'," if contact_friction == "coulomb" else ""
+    zone_contact = (
+        f"""
+            COULOMB={contact_coefficient!r},
+            ALGO_FROT='PENALISATION',
+            ALGO_CONT='PENALISATION',
+            COEF_PENA_CONT=1.0e12,
+            COEF_PENA_FROT=1.0e12,
+            SEUIL_INIT=1.0e-6,
+            CONTACT_INIT='INTERPENETRE',"""
+        if contact_friction == "coulomb" else """
+            ALGO_CONT='PENALISATION',
+            COEF_PENA_CONT=1.0e12,"""
+    )
+    if free_compressed:
+        inputs["free_compressed"] = {
+            "contact": ("coulomb_unilateral" if contact_friction == "coulomb"
+                        else "frictionless_unilateral"),
+            "friction_coefficient": contact_coefficient if contact_friction == "coulomb" else None,
+            "seat": "unilateral",
+            "water": "external_upstream_only",
+            "gravity_steps": len(gravity_values) - 1,
+            "water_steps": len(water_values) - 1,
+            "relative_tolerance": relative_tolerance,
+        }
 
     comm = f'''# 01_three_body_baseline.comm - Code_Aster linear-elastic cross-check of the
 # CANONICAL Elmer wall+foundation+bedrock model (Elmer.three_body_solver;
@@ -227,7 +308,10 @@ MAIL = LIRE_MAILLAGE(FORMAT='MED', UNITE=20, NOM_MED='THREE_BODY', VERI_MAIL=_F(
 MAIL = MODI_MAILLAGE(
     reuse=MAIL,
     MAILLAGE=MAIL,
-    ORIE_PEAU_3D=_F(GROUP_MA=('UPSTREAM', 'DOWNSTREAM', 'CREST')),
+    ORIE_PEAU_3D=_F(GROUP_MA=(
+        'UPSTREAM', 'DOWNSTREAM', 'CREST',
+        {", ".join(repr(x) for x in (*contact_zone_names, 'SEAT_WALL', 'SEAT_FOUNDATION')) if free_compressed else ""}
+    )),
 )
 # Doc u4.23.04 MODI_MAILLAGE / ORIE_PEAU_3D: same outward-normal fix-up as
 # 00_elastic_baseline, required before PRES_REP's sign convention is valid.
@@ -243,7 +327,7 @@ MODELE = AFFE_MODELE(
             MODELISATION='3D',
         ),
         {outer_model}
-        _F(GROUP_MA='{wall_foundation_spring_group_all}', PHENOMENE='MECANIQUE', MODELISATION='DIS_T'),
+        {interface_model}
     ),
 )
 # DIS_T covers both wall joints, the wall/foundation interface and all
@@ -297,8 +381,7 @@ DOWNSTREAM_PRES = FORMULE(
 PRESSIONS = AFFE_CHAR_MECA_F(
     MODELE=MODELE,
     PRES_REP=(
-        _F(GROUP_MA='UPSTREAM', PRES=UPSTREAM_PRES),
-        _F(GROUP_MA='DOWNSTREAM', PRES=DOWNSTREAM_PRES),
+        {pressure_faces}
     ),
 )
 # Doc u4.44.01 AFFE_CHAR_MECA_F / PRES_REP with a FORMULE argument, identical
@@ -312,8 +395,7 @@ CREST_SURCHARGE = AFFE_CHAR_MECA(
 CARA_ROCK = AFFE_CARA_ELEM(
     MODELE=MODELE,
     DISCRET=(
-        {wall_foundation_discret_entries},
-        {outer_discret_entries}
+        {", ".join(value for value in (wall_foundation_discret_entries, outer_discret_entries) if value)}
     ),
 )
 # K_T_D_L: saved per-axis interface coefficient times tributary area.
@@ -381,12 +463,99 @@ IMPR_RESU(
 
 FIN()
 '''
+    if free_compressed:
+        contact_zone_definitions = ",\n        ".join(
+            f"""_F(
+            GROUP_MA_MAIT='BLOCK_CONTACT_MAIT_{zone:02d}',
+            GROUP_MA_ESCL='BLOCK_CONTACT_ESCL_{zone:02d}',{zone_contact}
+        )""" for zone in range(contact_zone_count)
+        )
+        solve_start = comm.index("RESU = MECA_STATIQUE(")
+        comm = comm[:solve_start] + f'''CONTACT = DEFI_CONTACT(
+    MODELE=MODELE,
+    FORMULATION='CONTINUE',
+    FROTTEMENT={("COULOMB" if contact_friction == "coulomb" else "SANS")!r},{friction_solver}
+    CONT_STAT_ELAS={3 if contact_friction == "coulomb" else 0},
+    ZONE=(
+        {contact_zone_definitions},
+        {"" if free_tied_seat else f"""_F(
+        GROUP_MA_MAIT='SEAT_WALL',
+        GROUP_MA_ESCL='SEAT_FOUNDATION',{zone_contact}
+        ),"""}
+    ),
+)
+
+GRAVITY_LIST = DEFI_LIST_REEL(VALE={gravity_values!r})
+GRAVITY_RAMP = DEFI_FONCTION(
+    NOM_PARA='INST', VALE=(0.0, 0.0, 1.0, 1.0), PROL_DROITE='CONSTANT')
+GRAVITY = STAT_NON_LINE(
+    MODELE=MODELE,
+    CHAM_MATER=CHMAT,
+    CARA_ELEM=CARA_ROCK,
+    EXCIT=(
+        _F(CHARGE=GRAVITE, FONC_MULT=GRAVITY_RAMP),
+        {fixed_excitation}
+        {support_excitation}
+    ),
+    CONTACT=CONTACT,
+    INCREMENT=_F(LIST_INST=GRAVITY_LIST, INST_FIN=1.0),
+    NEWTON=_F(REAC_ITER=1, MATRICE='TANGENTE'),
+    CONVERGENCE=_F(ITER_GLOB_MAXI=40, RESI_GLOB_RELA={relative_tolerance!r}),
+    SOLVEUR=_F(METHODE='MUMPS'),
+)
+
+WATER_LIST = DEFI_LIST_REEL(VALE={water_values!r})
+WATER_RAMP = DEFI_FONCTION(
+    NOM_PARA='INST', VALE=(1.0, 0.0, 2.0, 1.0), PROL_DROITE='CONSTANT')
+RESU = STAT_NON_LINE(
+    MODELE=MODELE,
+    CHAM_MATER=CHMAT,
+    CARA_ELEM=CARA_ROCK,
+    ETAT_INIT=_F(EVOL_NOLI=GRAVITY),
+    EXCIT=(
+        _F(CHARGE=GRAVITE),
+        _F(CHARGE=PRESSIONS, FONC_MULT=WATER_RAMP),
+        _F(CHARGE=CREST_SURCHARGE, FONC_MULT=WATER_RAMP),
+        {fixed_excitation}
+        {support_excitation}
+    ),
+    CONTACT=CONTACT,
+    INCREMENT=_F(LIST_INST=WATER_LIST, INST_FIN=2.0),
+    NEWTON=_F(REAC_ITER=1, MATRICE='TANGENTE'),
+    CONVERGENCE=_F(ITER_GLOB_MAXI=40, RESI_GLOB_RELA={relative_tolerance!r}),
+    SOLVEUR=_F(METHODE='MUMPS'),
+)
+GRAVITY = CALC_CHAMP(
+    reuse=GRAVITY,
+    RESULTAT=GRAVITY,
+    GROUP_MA={volume_groups},
+    CONTRAINTE=('SIGM_ELGA', 'SIGM_NOEU'),
+    CRITERES=('SIEQ_NOEU',),
+)
+RESU = CALC_CHAMP(
+    reuse=RESU,
+    RESULTAT=RESU,
+    GROUP_MA={volume_groups},
+    CONTRAINTE=('SIGM_ELGA', 'SIGM_NOEU'),
+    CRITERES=('SIEQ_NOEU',),
+)
+IMPR_RESU(
+    FORMAT='MED',
+    UNITE=80,
+    RESU=(
+        _F(RESULTAT=GRAVITY, INST=1.0, NOM_CHAM=('DEPL', 'SIGM_NOEU', 'SIEQ_NOEU', 'CONT_NOEU')),
+        _F(RESULTAT=RESU, INST=2.0, NOM_CHAM=('DEPL', 'SIGM_NOEU', 'SIEQ_NOEU', 'CONT_NOEU')),
+    ),
+)
+FIN()
+'''
     return comm, inputs
 
 
 def generate(root: Path = ROOT, case_path: Path = DEFAULT_CASE_PATH, inputs_path: Path = DEFAULT_INPUTS_PATH,
-             mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH, *, linear_solver: str = "MULT_FRONT") -> dict:
-    comm, inputs = render_comm(root, mesh_manifest_path)
+             mesh_manifest_path: Path = DEFAULT_MESH_MANIFEST_PATH, *, linear_solver: str = "MULT_FRONT",
+             free_compressed: bool = False) -> dict:
+    comm, inputs = render_comm(root, mesh_manifest_path, free_compressed)
     if linear_solver not in ("MULT_FRONT", "MUMPS"):
         raise ValueError("Unsupported native Aster linear solver")
     comm = comm.replace("SOLVEUR=_F(METHODE='MULT_FRONT'),", f"SOLVEUR=_F(METHODE='{linear_solver}'),")

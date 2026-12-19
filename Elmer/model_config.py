@@ -8,6 +8,11 @@ import math
 import re
 from pathlib import Path
 
+from .diagnostic_contract import (
+    CONTINUATION_PROFILES,
+    DIAGNOSTIC_KEYS,
+    DIAGNOSTIC_PROFILE_VALUES,
+)
 from .mesh_sizing import MINIMUM_WALL_TETRAHEDRAL_TARGET
 
 
@@ -33,7 +38,7 @@ CONFIG_KEYS = {
 }
 OPTIONAL_CONFIG_KEYS = {
     "crack_simulations", "cracking", "fracture_debug", "damage_selection", "bedrock_analysis",
-    "custom",
+    "free_compressed", "custom", "diagnostic",
 }
 # The free-form "custom" section is written by the app's backend-defined Custom tab
 # (Lamb.API custom_fields.json). Solvers ignore it; it is carried for provenance.
@@ -824,7 +829,76 @@ class _ConfigValidator:
             self.warn_damage_selection(root)
         if "bedrock_analysis" in root:
             self.validate_bedrock_analysis(root["bedrock_analysis"], root)
+        if "free_compressed" in root:
+            self.validate_free_compressed(root["free_compressed"])
+        if "diagnostic" in root:
+            self.validate_diagnostic(root["diagnostic"])
         return self.issues
+
+    def validate_diagnostic(self, value: object) -> None:
+        path = "diagnostic"
+        settings = self.object(value, path, DIAGNOSTIC_KEYS)
+        if settings is None:
+            return
+        if not isinstance(settings.get("enabled"), bool):
+            self.issue(f"{path}.enabled", "must be a boolean")
+        if not isinstance(settings.get("dry_run"), bool):
+            self.issue(f"{path}.dry_run", "must be a boolean")
+        for key, expected in DIAGNOSTIC_PROFILE_VALUES.items():
+            if settings.get(key) != expected:
+                self.issue(f"{path}.{key}", f"must be {expected!r}")
+        if settings.get("continuation_profile") not in CONTINUATION_PROFILES:
+            self.issue(
+                f"{path}.continuation_profile",
+                f"must be one of {CONTINUATION_PROFILES!r}",
+            )
+
+    def validate_free_compressed(self, value: object) -> None:
+        path = "free_compressed"
+        settings = self.object(
+            value, path,
+            {"enabled", "contact", "seat", "water", "gravity_steps", "water_steps",
+             "relative_tolerance"},
+            optional={"mode", "chainage_spacing_m", "lift_height_m"},
+        )
+        if settings is None:
+            return
+        if not isinstance(settings["enabled"], bool):
+            self.issue(f"{path}.enabled", "must be a boolean")
+        mode = settings.get("mode", "tetrahedra")
+        if mode not in ("macroblocks", "tetrahedra"):
+            self.issue(f"{path}.mode", "must be 'macroblocks' or 'tetrahedra'")
+        for name in ("chainage_spacing_m", "lift_height_m"):
+            value = settings.get(name)
+            if mode == "macroblocks" and (isinstance(value, bool)
+                    or not isinstance(value, (int, float)) or not math.isfinite(value)
+                    or value <= 0.0):
+                self.issue(f"{path}.{name}", "must be finite and positive for macroblocks")
+        contact = self.object(
+            settings["contact"], f"{path}.contact", {"friction"}, optional={"coefficient"})
+        if contact is not None:
+            if contact.get("friction") not in ("none", "coulomb"):
+                self.issue(f"{path}.contact.friction", "must be 'none' or 'coulomb'")
+            if contact.get("friction") == "coulomb":
+                coefficient = contact.get("coefficient")
+                if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
+                        or not math.isfinite(coefficient) or not 0.0 < coefficient <= 2.0):
+                    self.issue(f"{path}.contact.coefficient", "must be finite and greater than 0, at most 2")
+            elif "coefficient" in contact:
+                self.issue(f"{path}.contact.coefficient", "is only valid for Coulomb contact")
+        if settings["seat"] not in ("unilateral", "tied"):
+            self.issue(f"{path}.seat", "must be 'unilateral' or 'tied'")
+        water = self.object(settings["water"], f"{path}.water", {"mode"})
+        if water is not None and water.get("mode") != "external_upstream_only":
+            self.issue(f"{path}.water.mode", "must be 'external_upstream_only'")
+        for name, lower, upper in (("gravity_steps", 2, 30), ("water_steps", 2, 100)):
+            value = settings[name]
+            if isinstance(value, bool) or not isinstance(value, int) or not lower <= value <= upper:
+                self.issue(f"{path}.{name}", f"must be an integer from {lower} to {upper}")
+        tolerance = settings["relative_tolerance"]
+        if (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
+                or not math.isfinite(tolerance) or not 1.0e-7 <= tolerance <= 1.0e-2):
+            self.issue(f"{path}.relative_tolerance", "must be a finite value from 1e-7 to 1e-2")
 
     def validate_bedrock_analysis(self, value: object, root: Mapping[str, object]) -> None:
         path = "bedrock_analysis"

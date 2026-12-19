@@ -116,14 +116,54 @@ def export_stress_vtu(sigm, out_path: Path) -> Path:
     return written
 
 
+def displacement_values(field) -> np.ndarray:
+    array = field.getArray()
+    values = np.asarray(array.toNumPyArray(), dtype=np.float64)
+    components = list(array.getInfoOnComponents())
+    if values.shape[1] == 3 and components[:3] == ["DX", "DY", "DZ"]:
+        return values
+    try:
+        columns = [components.index(name) for name in ("DX", "DY", "DZ")]
+    except ValueError as error:
+        raise RuntimeError(f"Contact result displacement components are unavailable: {components}") from error
+    return values[:, columns]
+
+
+def latest_node_iteration(result_path: Path, mesh_name: str, field_name: str) -> tuple[int, int]:
+    iterations = list(ml.GetNodeFieldIterations(str(result_path), mesh_name, field_name))
+    if not iterations:
+        raise RuntimeError(f"Result field {field_name} contains no node iterations")
+    iteration, order = iterations[-1]
+    return int(iteration), int(order)
+
+
 def extract(result_med_path: Path, out_path: Path) -> dict:
     mesh_names = ml.GetMeshNames(str(result_med_path))
     if not mesh_names:
         raise RuntimeError(f"{result_med_path} contains no mesh")
     mesh_name = mesh_names[0]
 
-    depl = ml.ReadFieldNode(str(result_med_path), mesh_name, 0, RESULT_NAME_PREFIX + "DEPL", 1, 1)
-    sigm = ml.ReadFieldNode(str(result_med_path), mesh_name, 0, RESULT_NAME_PREFIX + "SIGM_NOEU", 1, 1)
+    displacement_name = RESULT_NAME_PREFIX + "DEPL"
+    stress_name = RESULT_NAME_PREFIX + "SIGM_NOEU"
+    displacement_iteration = latest_node_iteration(result_med_path, mesh_name, displacement_name)
+    stress_iteration = latest_node_iteration(result_med_path, mesh_name, stress_name)
+    depl = ml.ReadFieldNode(
+        str(result_med_path), mesh_name, 0, displacement_name, *displacement_iteration)
+    sigm = ml.ReadFieldNode(
+        str(result_med_path), mesh_name, 0, stress_name, *stress_iteration)
+    contact_name = RESULT_NAME_PREFIX + "CONT_NOEU"
+    contact = None
+    contact_profile = None
+    if contact_name in ml.GetAllFieldNames(str(result_med_path)):
+        contact_iteration = latest_node_iteration(result_med_path, mesh_name, contact_name)
+        contact_file = ml.MEDFileField1TS.New(
+            str(result_med_path), contact_name, *contact_iteration, True)
+        contact_result = contact_file.getFieldWithProfile(
+            ml.ON_NODES, 0, ml.MEDFileUMesh(str(result_med_path)))
+        if isinstance(contact_result, tuple):
+            contact, contact_profile = contact_result[:2]
+        else:
+            contact = contact_result
     mesh_arrays_path = result_med_path.parent.parent / "three_body_mesh_arrays.npz"
     if mesh_arrays_path.is_file():
         with np.load(mesh_arrays_path) as arrays:
@@ -133,12 +173,12 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
                 np.savez_compressed(
                     mesh_arrays_path.parent / "aster_full_displacement.npz",
                     coordinates_m=full_points,
-                    displacement_m=depl.getArray().toNumPyArray(),
+                    displacement_m=displacement_values(depl),
                     source_node_ids=arrays["source_node_ids"],
                 )
                 np.savez_compressed(
                     result_med_path.parent / "_diagnostic_displacement.npz",
-                    displacement_m=depl.getArray().toNumPyArray(),
+                    displacement_m=displacement_values(depl),
                 )
 
     med_mesh = ml.MEDFileUMesh(str(result_med_path))
@@ -160,7 +200,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
     depl = depl[cell_ids]
     sigm = sigm[cell_ids]
     points = np.array(depl.getMesh().getCoords().toNumPyArray(), dtype=np.float64)
-    displacement = np.array(depl.getArray().toNumPyArray(), dtype=np.float64)
+    displacement = displacement_values(depl)
     sigm_points = np.array(sigm.getMesh().getCoords().toNumPyArray(), dtype=np.float64)
     if not np.array_equal(points, sigm_points) or not np.array_equal(
         depl.getMesh().getNodalConnectivity().toNumPyArray(),
@@ -206,6 +246,24 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
         reporting_scope=scope,
         **extra,
     )
+    if contact is not None:
+        if hasattr(contact, "getArray"):
+            contact_array = contact.getArray()
+            contact_points = np.asarray(contact.getMesh().getCoords().toNumPyArray())
+        else:
+            contact_array = contact
+            full_contact_points = np.asarray(depl.getMesh().getCoords().toNumPyArray())
+            profile = np.asarray(contact_profile.toNumPyArray(), dtype=np.int64).ravel()
+            contact_points = full_contact_points[profile]
+        np.savez_compressed(
+            out_path.parent / "aster_contact_fields.npz",
+            points_m=contact_points,
+            values=np.asarray(contact_array.toNumPyArray()),
+            component_names=np.asarray(contact_array.getInfoOnComponents()),
+            node_indices=np.asarray(contact_profile.toNumPyArray(), dtype=np.int64).ravel()
+                if contact_profile is not None else np.empty(0, dtype=np.int64),
+            source_node_ids=extra.get("source_node_ids", np.empty(0, dtype=np.int64)),
+        )
     return {
         "mesh_name": mesh_name,
         "node_count": int(len(points)),

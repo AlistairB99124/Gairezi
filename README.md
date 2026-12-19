@@ -976,6 +976,12 @@ The supported nonlinear workflow is native Code_Aster. Candidate selection and
 contact preparation are runtime-neutral Python modules under `Aster/`; all
 solver execution uses the installed `Debian12` Code_Aster runtime.
 
+`free_compressed` converts each accepted wall tetrahedron into a separate
+four-node elastic block after the intact baseline. The wall's former internal
+faces and the wall/foundation contour are solved with unilateral Coulomb
+contact and zero tensile adhesion. Gravity is solved first; the configured upstream exterior hydrostatic
+pressure is applied second. Internal opened gaps remain dry.
+
 ## Root dam configuration
 
 [config.json](config.json) supplies the dam properties for the combined Elmer

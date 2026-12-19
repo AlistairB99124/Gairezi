@@ -250,6 +250,23 @@
     "max_tensile_stress": true,
     "cracking_risk": true
   },
+  "free_compressed": {
+    "enabled": true,
+    "mode": "macroblocks",
+    "chainage_spacing_m": 5.0,
+    "lift_height_m": 1000.0,
+    "contact": {
+      "friction": "coulomb",
+      "coefficient": 0.7
+    },
+    "seat": "tied",
+    "water": {
+      "mode": "external_upstream_only"
+    },
+    "gravity_steps": 5,
+    "water_steps": 8,
+    "relative_tolerance": 0.00001
+  },
   "cracking": [],
   "damage_selection": {
     "enabled": true,

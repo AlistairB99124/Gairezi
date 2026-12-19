@@ -131,6 +131,12 @@ def convert(npz_path: Path, med_path: Path) -> None:
                 group = mc.DataArrayInt.New(ids.tolist())
                 group.setName(name)
                 volume_group_arrays.append(group)
+    if "wall_block_tetrahedra" in data:
+        ids = np.asarray(data["wall_block_tetrahedra"], dtype=int)
+        if len(ids):
+            group = mc.DataArrayInt.New(ids.tolist())
+            group.setName("WALL_BLOCKS")
+            volume_group_arrays.append(group)
     if "damaged_cells" in data:
         selected = np.asarray(data["damaged_cells"])
         if (selected.dtype != np.dtype(bool)
@@ -171,6 +177,21 @@ def convert(npz_path: Path, med_path: Path) -> None:
         (mc.NORM_TRI3, data["tri3_rock_bottom"], "ROCK_BOTTOM"),
         (mc.NORM_TRI3, data["tri3_rock_sides"], "ROCK_SIDES"),
     ]
+    for key, group_name in (
+        ("tri3_block_contact_mait", "BLOCK_CONTACT_MAIT"),
+        ("tri3_block_contact_escl", "BLOCK_CONTACT_ESCL"),
+        ("tri3_seat_wall", "SEAT_WALL"),
+        ("tri3_seat_foundation", "SEAT_FOUNDATION"),
+    ):
+        if key in data and len(data[key]):
+            face_blocks.append((mc.NORM_TRI3, data[key], group_name))
+    if "block_contact_zone_count" in data:
+        for zone in range(int(np.asarray(data["block_contact_zone_count"]))):
+            for side in ("mait", "escl"):
+                key = f"tri3_block_contact_{side}_{zone:02d}"
+                if key in data and len(data[key]):
+                    face_blocks.append((
+                        mc.NORM_TRI3, data[key], f"BLOCK_CONTACT_{side.upper()}_{zone:02d}"))
     face_mesh, face_group_arrays = _build_level(MESH_NAME, 2, coords, face_blocks)
 
     poi1_nodes = data["support_nodes"]
@@ -194,7 +215,10 @@ def convert(npz_path: Path, med_path: Path) -> None:
             point_group_arrays.append(group)
 
     spring_pairs = data["seg2_wall_foundation_springs"]
-    spring_mesh, spring_group_arrays = _build_seg2_spring_level(MESH_NAME, coords, spring_pairs)
+    spring_mesh = None
+    spring_group_arrays = []
+    if len(spring_pairs):
+        spring_mesh, spring_group_arrays = _build_seg2_spring_level(MESH_NAME, coords, spring_pairs)
     if compact:
         # The per-element groups already preserve the MED sort permutation.
         sorted_ids = [int(group[0]) for group in spring_group_arrays[1:]]
@@ -211,17 +235,23 @@ def convert(npz_path: Path, med_path: Path) -> None:
     mfu.setName(MESH_NAME)
     mfu.setMeshAtLevel(0, volume_mesh)
     mfu.setMeshAtLevel(-1, face_mesh)
-    mfu.setMeshAtLevel(-2, spring_mesh)
+    if spring_mesh is not None:
+        mfu.setMeshAtLevel(-2, spring_mesh)
     if len(poi1_nodes):
         mfu.setMeshAtLevel(-3, point_mesh)
     mfu.setGroupsAtLevel(0, volume_group_arrays)
     mfu.setGroupsAtLevel(-1, face_group_arrays)
-    mfu.setGroupsAtLevel(-2, spring_group_arrays)
+    if spring_mesh is not None:
+        mfu.setGroupsAtLevel(-2, spring_group_arrays)
     if len(poi1_nodes):
         mfu.setGroupsAtLevel(-3, point_group_arrays)
 
     med_path.parent.mkdir(parents=True, exist_ok=True)
     node_groups = []
+    if "tangent_support_nodes" in data and len(data["tangent_support_nodes"]):
+        group = mc.DataArrayInt.New(data["tangent_support_nodes"].tolist())
+        group.setName("TANGENT_SUPPORT")
+        node_groups.append(group)
     if "fixed_support_nodes" in data and len(data["fixed_support_nodes"]):
         group = mc.DataArrayInt.New(data["fixed_support_nodes"].tolist())
         group.setName("FIXED_SEAT")
@@ -240,7 +270,7 @@ def convert(npz_path: Path, med_path: Path) -> None:
     print(f"WROTE {med_path} ({med_path.stat().st_size} bytes)")
     print("volume groups:", sorted(a.getName() for a in volume_group_arrays))
     print("face groups:", sorted(a.getName() for a in face_group_arrays))
-    print("spring elements:", spring_mesh.getNumberOfCells())
+    print("spring elements:", spring_mesh.getNumberOfCells() if spring_mesh is not None else 0)
     print("level0 cells:", volume_mesh.getNumberOfCells(), "level-1 cells:", face_mesh.getNumberOfCells())
 
 

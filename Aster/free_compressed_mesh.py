@@ -1,0 +1,389 @@
+"""Prepare independent wall tetrahedra and paired contact faces from an accepted mesh."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+
+CONTACT_MAIT = "BLOCK_CONTACT_MAIT"
+CONTACT_ESCL = "BLOCK_CONTACT_ESCL"
+SEAT_WALL = "SEAT_WALL"
+SEAT_FOUNDATION = "SEAT_FOUNDATION"
+_TET_FACES = np.asarray(((1, 2, 3), (0, 2, 3), (0, 1, 3), (0, 1, 2)), dtype=np.int64)
+
+
+class FreeCompressedMeshError(ValueError):
+    """The accepted mesh cannot be converted into a complete free-block topology."""
+
+
+def _source_arrays(source) -> dict:
+    if isinstance(source, dict):
+        return {name: np.asarray(value).copy() for name, value in source.items()}
+    with np.load(source, allow_pickle=False) as data:
+        return {name: data[name].copy() for name in data.files}
+
+
+def _face_map(tetrahedra: np.ndarray, node_count: int) -> dict[tuple[int, int, int], list[int]]:
+    faces: dict[tuple[int, int, int], list[int]] = {}
+    base = node_count + 1
+    for cell, tet in enumerate(tetrahedra):
+        for local in _TET_FACES:
+            ordered = sorted(int(tet[index]) for index in local)
+            key = (ordered[0], ordered[1], ordered[2])
+            code = (key[0] * base + key[1]) * base + key[2]
+            faces.setdefault((ordered[0], ordered[1], ordered[2], code), []).append(cell)
+    return {(key[0], key[1], key[2]): owners for key, owners in faces.items()}
+
+
+def _coordinate_face(nodes: np.ndarray, tri: np.ndarray) -> tuple[tuple[int, int, int], ...]:
+    points = np.round(np.asarray(nodes)[tri], 10)
+    return tuple(sorted(tuple(int(value) for value in np.rint(point / 1.0e-10)) for point in points))
+
+
+def _remap_triangle(triangle, wall_cell: int, source_tetrahedra: np.ndarray,
+                    private_tetrahedra: np.ndarray) -> list[int]:
+    source = source_tetrahedra[wall_cell]
+    positions = {int(node): index for index, node in enumerate(source)}
+    try:
+        return [int(private_tetrahedra[wall_cell, positions[int(node)]]) for node in triangle]
+    except KeyError as error:
+        raise FreeCompressedMeshError(
+            f"Face {list(map(int, triangle))} is not a face of wall tetrahedron {wall_cell}"
+        ) from error
+
+
+def _macroblock_ids(nodes: np.ndarray, tetrahedra: np.ndarray,
+                    chainage_spacing_m: float, lift_height_m: float) -> np.ndarray:
+    centres = np.asarray(nodes)[tetrahedra].mean(axis=1)
+    angles = np.unwrap(np.arctan2(centres[:, 1], centres[:, 0]))
+    radii = np.hypot(centres[:, 0], centres[:, 1])
+    chainage = (angles - angles.min()) * radii.mean()
+    chainage_bin = np.floor((chainage + 1.0e-9) / chainage_spacing_m).astype(np.int64)
+    height_bin = np.floor((centres[:, 2] - centres[:, 2].min() + 1.0e-9)
+                          / lift_height_m).astype(np.int64)
+    keys = np.column_stack((chainage_bin, height_bin))
+    _, inverse = np.unique(keys, axis=0, return_inverse=True)
+    return inverse.astype(np.int64)
+
+
+def prepare_free_compressed(source, settings: dict | None = None) -> tuple[dict, dict]:
+    """Return split arrays and contact topology for free tetra or physical macroblocks."""
+    arrays = _source_arrays(source)
+    required = {
+        "nodes", "tetra4_concrete", "tetra4_bedrock", "concrete_body_ids",
+        "seg2_wall_foundation_springs",
+    }
+    missing = sorted(required.difference(arrays))
+    if missing:
+        raise FreeCompressedMeshError(f"Missing mesh arrays: {', '.join(missing)}")
+
+    nodes = np.asarray(arrays["nodes"], dtype=float)
+    concrete = np.asarray(arrays["tetra4_concrete"], dtype=np.int64)
+    bedrock = np.asarray(arrays["tetra4_bedrock"], dtype=np.int64)
+    body_ids = np.asarray(arrays["concrete_body_ids"], dtype=np.int64)
+    if concrete.ndim != 2 or concrete.shape[1] != 4 or len(body_ids) != len(concrete):
+        raise FreeCompressedMeshError("Concrete tetrahedra/body IDs are inconsistent")
+
+    wall_rows = np.flatnonzero(body_ids == 1)
+    foundation_rows = np.flatnonzero(body_ids == 3)
+    removed_spring_count = len(arrays["seg2_wall_foundation_springs"])
+    if not len(wall_rows) or not len(foundation_rows):
+        raise FreeCompressedMeshError("The free-compressed model requires wall and foundation tetrahedra")
+
+    node_count = len(nodes)
+    source_wall = concrete[wall_rows]
+    settings = settings or {}
+    macroblocks = settings.get("mode", "tetrahedra") == "macroblocks"
+    if macroblocks:
+        chainage_spacing = float(settings.get("chainage_spacing_m", 5.0))
+        lift_height = float(settings.get("lift_height_m", 3.0))
+        if chainage_spacing <= 0.0 or lift_height <= 0.0:
+            raise FreeCompressedMeshError("Macroblock dimensions must be positive")
+        cell_block_ids = _macroblock_ids(nodes, source_wall, chainage_spacing, lift_height)
+    else:
+        cell_block_ids = np.arange(len(wall_rows), dtype=np.int64)
+    block_count = int(cell_block_ids.max()) + 1
+    node_copies: dict[tuple[int, int], int] = {}
+    private_nodes = []
+    next_id = node_count
+    private_wall = np.empty_like(source_wall)
+    for local_cell, (tetrahedron, block_id) in enumerate(zip(source_wall, cell_block_ids)):
+        for local_node, source_node in enumerate(tetrahedron):
+            key = (int(block_id), int(source_node))
+            if key not in node_copies:
+                node_copies[key] = next_id
+                private_nodes.append(nodes[int(source_node)])
+                next_id += 1
+            private_wall[local_cell, local_node] = node_copies[key]
+    private_nodes = np.asarray(private_nodes, dtype=float).reshape(-1, 3)
+    arrays["nodes"] = np.vstack((nodes, private_nodes))
+    new_concrete = concrete.copy()
+    new_concrete[wall_rows] = private_wall
+    arrays["tetra4_concrete"] = new_concrete
+
+    source_node_ids = np.asarray(
+        arrays.get("source_node_ids", np.arange(node_count)), dtype=np.int64
+    )
+    private_source_nodes = np.asarray([key[1] for key, _ in sorted(
+        node_copies.items(), key=lambda item: item[1])], dtype=np.int64)
+    arrays["source_node_ids"] = np.concatenate((
+        source_node_ids, source_node_ids[private_source_nodes]))
+    arrays["block_source_cell"] = wall_rows.copy() if not macroblocks else np.asarray([
+        int(wall_rows[cell_block_ids == block][0]) for block in range(block_count)
+    ])
+    arrays["block_id"] = np.arange(block_count, dtype=np.int64)
+    arrays["tetrahedron_block_id"] = cell_block_ids.copy()
+    arrays["wall_block_tetrahedra"] = wall_rows.copy()
+
+    wall_faces = _face_map(source_wall, node_count)
+    contact_pairs = []
+    contact_mait = []
+    contact_escl = []
+    for source_face, local_owners in sorted(wall_faces.items()):
+        if len(local_owners) != 2:
+            continue
+        left, right = sorted(map(int, local_owners))
+        if cell_block_ids[left] == cell_block_ids[right]:
+            continue
+        mait = _remap_triangle(source_face, left, source_wall, private_wall)
+        escl = _remap_triangle(source_face, right, source_wall, private_wall)
+        contact_mait.append(mait)
+        contact_escl.append(list(reversed(escl)))
+        contact_pairs.append((int(wall_rows[left]), int(wall_rows[right]), *source_face))
+
+    arrays["tri3_block_contact_mait"] = np.asarray(contact_mait, dtype=np.int64).reshape(-1, 3)
+    arrays["tri3_block_contact_escl"] = np.asarray(contact_escl, dtype=np.int64).reshape(-1, 3)
+    arrays["block_contact_pairs"] = np.asarray(contact_pairs, dtype=np.int64).reshape(-1, 5)
+    contact_cells = np.asarray([row[:2] for row in contact_pairs], dtype=np.int64)
+    source_to_local = {int(cell): local for local, cell in enumerate(wall_rows)}
+    contact_blocks = np.asarray([
+        [cell_block_ids[source_to_local[int(first)]],
+         cell_block_ids[source_to_local[int(second)]]]
+        for first, second in contact_cells
+    ], dtype=np.int64)
+    local_adjacency: dict[int, list[int]] = {}
+    for first, second in contact_blocks:
+        local_adjacency.setdefault(int(first), []).append(int(second))
+        local_adjacency.setdefault(int(second), []).append(int(first))
+    colours: dict[int, int] = {}
+    for cell in sorted(local_adjacency, key=lambda value: (-len(local_adjacency[value]), value)):
+        occupied = {colours[neighbour] for neighbour in local_adjacency[cell] if neighbour in colours}
+        colour = 0
+        while colour in occupied:
+            colour += 1
+        colours[cell] = colour
+    zone_ids = np.asarray(
+        [max(colours[int(first)], colours[int(second)]) for first, second in contact_blocks],
+        dtype=np.int64,
+    )
+    active_zone_ids = np.unique(zone_ids)
+    contact_mait = np.asarray(contact_mait, dtype=np.int64).reshape(-1, 3)
+    contact_escl = np.asarray(contact_escl, dtype=np.int64).reshape(-1, 3)
+    for output_zone, slave_colour in enumerate(active_zone_ids):
+        selected = zone_ids == slave_colour
+        master_rows = contact_blocks[selected, 0]
+        slave_rows = contact_blocks[selected, 1]
+        keep_original = np.asarray([
+            colours[int(master)] < colours[int(slave)]
+            for master, slave in zip(master_rows, slave_rows)
+        ])
+        mait = contact_mait[selected].copy()
+        escl = contact_escl[selected].copy()
+        mait[~keep_original], escl[~keep_original] = (
+            escl[~keep_original], mait[~keep_original])
+        arrays[f"tri3_block_contact_mait_{output_zone:02d}"] = mait
+        arrays[f"tri3_block_contact_escl_{output_zone:02d}"] = escl
+    zone_ids = np.searchsorted(active_zone_ids, zone_ids)
+    arrays["block_contact_zone_ids"] = zone_ids
+    arrays["block_contact_zone_count"] = np.asarray(len(active_zone_ids))
+
+    wall_boundary = {
+        face: owners[0] for face, owners in wall_faces.items() if len(owners) == 1
+    }
+    foundation = concrete[foundation_rows]
+    foundation_faces = _face_map(foundation, node_count)
+    foundation_boundary = {
+        _coordinate_face(nodes, np.asarray(face)): owners[0]
+        for face, owners in foundation_faces.items()
+        if len(owners) == 1
+    }
+    seat_wall = []
+    seat_foundation = []
+    seat_pairs = []
+    for source_face, wall_owner in wall_boundary.items():
+        coordinate = _coordinate_face(nodes, np.asarray(source_face))
+        foundation_owner = foundation_boundary.get(coordinate)
+        if foundation_owner is None:
+            continue
+        seat_wall.append(_remap_triangle(source_face, wall_owner, source_wall, private_wall))
+        foundation_face = next(
+            face for face, owners in foundation_faces.items()
+            if len(owners) == 1 and owners[0] == foundation_owner
+            and _coordinate_face(nodes, np.asarray(face)) == coordinate
+        )
+        seat_foundation.append(list(reversed(foundation_face)))
+        seat_pairs.append((int(wall_rows[wall_owner]), int(foundation_rows[foundation_owner]), *source_face))
+
+    source_springs = np.asarray(
+        arrays["seg2_wall_foundation_springs"], dtype=np.int64)
+    source_interface_stiffness = np.asarray(
+        arrays["interface_stiffness_n_per_m"], dtype=float)
+    seat_blocks_by_node: dict[int, set[int]] = {}
+    for face, local_owner in wall_boundary.items():
+        for node in face:
+            seat_blocks_by_node.setdefault(int(node), set()).add(int(cell_block_ids[local_owner]))
+    retained_springs = []
+    retained_stiffness = []
+    retained_parent_rows = []
+    retained_fractions = []
+    for row, (wall_node, foundation_node) in enumerate(source_springs):
+        blocks = sorted(seat_blocks_by_node.get(int(wall_node), ()))
+        for block in blocks:
+            copied = node_copies.get((block, int(wall_node)))
+            if copied is None:
+                continue
+            retained_springs.append((copied, int(foundation_node)))
+            retained_stiffness.append(source_interface_stiffness[row] / len(blocks))
+            retained_parent_rows.append(row)
+            retained_fractions.append(1.0 / len(blocks))
+
+    if len(seat_pairs) == 0:
+        raise FreeCompressedMeshError("No paired wall/foundation seat faces were found")
+    arrays["tri3_seat_wall"] = np.asarray(seat_wall, dtype=np.int64).reshape(-1, 3)
+    arrays["tri3_seat_foundation"] = np.asarray(seat_foundation, dtype=np.int64).reshape(-1, 3)
+    arrays["seat_contact_pairs"] = np.asarray(seat_pairs, dtype=np.int64).reshape(-1, 5)
+    tie_pairs = set()
+    source_points = np.asarray(arrays["nodes"], dtype=float)
+    for master, slave in (
+        (arrays["tri3_block_contact_mait"], arrays["tri3_block_contact_escl"]),
+        (arrays["tri3_seat_wall"], arrays["tri3_seat_foundation"]),
+    ):
+        for mait_face, escl_face in zip(master, slave):
+            for mait_node in mait_face:
+                matches = np.flatnonzero(
+                    np.linalg.norm(source_points[escl_face] - source_points[int(mait_node)], axis=1) <= 1.0e-9
+                )
+                if len(matches) != 1:
+                    raise FreeCompressedMeshError("A contact face has no unique coincident predictor node")
+                pair = tuple(sorted((int(mait_node), int(escl_face[matches[0]]))))
+                if pair[0] != pair[1]:
+                    tie_pairs.add(pair)
+    parent = {}
+
+    def find(node: int) -> int:
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    forest_pairs = set()
+    for first, second in sorted(tie_pairs):
+        first_root, second_root = find(first), find(second)
+        if first_root != second_root:
+            parent[max(first_root, second_root)] = min(first_root, second_root)
+            forest_pairs.add((first, second))
+    arrays["predictor_tie_pairs"] = np.asarray(
+        sorted(forest_pairs), dtype=np.int64).reshape(-1, 2)
+
+    wall_owner_by_face = {
+        face: owners[0] for face, owners in wall_faces.items() if len(owners) == 1
+    }
+    for group in ("tri3_upstream", "tri3_downstream", "tri3_crest"):
+        if group not in arrays:
+            continue
+        remapped = []
+        for row in np.asarray(arrays[group], dtype=np.int64):
+            key = tuple(sorted(map(int, row)))
+            owner = wall_owner_by_face.get(key)
+            if owner is None:
+                remapped.append(list(map(int, row)))
+            else:
+                remapped.append(_remap_triangle(key, owner, source_wall, private_wall))
+        arrays[group] = np.asarray(remapped, dtype=np.int64).reshape(-1, 3)
+
+    tied_seat = settings.get("seat", "unilateral") == "tied"
+    if tied_seat:
+        arrays["seg2_wall_foundation_springs"] = np.asarray(
+            retained_springs, dtype=np.int64).reshape(-1, 2)
+        arrays["interface_stiffness_n_per_m"] = np.asarray(
+            retained_stiffness, dtype=float).reshape(-1, 3)
+        arrays["free_wall_foundation_parent_rows"] = np.asarray(
+            retained_parent_rows, dtype=np.int64)
+        arrays["free_wall_foundation_fractions"] = np.asarray(
+            retained_fractions, dtype=float)
+    else:
+        arrays["seg2_wall_foundation_springs"] = np.empty((0, 2), dtype=np.int64)
+        arrays["interface_stiffness_n_per_m"] = np.empty((0, 3), dtype=float)
+    arrays["free_compressed_contact"] = np.asarray(True)
+
+    expected_private_nodes = len(private_nodes)
+    if len(arrays["block_source_cell"]) != block_count:
+        raise FreeCompressedMeshError("Private-node allocation did not preserve every wall block")
+    if len(contact_mait) != len(contact_escl) or len(seat_wall) != len(seat_foundation):
+        raise FreeCompressedMeshError("Contact side counts do not match")
+
+    contract = {
+        "schema_version": 1,
+        "wall_blocks": block_count,
+        "added_wall_nodes": int(expected_private_nodes),
+        "internal_contact_faces": int(len(contact_mait)),
+        "seat_contact_faces": int(len(seat_wall)),
+        "foundation_tetrahedra": int(len(foundation_rows)),
+        "mode": "macroblocks" if macroblocks else "tetrahedra",
+        "chainage_spacing_m": chainage_spacing if macroblocks else None,
+        "lift_height_m": lift_height if macroblocks else None,
+        "contact_groups": {
+            "block_mait": CONTACT_MAIT,
+            "block_escl": CONTACT_ESCL,
+            "zones": int(arrays["block_contact_zone_count"]),
+            "seat_wall": SEAT_WALL,
+            "seat_foundation": SEAT_FOUNDATION,
+        },
+        "water_group": "UPSTREAM",
+        "friction": "none",
+        "spring_elements_removed": 0 if tied_seat else int(removed_spring_count),
+        "spring_elements_retained": len(retained_springs) if tied_seat else 0,
+        "seat": "tied" if tied_seat else "unilateral",
+        "predictor_tie_pairs": int(len(forest_pairs)),
+    }
+    return arrays, contract
+
+
+def write_free_compressed(source: Path, output_arrays: Path, output_manifest: Path) -> dict:
+    with np.load(source, allow_pickle=False) as data:
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    arrays, contract = prepare_free_compressed(source)
+    output_arrays.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output_arrays, **arrays)
+    manifest = {
+        **contract,
+        "source_arrays": source.name,
+        "source_arrays_sha256": source_hash,
+        "output_arrays": output_arrays.name,
+    }
+    output_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-arrays", type=Path, required=True)
+    parser.add_argument("--output-arrays", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    arguments = parser.parse_args()
+    manifest = write_free_compressed(
+        arguments.source_arrays.resolve(),
+        arguments.output_arrays.resolve(),
+        arguments.manifest.resolve(),
+    )
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
