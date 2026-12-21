@@ -266,18 +266,18 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
             attempt_id=self.attempt_id,
             job_id="job-1",
             launch_intent_id=str(uuid.uuid4()),
-            ownership_token="b" * 32,
+            attempt_ownership_token="b" * 32,
             execution_spec_sha256="a" * 64,
         )
         self.payload = {
-            "schema_version": 2,
+            "schema_version": 3,
             "attempt_id": self.attempt_id,
             "job_id": self.identity.job_id,
             "launch_intent_id": self.identity.launch_intent_id,
             "execution_spec_sha256": (
                 self.identity.execution_spec_sha256
             ),
-            "ownership_token": self.identity.ownership_token,
+            "attempt_ownership_token": self.identity.attempt_ownership_token,
             "operation": "builtin_heartbeat",
             "status_file": self.paths.status_file,
             "log_file": self.paths.log_file,
@@ -294,13 +294,13 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
         generation=1,
     ):
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "attempt_id": self.identity.attempt_id,
             "job_id": self.identity.job_id,
             "launch_intent_id": (
                 self.identity.launch_intent_id
             ),
-            "ownership_token": self.identity.ownership_token,
+            "attempt_ownership_token": self.identity.attempt_ownership_token,
             "execution_spec_sha256": (
                 self.identity.execution_spec_sha256
             ),
@@ -432,7 +432,7 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
                     attempt_id=current_id,
                     job_id=self.identity.job_id,
                     launch_intent_id=self.identity.launch_intent_id,
-                    ownership_token=self.identity.ownership_token,
+                    attempt_ownership_token=self.identity.attempt_ownership_token,
                     execution_spec_sha256=(
                         self.identity.execution_spec_sha256
                     ),
@@ -454,16 +454,21 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
                     Path(paths.request_file).exists())
 
     def test_request_identity_mismatch_rejects_before_claim(self):
-        backend = TemporaryAttemptEvidenceBackend()
-        changed = dict(self.payload)
-        changed["job_id"] = "other-job"
-        with self.assertRaises(AttemptEvidenceError):
-            AttemptEvidenceBootstrap(
-                _backend=backend,
-            ).bootstrap_request(
-                json.dumps(changed), self.identity)
-        self.assertEqual(backend.counter, 0)
-        self.assertFalse(Path(self.paths.root).exists())
+        for key, value in (
+            ("job_id", "other-job"),
+            ("attempt_ownership_token", "d" * 32),
+        ):
+            with self.subTest(key=key):
+                backend = TemporaryAttemptEvidenceBackend()
+                changed = dict(self.payload)
+                changed[key] = value
+                with self.assertRaises(AttemptEvidenceError):
+                    AttemptEvidenceBootstrap(
+                        _backend=backend,
+                    ).bootstrap_request(
+                        json.dumps(changed), self.identity)
+                self.assertEqual(backend.counter, 0)
+                self.assertFalse(Path(self.paths.root).exists())
 
     def test_request_schema_or_operation_mismatch_rejects(self):
         for key, value in (
@@ -530,8 +535,8 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
                     launch_intent_id=(
                         self.identity.launch_intent_id
                     ),
-                    ownership_token=(
-                        self.identity.ownership_token
+                    attempt_ownership_token=(
+                        self.identity.attempt_ownership_token
                     ),
                     execution_spec_sha256=(
                         self.identity.execution_spec_sha256
@@ -568,8 +573,8 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
                     launch_intent_id=(
                         self.identity.launch_intent_id
                     ),
-                    ownership_token=(
-                        self.identity.ownership_token
+                    attempt_ownership_token=(
+                        self.identity.attempt_ownership_token
                     ),
                     execution_spec_sha256=(
                         self.identity.execution_spec_sha256
@@ -686,7 +691,7 @@ class AttemptEvidenceBootstrapTests(unittest.TestCase):
         )
         session.consume_request()
         status = self.status_payload(session)
-        status["ownership_token"] = "d" * 32
+        status["attempt_ownership_token"] = "d" * 32
         with self.assertRaises(AttemptEvidenceError):
             session.publish_status(status)
         self.assertEqual(session.state, "ownership_lost")

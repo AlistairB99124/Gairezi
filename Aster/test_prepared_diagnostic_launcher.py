@@ -13,12 +13,20 @@ from Aster.prepared_diagnostic_launcher import (
     APPROVED_RUNTIME_PROFILE,
     PreparedDiagnosticLauncherUnavailable,
     PreparedDiagnosticProductionLauncher,
+    PreparedDiagnosticWslProcessFactory,
     build_production_launch_plan,
+    build_wsl_supervisor_request,
 )
 from Aster.prepared_diagnostic_worker import (
     PreparedDiagnosticExecutionSpecification,
+    PreparedDiagnosticLaunchContext,
     PreparedDiagnosticProcessIdentity,
     PreparedDiagnosticWorkerError,
+    launch_prepared_diagnostic,
+    specification_sha256,
+)
+from Aster.prepared_diagnostic_wsl_client import (
+    WslSupervisorRequest,
 )
 
 
@@ -105,6 +113,17 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
                     outputs / "pre_mumps_tangent_capture.bin"),
             },
         )
+        self.launch_context = PreparedDiagnosticLaunchContext(
+            job_id=self.specification.job_id,
+            launch_intent_id="f" * 32,
+            attempt_id="e" * 32,
+            capacity_ownership_token="c" * 32,
+            attempt_ownership_token="d" * 32,
+            execution_specification_sha256=(
+                specification_sha256(self.specification)
+            ),
+            requested_at=1.0,
+        )
 
     def test_constructor_is_disconnected_and_has_no_side_effect(self):
         with (
@@ -117,7 +136,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
         run.assert_not_called()
         with self.assertRaises(
                 PreparedDiagnosticLauncherUnavailable):
-            launcher.launch(self.specification)
+            launcher.launch(
+                self.specification, self.launch_context)
 
     def test_valid_specification_builds_inert_job_owned_plan(self):
         plan = build_production_launch_plan(self.specification)
@@ -143,19 +163,131 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
             json.dumps(plan.__dict__),
         )
 
+    def test_wsl_request_mapping_is_deterministic_and_fixed(self):
+        plan = build_production_launch_plan(self.specification)
+        first = build_wsl_supervisor_request(
+            self.specification, plan, self.launch_context)
+        second = build_wsl_supervisor_request(
+            self.specification, plan, self.launch_context)
+        self.assertEqual(first, second)
+        self.assertEqual(first.job_id, self.launch_context.job_id)
+        self.assertEqual(
+            first.attempt_id, self.launch_context.attempt_id)
+        self.assertEqual(
+            first.launch_intent_id,
+            self.launch_context.launch_intent_id,
+        )
+        self.assertEqual(
+            first.attempt_ownership_token,
+            self.launch_context.attempt_ownership_token,
+        )
+        self.assertNotEqual(
+            first.attempt_ownership_token,
+            self.launch_context.capacity_ownership_token,
+        )
+        self.assertNotIn(
+            "capacity_ownership_token",
+            first.to_dict(),
+        )
+        self.assertEqual(
+            first.execution_spec_sha256,
+            self.launch_context.execution_specification_sha256,
+        )
+        self.assertEqual(first.operation, "builtin_heartbeat")
+        self.assertTrue(
+            first.synthetic_root.endswith(
+                self.launch_context.attempt_id))
+
+    def test_wsl_request_mapping_rejects_identity_and_operation_errors(self):
+        plan = build_production_launch_plan(self.specification)
+        invalid_contexts = (
+            replace(
+                self.launch_context, job_id="foreign-job"),
+            replace(
+                self.launch_context,
+                execution_specification_sha256="0" * 64,
+            ),
+            replace(
+                self.launch_context, attempt_id="bad"),
+            replace(
+                self.launch_context, attempt_ownership_token="bad"),
+            replace(
+                self.launch_context, capacity_ownership_token="bad"),
+            replace(
+                self.launch_context,
+                capacity_ownership_token=(
+                    self.launch_context.attempt_ownership_token
+                ),
+            ),
+        )
+        for context in invalid_contexts:
+            with self.subTest(context=context):
+                with self.assertRaises(
+                    PreparedDiagnosticWorkerError):
+                    build_wsl_supervisor_request(
+                        self.specification, plan, context)
+        with self.assertRaises(PreparedDiagnosticWorkerError):
+            build_wsl_supervisor_request(
+                self.specification,
+                plan,
+                self.launch_context,
+                operation="arbitrary",
+            )
+
+    def test_wsl_process_factory_maps_request_without_side_effect(self):
+        process = FakeProcess()
+        client = Mock()
+        client.launch.return_value = process
+        process_factory = PreparedDiagnosticWslProcessFactory(
+            client)
+        plan = build_production_launch_plan(self.specification)
+        returned = process_factory(
+            self.specification,
+            plan,
+            self.launch_context,
+        )
+        self.assertIs(returned, process)
+        client.launch.assert_called_once()
+        request = client.launch.call_args.args[0]
+        self.assertIsInstance(request, WslSupervisorRequest)
+        self.assertEqual(
+            request.attempt_id,
+            self.launch_context.attempt_id,
+        )
+
     def test_factory_is_reached_once_only_after_all_validation(self):
         factory = Mock(return_value=FakeProcess())
         ownership_guard = Mock()
         launcher = PreparedDiagnosticProductionLauncher(
             factory, ownership_guard)
-        process = launcher.launch(self.specification)
+        process = launcher.launch(
+            self.specification, self.launch_context)
         factory.assert_called_once()
         ownership_guard.assert_called_once_with(
-            self.specification)
+            self.specification, self.launch_context)
         self.assertIsInstance(process, FakeProcess)
-        specification, plan = factory.call_args.args
+        specification, plan, launch_context = (
+            factory.call_args.args
+        )
         self.assertEqual(specification, self.specification)
+        self.assertEqual(
+            launch_context, self.launch_context)
         self.assertFalse(plan.executable)
+
+    def test_worker_boundary_propagates_launch_context(self):
+        process = FakeProcess()
+        launcher = Mock()
+        launcher.launch.return_value = process
+        returned = launch_prepared_diagnostic(
+            self.specification,
+            self.launch_context,
+            launcher,
+        )
+        self.assertIs(returned, process)
+        launcher.launch.assert_called_once_with(
+            self.specification,
+            self.launch_context,
+        )
 
     def test_invalid_specification_prevents_factory_creation(self):
         invalid_specs = (
@@ -194,7 +326,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
                 launcher = PreparedDiagnosticProductionLauncher(
                     factory, ownership_guard)
                 with self.assertRaises(PreparedDiagnosticWorkerError):
-                    launcher.launch(invalid)
+                    launcher.launch(
+                        invalid, self.launch_context)
                 factory.assert_not_called()
                 ownership_guard.assert_not_called()
 
@@ -235,7 +368,10 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
                                 PreparedDiagnosticWorkerError):
                             PreparedDiagnosticProductionLauncher(
                                 factory, ownership_guard
-                            ).launch(specification)
+                            ).launch(
+                                specification,
+                                self.launch_context,
+                            )
                     factory.assert_not_called()
                     ownership_guard.assert_not_called()
                 finally:
@@ -252,7 +388,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
         ownership_guard = Mock()
         with self.assertRaises(PreparedDiagnosticWorkerError):
             PreparedDiagnosticProductionLauncher(
-                factory, ownership_guard).launch(escaped)
+                factory, ownership_guard).launch(
+                    escaped, self.launch_context)
         factory.assert_not_called()
         ownership_guard.assert_not_called()
 
@@ -266,7 +403,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
                 "Aster.run_case.run_wsl_solver"
             ) as run_wsl_solver,
         ):
-            launcher.launch(self.specification)
+            launcher.launch(
+                self.specification, self.launch_context)
         popen.assert_not_called()
         subprocess_run.assert_not_called()
         run_wsl_solver.assert_not_called()
@@ -279,7 +417,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
         process = FakeProcess()
         factory = Mock(return_value=process)
         returned = PreparedDiagnosticProductionLauncher(
-            factory, Mock()).launch(self.specification)
+            factory, Mock()).launch(
+                self.specification, self.launch_context)
         self.assertIs(returned, process)
         self.assertTrue(returned.identity.synthetic)
         self.assertEqual(
@@ -293,7 +432,8 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
         factory = Mock(side_effect=RuntimeError("adapter unavailable"))
         with self.assertRaises(RuntimeError):
             PreparedDiagnosticProductionLauncher(
-                factory, Mock()).launch(self.specification)
+                factory, Mock()).launch(
+                    self.specification, self.launch_context)
         factory.assert_called_once()
 
     def test_foreign_ownership_rejects_before_factory(self):
@@ -304,9 +444,10 @@ class PreparedDiagnosticLauncherTests(unittest.TestCase):
         launcher = PreparedDiagnosticProductionLauncher(
             factory, ownership_guard)
         with self.assertRaises(PreparedDiagnosticWorkerError):
-            launcher.launch(self.specification)
+            launcher.launch(
+                self.specification, self.launch_context)
         ownership_guard.assert_called_once_with(
-            self.specification)
+            self.specification, self.launch_context)
         factory.assert_not_called()
 
 

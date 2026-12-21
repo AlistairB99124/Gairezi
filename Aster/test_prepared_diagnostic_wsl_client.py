@@ -57,6 +57,8 @@ class FakeRawProcess:
         self.windows_identity = windows_identity
         self.communication_error = communication_error
         self.communicate_calls = 0
+        self.communicate_inputs = []
+        self.stdin_closed = False
         self.terminate_calls = 0
         self.kill_calls = 0
         self.communicate_entered = threading.Event()
@@ -71,9 +73,11 @@ class FakeRawProcess:
         identity = self.windows_identity or {}
         return identity.get("pid", 9000)
 
-    def communicate(self, *, timeout):
+    def communicate(self, *, input=None, timeout):
         with self.communicate_lock:
             self.communicate_calls += 1
+            self.communicate_inputs.append(input)
+            self.stdin_closed = input is not None
         self.communicate_entered.set()
         if not self.release_communicate.wait(5):
             raise AssertionError(
@@ -100,7 +104,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             job_id="synthetic-job",
             launch_intent_id=str(uuid.uuid4()),
             execution_spec_sha256="a" * 64,
-            ownership_token="b" * 32,
+            attempt_ownership_token="b" * 32,
             operation="builtin_heartbeat",
             status_file=paths.status_file,
             log_file=paths.log_file,
@@ -120,7 +124,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
                 "verification": "observed_complete",
             },
             "verification": "observed_complete",
-            "supervisor_record_token": self.request.ownership_token,
+            "supervisor_record_token": self.request.attempt_ownership_token,
         }
         self.child = {
             "pid": 1002,
@@ -154,8 +158,8 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
                 launch_intent_id=(
                     self.request.launch_intent_id
                 ),
-                ownership_token=(
-                    self.request.ownership_token
+                attempt_ownership_token=(
+                    self.request.attempt_ownership_token
                 ),
                 execution_spec_sha256=(
                     self.request.execution_spec_sha256
@@ -185,7 +189,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             "attempt_id": self.attempt_id,
             "job_id": self.request.job_id,
             "launch_intent_id": self.request.launch_intent_id,
-            "ownership_token": self.request.ownership_token,
+            "attempt_ownership_token": self.request.attempt_ownership_token,
             "execution_spec_sha256": (
                 self.request.execution_spec_sha256
             ),
@@ -213,7 +217,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             "attempt_id": self.attempt_id,
             "job_id": self.request.job_id,
             "launch_intent_id": self.request.launch_intent_id,
-            "ownership_token": self.request.ownership_token,
+            "attempt_ownership_token": self.request.attempt_ownership_token,
             "execution_spec_sha256": (
                 self.request.execution_spec_sha256
             ),
@@ -238,6 +242,39 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             "detail": {},
         }
 
+    def ownership_event(self):
+        acknowledgement = self.ownership_acknowledgement
+        return json.dumps({
+            "schema_version": SUPERVISOR_SCHEMA_VERSION,
+            "attempt_id": acknowledgement.attempt_id,
+            "job_id": acknowledgement.job_id,
+            "launch_intent_id": (
+                acknowledgement.launch_intent_id
+            ),
+            "attempt_ownership_token": acknowledgement.attempt_ownership_token,
+            "execution_spec_sha256": (
+                acknowledgement.execution_spec_sha256
+            ),
+            "ownership_session_id": (
+                acknowledgement.ownership_session_id
+            ),
+            "request_sha256": acknowledgement.request_sha256,
+            "request_size": acknowledgement.request_size,
+            "request_device": acknowledgement.request_device,
+            "request_inode": acknowledgement.request_inode,
+            "directory_device": (
+                acknowledgement.directory_device
+            ),
+            "directory_inode": acknowledgement.directory_inode,
+            "state": acknowledgement.state,
+            "event": "ownership_established",
+            "generation": 0,
+            "timestamp": 0.0,
+            "supervisor_identity": None,
+            "child_identity": None,
+            "detail": {},
+        })
+
     def complete_events(self):
         specifications = (
             ("supervisor_record_created", self.supervisor, None),
@@ -249,7 +286,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             ("supervisor_exiting", self.supervisor, self.child),
             ("exited", self.supervisor, self.child),
         )
-        return [
+        return [self.ownership_event(), *[
             self.event(
                 name,
                 generation,
@@ -258,7 +295,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             )
             for generation, (name, supervisor, child)
             in enumerate(specifications, start=1)
-        ]
+        ]]
 
     def wrapped_process(
         self,
@@ -305,8 +342,11 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             self.request,
             self.configuration,
             raw,
-            ownership_acknowledgement=(
-                self.ownership_acknowledgement
+            stdin_transport_json=(
+                build_wsl_launch_specification(
+                    self.request,
+                    self.configuration,
+                ).stdin_transport_json
             ),
             status_reader=reader,
             wait_timeout_s=45.0,
@@ -328,20 +368,16 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             launch.arguments,
         )
         self.assertNotIn("/bin/sh", launch.arguments)
-        request = json.loads(launch.request_file_json)
+        request = json.loads(launch.stdin_transport_json)
         self.assertEqual(request["operation"], "builtin_heartbeat")
         self.assertEqual(
             launch.request_sha256,
             hashlib.sha256(
-            launch.request_file_json.encode("utf-8")
+            launch.stdin_transport_json.encode("utf-8")
             ).hexdigest(),
         )
-        self.assertEqual(
-            launch.request_file,
-            attempt_evidence_paths(
-                self.attempt_id).request_file,
-        )
-        self.assertIn(launch.request_file, launch.arguments)
+        self.assertNotIn("--request-file", launch.arguments)
+        self.assertNotIn("--synthetic-root", launch.arguments)
 
     def test_arbitrary_operation_and_request_fields_are_rejected(self):
         with self.assertRaises(WslClientError):
@@ -399,7 +435,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             replace(self.request, attempt_id="not-an-attempt"),
             replace(
                 self.request,
-                attempt_id=self.request.ownership_token,
+                attempt_id=self.request.attempt_ownership_token,
             ),
             replace(
                 self.request,
@@ -663,6 +699,12 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
         contract = client.process_contract(self.request)
         factory.assert_not_called()
         self.assertFalse(contract["factory_invoked"])
+        self.assertEqual(contract["stdin"], "PIPE")
+        self.assertEqual(
+            contract["stdin_transport_json"],
+            client.build_launch(
+                self.request).stdin_transport_json,
+        )
 
     def test_missing_acknowledgement_is_ambiguous_not_identity(self):
         client = PreparedDiagnosticWslClient(
@@ -772,6 +814,16 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             self.attempt_id,
         )
         self.assertEqual(raw.communicate_calls, 1)
+        self.assertEqual(
+            raw.communicate_inputs,
+            [
+                build_wsl_launch_specification(
+                    self.request,
+                    self.configuration,
+                ).stdin_transport_json
+            ],
+        )
+        self.assertTrue(raw.stdin_closed)
         factory.assert_not_called()
 
     def test_wrapper_accepts_acknowledgement_through_child_completion(self):
@@ -791,26 +843,49 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
         self.assertFalse(outcome.cancelled)
         self.assertEqual(outcome.exit_code, 0)
 
+    def test_missing_ownership_acknowledgement_is_ambiguous(self):
+        events = self.complete_events()[1:]
+        process, _, factory = self.wrapped_process(events=events)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        factory.assert_not_called()
+
+    def test_duplicate_ownership_acknowledgement_is_ambiguous(self):
+        events = self.complete_events()
+        events.insert(1, events[0])
+        process, _, factory = self.wrapped_process(events=events)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        factory.assert_not_called()
+
+    def test_malformed_ownership_acknowledgement_is_ambiguous(self):
+        events = self.complete_events()
+        events[0] = "{not-json"
+        process, _, factory = self.wrapped_process(events=events)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        factory.assert_not_called()
+
     def test_supervisor_exit_without_child_exit_is_ambiguous(self):
         events = self.complete_events()
-        del events[5]
+        del events[6]
         process, _, _ = self.wrapped_process(events=events)
         outcome = process.wait()
         self.assertTrue(outcome.ambiguous)
 
     def test_missing_supervisor_identity_is_ambiguous(self):
         events = self.complete_events()
-        missing = json.loads(events[0])
+        missing = json.loads(events[1])
         missing["supervisor_identity"] = None
-        events[0] = json.dumps(missing)
+        events[1] = json.dumps(missing)
         process, _, _ = self.wrapped_process(events=events)
         self.assertTrue(process.wait().ambiguous)
 
     def test_missing_child_identity_is_ambiguous(self):
         events = self.complete_events()
-        missing = json.loads(events[3])
+        missing = json.loads(events[4])
         missing["child_identity"] = None
-        events[3] = json.dumps(missing)
+        events[4] = json.dumps(missing)
         process, _, _ = self.wrapped_process(events=events)
         self.assertTrue(process.wait().ambiguous)
 
@@ -851,25 +926,25 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
     def test_wrapper_rejects_token_mismatch_as_ambiguous(self):
         events = self.complete_events()
         mismatch = json.loads(events[0])
-        mismatch["ownership_token"] = "d" * 32
+        mismatch["attempt_ownership_token"] = "d" * 32
         events[0] = json.dumps(mismatch)
         process, _, _ = self.wrapped_process(events=events)
         self.assertTrue(process.wait().ambiguous)
 
     def test_wrapper_rejects_duplicate_generation_as_ambiguous(self):
         events = self.complete_events()
-        duplicate = json.loads(events[4])
+        duplicate = json.loads(events[5])
         duplicate["generation"] = 4
-        events[4] = json.dumps(duplicate)
+        events[5] = json.dumps(duplicate)
         process, _, _ = self.wrapped_process(events=events)
         self.assertTrue(process.wait().ambiguous)
 
     def test_wrapper_rejects_out_of_order_events_as_ambiguous(self):
         events = self.complete_events()
-        heartbeat = json.loads(events[4])
-        child_created = json.loads(events[3])
-        events[3] = json.dumps(heartbeat)
-        events[4] = json.dumps(child_created)
+        heartbeat = json.loads(events[5])
+        child_created = json.loads(events[4])
+        events[4] = json.dumps(heartbeat)
+        events[5] = json.dumps(child_created)
         process, _, _ = self.wrapped_process(events=events)
         self.assertTrue(process.wait().ambiguous)
 
@@ -929,52 +1004,19 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             status_reader=lambda path: None,
         )
         with self.assertRaises(WslClientError):
-            client.launch(
-                self.request,
-                ownership_acknowledgement=(
-                    self.ownership_acknowledgement
-                ),
-            )
-
-    def test_owned_launch_plan_validates_acknowledgement_without_factory(self):
-        factory = Mock()
-        client = PreparedDiagnosticWslClient(
-            self.configuration,
-            process_factory=factory,
-        )
-        plan = client.plan_owned_launch(
-            self.request,
-            self.ownership_acknowledgement,
-        )
-        self.assertEqual(
-            plan.ownership_acknowledgement,
-            self.ownership_acknowledgement,
-        )
-        self.assertFalse(plan.launch.shell)
-        factory.assert_not_called()
-
-    def test_launch_without_ownership_acknowledgement_is_rejected(self):
-        factory = Mock()
-        client = PreparedDiagnosticWslClient(
-            self.configuration,
-            process_factory=factory,
-        )
-        with self.assertRaises(WslClientError):
             client.launch(self.request)
-        factory.assert_not_called()
 
-    def test_owned_launch_plan_rejects_mismatched_acknowledgement(self):
+    def test_owned_launch_plan_contains_stdin_without_factory(self):
+        factory = Mock()
         client = PreparedDiagnosticWslClient(
             self.configuration,
-            process_factory=Mock(),
+            process_factory=factory,
         )
-        mismatched = replace(
-            self.ownership_acknowledgement,
-            attempt_id="d" * 32,
-        )
-        with self.assertRaises(WslClientError):
-            client.plan_owned_launch(
-                self.request, mismatched)
+        plan = client.plan_owned_launch(self.request)
+        self.assertFalse(plan.launch.shell)
+        self.assertTrue(
+            plan.launch.stdin_transport_json)
+        factory.assert_not_called()
 
     def test_repeated_wait_uses_one_communicate_and_no_factory(self):
         process, raw, factory = self.wrapped_process()
@@ -993,12 +1035,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
         invalid = replace(
             self.request, operation="arbitrary")
         with self.assertRaises(WslClientError):
-            client.launch(
-                invalid,
-                ownership_acknowledgement=(
-                    self.ownership_acknowledgement
-                ),
-            )
+            client.launch(invalid)
         factory.assert_not_called()
 
     def test_two_concurrent_waits_share_one_result_and_communicate(self):
@@ -1150,7 +1187,7 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
 
     def test_mismatched_linux_boot_ids_are_ambiguous(self):
         events = self.complete_events()
-        for index in range(3, len(events)):
+        for index in range(4, len(events)):
             payload = json.loads(events[index])
             payload["child_identity"] = {
                 **payload["child_identity"],

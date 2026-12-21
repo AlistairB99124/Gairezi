@@ -52,10 +52,22 @@ class PreparedDiagnosticExecutionSpecification:
 
 
 @dataclass(frozen=True)
+class PreparedDiagnosticLaunchContext:
+    job_id: str
+    launch_intent_id: str
+    attempt_id: str
+    capacity_ownership_token: str
+    attempt_ownership_token: str
+    execution_specification_sha256: str
+    requested_at: float
+
+
+@dataclass(frozen=True)
 class PreparedDiagnosticProcessIdentity:
     synthetic_id: str
     launcher: str
     attempt_id: str | None = None
+    attempt_ownership_token: str | None = None
     synthetic: bool = True
     identity_source: str = "synthetic"
     verification_status: str = "synthetic_unverified"
@@ -100,6 +112,7 @@ class PreparedDiagnosticProcessLauncher(Protocol):
     def launch(
         self,
         specification: PreparedDiagnosticExecutionSpecification,
+        launch_context: PreparedDiagnosticLaunchContext,
     ) -> PreparedDiagnosticProcess:
         ...
 
@@ -431,13 +444,14 @@ def prepare_execution_specification(
 
 def launch_prepared_diagnostic(
     specification: PreparedDiagnosticExecutionSpecification,
+    launch_context: PreparedDiagnosticLaunchContext,
     launcher: PreparedDiagnosticProcessLauncher,
 ) -> PreparedDiagnosticProcess:
     if launcher is None:
         raise PreparedDiagnosticWorkerError(
             "Prepared diagnostic launcher is unavailable")
     try:
-        return launcher.launch(specification)
+        return launcher.launch(specification, launch_context)
     except Exception as error:
         raise PreparedDiagnosticWorkerError(
             f"Prepared diagnostic mock launch failed: {error}") from error

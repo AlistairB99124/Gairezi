@@ -3,12 +3,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Callable, Protocol
 
 from Aster.prepared_diagnostic_worker import (
     PreparedDiagnosticExecutionSpecification,
+    PreparedDiagnosticLaunchContext,
     PreparedDiagnosticProcess,
     PreparedDiagnosticWorkerError,
+)
+from Aster.prepared_diagnostic_wsl_client import (
+    OPERATION_HEARTBEAT,
+    PreparedDiagnosticWslClient,
+    WslClientError,
+    WslSupervisorRequest,
+)
+from Aster.prepared_diagnostic_evidence import (
+    AttemptEvidenceError,
+    attempt_evidence_paths,
 )
 
 
@@ -47,6 +59,7 @@ class PreparedDiagnosticProcessFactory(Protocol):
         self,
         specification: PreparedDiagnosticExecutionSpecification,
         plan: "PreparedDiagnosticLaunchPlan",
+        launch_context: PreparedDiagnosticLaunchContext,
     ) -> PreparedDiagnosticProcess:
         ...
 
@@ -212,6 +225,85 @@ def build_production_launch_plan(
     )
 
 
+def build_wsl_supervisor_request(
+    specification: PreparedDiagnosticExecutionSpecification,
+    plan: PreparedDiagnosticLaunchPlan,
+    launch_context: PreparedDiagnosticLaunchContext,
+    *,
+    operation: str = OPERATION_HEARTBEAT,
+) -> WslSupervisorRequest:
+    if operation != OPERATION_HEARTBEAT:
+        raise PreparedDiagnosticWorkerError(
+            "Supervisor operation is not supported")
+    token_pattern = r"[0-9a-f]{32}"
+    if (
+        specification.job_id != plan.job_id
+        or launch_context.job_id != plan.job_id
+        or plan.specification_sha256
+        != launch_context.execution_specification_sha256
+        or launch_context.requested_at <= 0
+        or not re.fullmatch(
+            token_pattern,
+            launch_context.capacity_ownership_token,
+        )
+        or not re.fullmatch(
+            token_pattern,
+            launch_context.attempt_ownership_token,
+        )
+        or launch_context.capacity_ownership_token
+        == launch_context.attempt_ownership_token
+    ):
+        raise PreparedDiagnosticWorkerError(
+            "Prepared launch identities do not match")
+    try:
+        paths = attempt_evidence_paths(
+            launch_context.attempt_id)
+        request = WslSupervisorRequest(
+            schema_version=3,
+            attempt_id=launch_context.attempt_id,
+            job_id=launch_context.job_id,
+            launch_intent_id=(
+                launch_context.launch_intent_id
+            ),
+            execution_spec_sha256=(
+                launch_context.execution_specification_sha256
+            ),
+            attempt_ownership_token=launch_context.attempt_ownership_token,
+            operation=operation,
+            status_file=paths.status_file,
+            log_file=paths.log_file,
+            requested_at=launch_context.requested_at,
+            synthetic_root=paths.root,
+        )
+        return request.validate()
+    except (
+        ValueError,
+        WslClientError,
+        AttemptEvidenceError,
+    ) as error:
+        raise PreparedDiagnosticWorkerError(
+            f"WSL request mapping is invalid: {error}"
+        ) from error
+
+
+class PreparedDiagnosticWslProcessFactory:
+    def __init__(
+        self,
+        wsl_client: PreparedDiagnosticWslClient,
+    ) -> None:
+        self._wsl_client = wsl_client
+
+    def __call__(
+        self,
+        specification: PreparedDiagnosticExecutionSpecification,
+        plan: PreparedDiagnosticLaunchPlan,
+        launch_context: PreparedDiagnosticLaunchContext,
+    ) -> PreparedDiagnosticProcess:
+        request = build_wsl_supervisor_request(
+            specification, plan, launch_context)
+        return self._wsl_client.launch(request)
+
+
 class PreparedDiagnosticProductionLauncher:
     """Validated but disconnected production launch boundary."""
 
@@ -221,11 +313,15 @@ class PreparedDiagnosticProductionLauncher:
             [
                 PreparedDiagnosticExecutionSpecification,
                 PreparedDiagnosticLaunchPlan,
+                PreparedDiagnosticLaunchContext,
             ],
             PreparedDiagnosticProcess,
         ] | None = None,
         ownership_guard: Callable[
-            [PreparedDiagnosticExecutionSpecification],
+            [
+                PreparedDiagnosticExecutionSpecification,
+                PreparedDiagnosticLaunchContext,
+            ],
             None,
         ] | None = None,
     ) -> None:
@@ -242,6 +338,7 @@ class PreparedDiagnosticProductionLauncher:
     def launch(
         self,
         specification: PreparedDiagnosticExecutionSpecification,
+        launch_context: PreparedDiagnosticLaunchContext,
     ) -> PreparedDiagnosticProcess:
         plan = build_production_launch_plan(specification)
         if (
@@ -250,8 +347,10 @@ class PreparedDiagnosticProductionLauncher:
         ):
             raise PreparedDiagnosticLauncherUnavailable(
                 "Prepared diagnostic production launcher is disconnected")
-        self._ownership_guard(specification)
-        process = self._process_factory(specification, plan)
+        self._ownership_guard(
+            specification, launch_context)
+        process = self._process_factory(
+            specification, plan, launch_context)
         if process is None:
             raise PreparedDiagnosticWorkerError(
                 "Production process factory returned no process")

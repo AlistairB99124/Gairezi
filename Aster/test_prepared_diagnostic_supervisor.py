@@ -4,17 +4,20 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import Mock, patch
 import uuid
 
 from Aster.prepared_diagnostic_supervisor import (
     OPERATION_HEARTBEAT,
+    _emit_ownership_acknowledgement,
     _append_log,
     SUPERVISOR_SCHEMA_VERSION,
     PreparedDiagnosticSupervisor,
     SupervisorError,
     main,
     parse_request,
+    prepare_owned_supervisor,
 )
 from Aster.prepared_diagnostic_evidence import (
     AttemptEvidenceBootstrap,
@@ -48,7 +51,7 @@ class PreparedDiagnosticSupervisorTests(unittest.TestCase):
             "job_id": "synthetic-job",
             "launch_intent_id": str(uuid.uuid4()),
             "execution_spec_sha256": "a" * 64,
-            "ownership_token": "b" * 32,
+            "attempt_ownership_token": "b" * 32,
             "operation": OPERATION_HEARTBEAT,
             "status_file": paths.status_file,
             "log_file": paths.log_file,
@@ -63,8 +66,8 @@ class PreparedDiagnosticSupervisorTests(unittest.TestCase):
             job_id=self.payload["job_id"],
             launch_intent_id=self.payload[
                 "launch_intent_id"],
-            ownership_token=self.payload[
-                "ownership_token"],
+            attempt_ownership_token=self.payload[
+                "attempt_ownership_token"],
             execution_spec_sha256=self.payload[
                 "execution_spec_sha256"],
         )
@@ -83,6 +86,17 @@ class PreparedDiagnosticSupervisorTests(unittest.TestCase):
             payload,
             self.root,
         )
+
+    def payload_for_attempt(self, attempt_id):
+        paths = attempt_evidence_paths(attempt_id)
+        return {
+            **self.payload,
+            "attempt_id": attempt_id,
+            "launch_intent_id": str(uuid.uuid4()),
+            "synthetic_root": paths.root,
+            "status_file": paths.status_file,
+            "log_file": paths.log_file,
+        }
 
     def observe_identity(self, pid: int) -> dict:
         return {
@@ -121,11 +135,11 @@ class PreparedDiagnosticSupervisorTests(unittest.TestCase):
             {**self.payload, "attempt_id": "not-an-attempt"},
             {
                 **self.payload,
-                "attempt_id": self.payload["ownership_token"],
+                "attempt_id": self.payload["attempt_ownership_token"],
             },
             {**self.payload, "launch_intent_id": "not-a-uuid"},
             {**self.payload, "execution_spec_sha256": "bad"},
-            {**self.payload, "ownership_token": "bad"},
+            {**self.payload, "attempt_ownership_token": "bad"},
             {
                 **self.payload,
                 "status_file": str(
@@ -176,6 +190,126 @@ class PreparedDiagnosticSupervisorTests(unittest.TestCase):
         )
         self.assertIsNone(supervisor.child)
         self.assertFalse(self.request.log_file.exists())
+
+    def test_entrypoint_bootstraps_and_passes_exact_session(self):
+        payload = self.payload_for_attempt("d" * 32)
+        backend = TemporaryAttemptEvidenceBackend()
+        constructed = object()
+        supervisor_factory = Mock(return_value=constructed)
+        preparation = prepare_owned_supervisor(
+            payload,
+            bootstrap_factory=lambda: AttemptEvidenceBootstrap(
+                _backend=backend),
+            supervisor_factory=supervisor_factory,
+        )
+        self.assertIs(preparation.supervisor, constructed)
+        self.assertEqual(
+            preparation.ownership_session.identity.attempt_id,
+            payload["attempt_id"],
+        )
+        self.assertEqual(
+            supervisor_factory.call_args.args[0],
+            preparation.ownership_session,
+        )
+        self.assertTrue(
+            Path(
+                preparation.ownership_session.paths.request_file
+            ).is_file()
+        )
+        self.assertEqual(
+            preparation.ownership_session.state,
+            "active",
+        )
+        stdout = io.StringIO()
+        with patch("sys.stdout", stdout):
+            _emit_ownership_acknowledgement(
+                preparation.acknowledgement)
+        emitted = json.loads(stdout.getvalue())
+        self.assertEqual(
+            emitted["event"], "ownership_established")
+        self.assertEqual(emitted["generation"], 0)
+        self.assertEqual(
+            emitted["ownership_session_id"],
+            preparation.ownership_session.ownership_session_id,
+        )
+
+    def test_entrypoint_rejects_invalid_request_before_bootstrap(self):
+        bootstrap_factory = Mock()
+        supervisor_factory = Mock()
+        invalid = {
+            **self.payload_for_attempt("d" * 32),
+            "command": "/bin/sh",
+        }
+        with self.assertRaises(SupervisorError):
+            prepare_owned_supervisor(
+                invalid,
+                bootstrap_factory=bootstrap_factory,
+                supervisor_factory=supervisor_factory,
+            )
+        bootstrap_factory.assert_not_called()
+        supervisor_factory.assert_not_called()
+
+    def test_entrypoint_rejects_invalid_acknowledgement(self):
+        payload = self.payload_for_attempt("d" * 32)
+        backend = TemporaryAttemptEvidenceBackend()
+        result = AttemptEvidenceBootstrap(
+            _backend=backend,
+        ).bootstrap_request(
+            json.dumps(payload),
+            AttemptRequestIdentity(
+                attempt_id=payload["attempt_id"],
+                job_id=payload["job_id"],
+                launch_intent_id=payload[
+                    "launch_intent_id"],
+                attempt_ownership_token=payload[
+                    "attempt_ownership_token"],
+                execution_spec_sha256=payload[
+                    "execution_spec_sha256"],
+            ),
+        )
+        invalid_ack = replace(
+            result.ownership_session.acknowledgement(),
+            attempt_id="e" * 32,
+        )
+        with patch.object(
+            result.ownership_session,
+            "acknowledgement",
+            return_value=invalid_ack,
+        ):
+            bootstrap = Mock()
+            bootstrap.return_value.bootstrap_request.return_value = (
+                result
+            )
+            bootstrap_factory = Mock(
+                return_value=bootstrap.return_value)
+            supervisor_factory = Mock()
+            with self.assertRaises(SupervisorError):
+                prepare_owned_supervisor(
+                    payload,
+                    bootstrap_factory=bootstrap_factory,
+                    supervisor_factory=supervisor_factory,
+                )
+        supervisor_factory.assert_not_called()
+
+    def test_entrypoint_rejects_existing_attempt_before_supervisor(self):
+        payload = self.payload_for_attempt("d" * 32)
+        backend = TemporaryAttemptEvidenceBackend()
+        supervisor_factory = Mock(return_value=object())
+        prepare_owned_supervisor(
+            payload,
+            bootstrap_factory=lambda: AttemptEvidenceBootstrap(
+                _backend=backend),
+            supervisor_factory=supervisor_factory,
+        )
+        second_factory = Mock(return_value=object())
+        with self.assertRaises(AttemptEvidenceError):
+            prepare_owned_supervisor(
+                payload,
+                bootstrap_factory=lambda: AttemptEvidenceBootstrap(
+                    _backend=TemporaryAttemptEvidenceBackend()),
+                supervisor_factory=second_factory,
+            )
+        second_factory.assert_not_called()
 
     def test_second_supervisor_cannot_consume_same_session(self):
         first = self.supervisor()

@@ -17,7 +17,7 @@ ATTEMPT_EVIDENCE_ROOT = "/tmp/lamb-prepared-diagnostics"
 REQUEST_FILENAME = "request.json"
 STATUS_FILENAME = "status.json"
 LOG_FILENAME = "child.log"
-SUPERVISOR_REQUEST_SCHEMA_VERSION = 2
+SUPERVISOR_REQUEST_SCHEMA_VERSION = 3
 PERMITTED_OPERATION = "builtin_heartbeat"
 ATTEMPT_FILENAMES = frozenset({
     REQUEST_FILENAME,
@@ -58,7 +58,7 @@ class AttemptRequestIdentity:
     attempt_id: str
     job_id: str
     launch_intent_id: str
-    ownership_token: str
+    attempt_ownership_token: str
     execution_spec_sha256: str
 
     def __post_init__(self) -> None:
@@ -75,7 +75,7 @@ class AttemptRequestIdentity:
                 "Launch-intent identity is invalid"
             ) from error
         if not re.fullmatch(
-            r"[0-9a-f]{32}", self.ownership_token
+            r"[0-9a-f]{32}", self.attempt_ownership_token
         ):
             raise AttemptEvidenceError(
                 "Ownership token is invalid")
@@ -86,7 +86,7 @@ class AttemptRequestIdentity:
             raise AttemptEvidenceError(
                 "Execution specification hash is invalid")
         if self.attempt_id in {
-            self.ownership_token,
+            self.attempt_ownership_token,
             self.launch_intent_id.replace("-", ""),
             self.job_id.replace("-", ""),
         }:
@@ -131,7 +131,7 @@ class AttemptOwnershipAcknowledgement:
     attempt_id: str
     job_id: str
     launch_intent_id: str
-    ownership_token: str
+    attempt_ownership_token: str
     execution_spec_sha256: str
     request_sha256: str
     request_size: int
@@ -728,6 +728,14 @@ class AttemptOwnershipSession:
     def paths(self) -> AttemptEvidencePaths:
         return self._claim.paths
 
+    @property
+    def directory_device(self) -> int:
+        return self._claim.directory_device
+
+    @property
+    def directory_inode(self) -> int:
+        return self._claim.directory_inode
+
     def _read_verified_request(self) -> dict:
         try:
             self._backend.verify_binding(self._claim)
@@ -789,7 +797,7 @@ class AttemptOwnershipSession:
             "attempt_id",
             "job_id",
             "launch_intent_id",
-            "ownership_token",
+            "attempt_ownership_token",
             "execution_spec_sha256",
             "ownership_session_id",
             "request_device",
@@ -817,7 +825,7 @@ class AttemptOwnershipSession:
             "launch_intent_id": (
                 self.identity.launch_intent_id
             ),
-            "ownership_token": self.identity.ownership_token,
+            "attempt_ownership_token": self.identity.attempt_ownership_token,
             "execution_spec_sha256": (
                 self.identity.execution_spec_sha256
             ),
@@ -867,7 +875,7 @@ class AttemptOwnershipSession:
             "launch_intent_id": (
                 self.identity.launch_intent_id
             ),
-            "ownership_token": self.identity.ownership_token,
+            "attempt_ownership_token": self.identity.attempt_ownership_token,
             "execution_spec_sha256": (
                 self.identity.execution_spec_sha256
             ),
@@ -1001,8 +1009,8 @@ class AttemptOwnershipSession:
             launch_intent_id=(
                 self.identity.launch_intent_id
             ),
-            ownership_token=(
-                self.identity.ownership_token
+            attempt_ownership_token=(
+                self.identity.attempt_ownership_token
             ),
             execution_spec_sha256=(
                 self.identity.execution_spec_sha256
@@ -1081,7 +1089,7 @@ class AttemptEvidenceBootstrap:
             "job_id",
             "launch_intent_id",
             "execution_spec_sha256",
-            "ownership_token",
+            "attempt_ownership_token",
             "operation",
             "status_file",
             "log_file",
@@ -1104,7 +1112,7 @@ class AttemptEvidenceBootstrap:
             "attempt_id": identity.attempt_id,
             "job_id": identity.job_id,
             "launch_intent_id": identity.launch_intent_id,
-            "ownership_token": identity.ownership_token,
+            "attempt_ownership_token": identity.attempt_ownership_token,
             "execution_spec_sha256": (
                 identity.execution_spec_sha256
             ),

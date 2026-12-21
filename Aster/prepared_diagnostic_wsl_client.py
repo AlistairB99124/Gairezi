@@ -44,6 +44,7 @@ OBSERVATION_STATES = (
     "ambiguous",
     "failed",
 )
+OWNERSHIP_EVENT = "ownership_established"
 SUPERVISOR_EVENTS = (
     "supervisor_record_created",
     "launch_acknowledged",
@@ -67,7 +68,7 @@ EVENT_LIFECYCLE_STATE = {
 
 
 def _next_supervisor_event(event: str) -> str | None:
-    if not event:
+    if event in ("", OWNERSHIP_EVENT):
         return SUPERVISOR_EVENTS[0]
     if event == "launch_rejected" or event == "exited":
         return None
@@ -94,7 +95,7 @@ def _hex64(value: object) -> bool:
     )
 
 
-def _ownership_token(value: object) -> bool:
+def _attempt_ownership_token(value: object) -> bool:
     return (
         isinstance(value, str)
         and re.fullmatch(r"[0-9a-f]{32}", value) is not None
@@ -201,7 +202,7 @@ class WslSupervisorRequest:
     job_id: str
     launch_intent_id: str
     execution_spec_sha256: str
-    ownership_token: str
+    attempt_ownership_token: str
     operation: str
     status_file: str
     log_file: str
@@ -216,17 +217,17 @@ class WslSupervisorRequest:
                 "Unsupported supervisor request schema")
         if not isinstance(self.job_id, str) or not self.job_id:
             raise WslClientError("Job ID is invalid")
-        if not _ownership_token(self.attempt_id):
+        if not _attempt_ownership_token(self.attempt_id):
             raise WslClientError("Attempt identity is invalid")
         if not _uuid(self.launch_intent_id):
             raise WslClientError("Launch-intent UUID is invalid")
         if not _hex64(self.execution_spec_sha256):
             raise WslClientError(
                 "Execution-specification hash is invalid")
-        if not _ownership_token(self.ownership_token):
+        if not _attempt_ownership_token(self.attempt_ownership_token):
             raise WslClientError("Ownership token is invalid")
         if (
-            self.attempt_id == self.ownership_token
+            self.attempt_id == self.attempt_ownership_token
             or self.attempt_id
             == self.launch_intent_id.replace("-", "")
             or self.attempt_id == self.job_id.replace("-", "")
@@ -274,7 +275,7 @@ class WslSupervisorRequest:
             "job_id": self.job_id,
             "launch_intent_id": self.launch_intent_id,
             "execution_spec_sha256": self.execution_spec_sha256,
-            "ownership_token": self.ownership_token,
+            "attempt_ownership_token": self.attempt_ownership_token,
             "operation": self.operation,
             "status_file": self.status_file,
             "log_file": self.log_file,
@@ -292,8 +293,7 @@ class WslLaunchSpecification:
     distribution: str
     arguments: tuple[str, ...]
     shell: bool
-    request_file: str
-    request_file_json: str
+    stdin_transport_json: str
     request_sha256: str
     status_file: str
     log_file: str
@@ -304,7 +304,6 @@ class WslLaunchSpecification:
 class WslOwnedLaunchPlan:
     request: WslSupervisorRequest
     launch: WslLaunchSpecification
-    ownership_acknowledgement: AttemptOwnershipAcknowledgement
 
 
 @dataclass(frozen=True)
@@ -313,7 +312,7 @@ class WslSupervisorEvent:
     attempt_id: str
     job_id: str
     launch_intent_id: str
-    ownership_token: str
+    attempt_ownership_token: str
     execution_spec_sha256: str
     ownership_session_id: str
     request_device: int
@@ -332,7 +331,7 @@ class WslSupervisorStatus:
     attempt_id: str
     job_id: str
     launch_intent_id: str
-    ownership_token: str
+    attempt_ownership_token: str
     execution_spec_sha256: str
     ownership_session_id: str
     request_device: int
@@ -377,6 +376,7 @@ class WslProcessFactory(Protocol):
         shell: bool,
         stdout: object,
         stderr: object,
+        stdin: object,
     ) -> object:
         ...
 
@@ -390,9 +390,11 @@ class WslPreparedDiagnosticProcess:
         configuration: WslSupervisorConfiguration,
         raw_process: object,
         *,
+        stdin_transport_json: str,
         ownership_acknowledgement: (
-            AttemptOwnershipAcknowledgement
-        ),
+            AttemptOwnershipAcknowledgement | None
+        ) = None,
+        require_ownership_acknowledgement: bool = False,
         status_reader: Callable[[str], object] | None,
         wait_timeout_s: float,
     ) -> None:
@@ -408,6 +410,7 @@ class WslPreparedDiagnosticProcess:
         self.request = request
         self.configuration = configuration
         self.raw_process = raw_process
+        self.stdin_transport_json = stdin_transport_json
         self.status_reader = status_reader
         self.wait_timeout_s = float(wait_timeout_s)
         self.observer = WslSupervisorObservation(
@@ -417,6 +420,7 @@ class WslPreparedDiagnosticProcess:
             ownership_acknowledgement=(
                 ownership_acknowledgement
             ),
+            require_ownership_acknowledgement=True,
         )
         self.observer.mark_launch_requested()
         self.stdout = ""
@@ -527,6 +531,9 @@ class WslPreparedDiagnosticProcess:
             ),
             launcher="PreparedDiagnosticWslClient",
             attempt_id=self.request.attempt_id,
+            attempt_ownership_token=(
+                self.request.attempt_ownership_token
+            ),
             synthetic=True,
             identity_source=identity_source,
             verification_status=verification,
@@ -607,6 +614,9 @@ class WslPreparedDiagnosticProcess:
         try:
             stdout_value, stderr_value = (
                 self.raw_process.communicate(
+                    input=(
+                        self.stdin_transport_json
+                    ),
                     timeout=self.wait_timeout_s)
             )
             stdout = self._text(stdout_value)
@@ -664,12 +674,22 @@ class WslPreparedDiagnosticProcess:
             event_names: list[str] = []
             for line in self.stdout.splitlines():
                 if line.strip():
+                    event = self.observer.accept_event(line)
                     event_names.append(
-                        self.observer.accept_event(line).event)
+                        OWNERSHIP_EVENT
+                        if isinstance(
+                            event,
+                            AttemptOwnershipAcknowledgement,
+                        )
+                        else event.event
+                    )
             status = self.observer.accept_status(
                 status_payload)
             if (
-                event_names != list(SUPERVISOR_EVENTS)
+                event_names != [
+                    OWNERSHIP_EVENT,
+                    *SUPERVISOR_EVENTS,
+                ]
                 or self.observer.last_generation
                 != len(SUPERVISOR_EVENTS)
             ):
@@ -775,10 +795,6 @@ def build_wsl_launch_specification(
     validated_request = request.validate()
     validated_config = configuration.validate()
     request_json = _request_json(validated_request)
-    request_path = PurePosixPath(
-        attempt_evidence_paths(
-            validated_request.attempt_id
-        ).request_file)
     arguments = (
         "wsl.exe",
         "-d",
@@ -786,17 +802,12 @@ def build_wsl_launch_specification(
         "--exec",
         validated_config.python_executable,
         validated_config.supervisor_script,
-        "--request-file",
-        request_path.as_posix(),
-        "--synthetic-root",
-        validated_request.synthetic_root,
     )
     return WslLaunchSpecification(
         distribution=validated_config.distribution,
         arguments=arguments,
         shell=False,
-        request_file=request_path.as_posix(),
-        request_file_json=request_json,
+        stdin_transport_json=request_json,
         request_sha256=hashlib.sha256(
             request_json.encode("utf-8")).hexdigest(),
         status_file=validated_request.status_file,
@@ -826,8 +837,8 @@ def validate_ownership_acknowledgement(
         or acknowledgement.job_id != request.job_id
         or acknowledgement.launch_intent_id
         != request.launch_intent_id
-        or acknowledgement.ownership_token
-        != request.ownership_token
+        or acknowledgement.attempt_ownership_token
+        != request.attempt_ownership_token
         or acknowledgement.execution_spec_sha256
         != request.execution_spec_sha256
         or acknowledgement.request_sha256
@@ -852,15 +863,11 @@ def validate_ownership_acknowledgement(
 def build_owned_launch_plan(
     request: WslSupervisorRequest,
     configuration: WslSupervisorConfiguration,
-    acknowledgement: AttemptOwnershipAcknowledgement,
 ) -> WslOwnedLaunchPlan:
-    acknowledgement = validate_ownership_acknowledgement(
-        request, acknowledgement)
     return WslOwnedLaunchPlan(
         request=request,
         launch=build_wsl_launch_specification(
             request, configuration),
-        ownership_acknowledgement=acknowledgement,
     )
 
 
@@ -951,7 +958,7 @@ def _validate_identity(
             "child identity does not match its required new session")
     if (
         "supervisor_record_token" in identity
-        and not _ownership_token(identity["supervisor_record_token"])
+        and not _attempt_ownership_token(identity["supervisor_record_token"])
     ):
         raise WslClientError(
             f"{label} record token is invalid")
@@ -978,7 +985,7 @@ def parse_supervisor_event(
         "attempt_id",
         "job_id",
         "launch_intent_id",
-        "ownership_token",
+        "attempt_ownership_token",
         "execution_spec_sha256",
         "ownership_session_id",
         "request_device",
@@ -999,7 +1006,7 @@ def parse_supervisor_event(
         payload["attempt_id"] != request.attempt_id
         or payload["job_id"] != request.job_id
         or payload["launch_intent_id"] != request.launch_intent_id
-        or payload["ownership_token"] != request.ownership_token
+        or payload["attempt_ownership_token"] != request.attempt_ownership_token
         or payload["execution_spec_sha256"]
         != request.execution_spec_sha256
     ):
@@ -1046,7 +1053,7 @@ def parse_supervisor_event(
     if (
         supervisor_identity is not None
         and supervisor_identity.get("supervisor_record_token")
-        != request.ownership_token
+        != request.attempt_ownership_token
     ):
         raise WslClientError(
             "Supervisor record token does not belong to this request")
@@ -1055,7 +1062,7 @@ def parse_supervisor_event(
         attempt_id=payload["attempt_id"],
         job_id=payload["job_id"],
         launch_intent_id=payload["launch_intent_id"],
-        ownership_token=payload["ownership_token"],
+        attempt_ownership_token=payload["attempt_ownership_token"],
         execution_spec_sha256=payload["execution_spec_sha256"],
         ownership_session_id=payload["ownership_session_id"],
         request_device=payload["request_device"],
@@ -1070,6 +1077,77 @@ def parse_supervisor_event(
         ),
         detail=dict(payload["detail"]),
     )
+
+
+def parse_ownership_acknowledgement_event(
+    line: str,
+    *,
+    request: WslSupervisorRequest,
+) -> AttemptOwnershipAcknowledgement:
+    try:
+        payload = json.loads(line)
+    except ValueError as error:
+        raise WslClientError(
+            f"Malformed ownership acknowledgement: {error}"
+        ) from error
+    required = {
+        "schema_version",
+        "attempt_id",
+        "job_id",
+        "launch_intent_id",
+        "attempt_ownership_token",
+        "execution_spec_sha256",
+        "ownership_session_id",
+        "request_sha256",
+        "request_size",
+        "request_device",
+        "request_inode",
+        "directory_device",
+        "directory_inode",
+        "state",
+        "event",
+        "generation",
+        "timestamp",
+        "supervisor_identity",
+        "child_identity",
+        "detail",
+    }
+    if not isinstance(payload, dict) or set(payload) != required:
+        raise WslClientError(
+            "Ownership acknowledgement fields changed")
+    if (
+        payload["schema_version"] != SUPERVISOR_SCHEMA_VERSION
+        or payload["event"] != OWNERSHIP_EVENT
+        or payload["generation"] != 0
+        or payload["supervisor_identity"] is not None
+        or payload["child_identity"] is not None
+        or not isinstance(payload["detail"], dict)
+    ):
+        raise WslClientError(
+            "Ownership acknowledgement event is invalid")
+    if not isinstance(payload["timestamp"], (int, float)):
+        raise WslClientError(
+            "Ownership acknowledgement timestamp is invalid")
+    acknowledgement = AttemptOwnershipAcknowledgement(
+        schema_version=1,
+        attempt_id=payload["attempt_id"],
+        job_id=payload["job_id"],
+        launch_intent_id=payload["launch_intent_id"],
+        attempt_ownership_token=payload["attempt_ownership_token"],
+        execution_spec_sha256=payload[
+            "execution_spec_sha256"],
+        request_sha256=payload["request_sha256"],
+        request_size=payload["request_size"],
+        request_device=payload["request_device"],
+        request_inode=payload["request_inode"],
+        directory_device=payload["directory_device"],
+        directory_inode=payload["directory_inode"],
+        ownership_session_id=payload[
+            "ownership_session_id"],
+        state=payload["state"],
+    )
+    return validate_ownership_acknowledgement(
+        request, acknowledgement)
 
 
 def parse_supervisor_status(
@@ -1087,7 +1165,7 @@ def parse_supervisor_status(
         "attempt_id",
         "job_id",
         "launch_intent_id",
-        "ownership_token",
+        "attempt_ownership_token",
         "execution_spec_sha256",
         "ownership_session_id",
         "request_device",
@@ -1110,7 +1188,7 @@ def parse_supervisor_status(
         payload["attempt_id"] != request.attempt_id
         or payload["job_id"] != request.job_id
         or payload["launch_intent_id"] != request.launch_intent_id
-        or payload["ownership_token"] != request.ownership_token
+        or payload["attempt_ownership_token"] != request.attempt_ownership_token
         or payload["execution_spec_sha256"]
         != request.execution_spec_sha256
     ):
@@ -1183,7 +1261,7 @@ def parse_supervisor_status(
     if (
         supervisor_identity is not None
         and supervisor_identity.get("supervisor_record_token")
-        != request.ownership_token
+        != request.attempt_ownership_token
     ):
         raise WslClientError(
             "Supervisor record token does not belong to this request")
@@ -1192,7 +1270,7 @@ def parse_supervisor_status(
         attempt_id=payload["attempt_id"],
         job_id=payload["job_id"],
         launch_intent_id=payload["launch_intent_id"],
-        ownership_token=payload["ownership_token"],
+        attempt_ownership_token=payload["attempt_ownership_token"],
         execution_spec_sha256=payload["execution_spec_sha256"],
         ownership_session_id=payload["ownership_session_id"],
         request_device=payload["request_device"],
@@ -1224,6 +1302,7 @@ class WslSupervisorObservation:
         ownership_acknowledgement: (
             AttemptOwnershipAcknowledgement | None
         ) = None,
+        require_ownership_acknowledgement: bool = False,
     ) -> None:
         request.validate()
         configuration.validate()
@@ -1253,6 +1332,9 @@ class WslSupervisorObservation:
                 request, ownership_acknowledgement)
             if ownership_acknowledgement is not None
             else None
+        )
+        self.require_ownership_acknowledgement = (
+            require_ownership_acknowledgement
         )
         self.last_generation = 0
         self.last_event = ""
@@ -1294,7 +1376,37 @@ class WslSupervisorObservation:
                 "Launch request state transition is invalid")
         self.state = "launch_requested"
 
-    def accept_event(self, line: str) -> WslSupervisorEvent:
+    def accept_event(
+        self,
+        line: str,
+    ) -> WslSupervisorEvent | AttemptOwnershipAcknowledgement:
+        try:
+            provisional = json.loads(line)
+        except ValueError as error:
+            raise WslClientError(
+                f"Malformed supervisor NDJSON event: {error}"
+            ) from error
+        if (
+            isinstance(provisional, dict)
+            and provisional.get("event") == OWNERSHIP_EVENT
+        ):
+            if (
+                self.last_event
+                or self.last_generation != 0
+                or self.ownership_acknowledgement is not None
+            ):
+                raise WslClientError(
+                    "Ownership acknowledgement is duplicated "
+                    "or out of order")
+            acknowledgement = (
+                parse_ownership_acknowledgement_event(
+                    line, request=self.request)
+            )
+            self.ownership_acknowledgement = acknowledgement
+            self.last_event = OWNERSHIP_EVENT
+            self.last_generation = 0
+            self.state = "ownership_established"
+            return acknowledgement
         event = parse_supervisor_event(
             line,
             request=self.request,
@@ -1302,6 +1414,13 @@ class WslSupervisorObservation:
                 self.ownership_acknowledgement
             ),
         )
+        if (
+            self.require_ownership_acknowledgement
+            and self.ownership_acknowledgement is None
+        ):
+            raise WslClientError(
+                "Supervisor acknowledgement is missing before "
+                "execution events")
         if self.state == "not_started":
             raise WslClientError(
                 "Supervisor event arrived before launch request")
@@ -1542,6 +1661,7 @@ class PreparedDiagnosticWslClient:
         ownership_acknowledgement: (
             AttemptOwnershipAcknowledgement | None
         ) = None,
+        require_ownership_acknowledgement: bool = False,
     ) -> WslSupervisorObservation:
         return WslSupervisorObservation(
             request,
@@ -1551,6 +1671,9 @@ class PreparedDiagnosticWslClient:
             observed_at=observed_at,
             ownership_acknowledgement=(
                 ownership_acknowledgement
+            ),
+            require_ownership_acknowledgement=(
+                require_ownership_acknowledgement
             ),
         )
 
@@ -1562,8 +1685,10 @@ class PreparedDiagnosticWslClient:
         return {
             "arguments": list(launch.arguments),
             "shell": launch.shell,
-            "request_file": launch.request_file,
-            "request_file_json": launch.request_file_json,
+            "stdin_transport_json": (
+                launch.stdin_transport_json
+            ),
+            "stdin": "PIPE",
             "stdout": "PIPE",
             "stderr": "PIPE",
             "factory_invoked": False,
@@ -1572,34 +1697,22 @@ class PreparedDiagnosticWslClient:
     def plan_owned_launch(
         self,
         request: WslSupervisorRequest,
-        ownership_acknowledgement: (
-            AttemptOwnershipAcknowledgement
-        ),
     ) -> WslOwnedLaunchPlan:
         return build_owned_launch_plan(
             request,
             self.configuration,
-            ownership_acknowledgement,
         )
 
     def launch(
         self,
         request: WslSupervisorRequest,
-        *,
-        ownership_acknowledgement: (
-            AttemptOwnershipAcknowledgement | None
-        ) = None,
     ) -> WslPreparedDiagnosticProcess:
         if self.process_factory is None:
             raise WslClientError(
                 "An injected process factory is required to launch")
-        if ownership_acknowledgement is None:
-            raise WslClientError(
-                "Ownership acknowledgement is required")
         plan = build_owned_launch_plan(
             request,
             self.configuration,
-            ownership_acknowledgement,
         )
         launch = plan.launch
         raw_process = self.process_factory(
@@ -1607,13 +1720,14 @@ class PreparedDiagnosticWslClient:
             shell=launch.shell,
             stdout="PIPE",
             stderr="PIPE",
+            stdin="PIPE",
         )
         return WslPreparedDiagnosticProcess(
             request,
             self.configuration,
             raw_process,
-            ownership_acknowledgement=(
-                plan.ownership_acknowledgement
+            stdin_transport_json=(
+                launch.stdin_transport_json
             ),
             status_reader=self.status_reader,
             wait_timeout_s=self.wait_timeout_s,
