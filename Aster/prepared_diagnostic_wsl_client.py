@@ -15,6 +15,10 @@ from Aster.prepared_diagnostic_supervisor import (
     OPERATION_HEARTBEAT,
     SUPERVISOR_SCHEMA_VERSION,
 )
+from Aster.prepared_diagnostic_worker import (
+    PreparedDiagnosticProcessIdentity,
+    PreparedDiagnosticProcessOutcome,
+)
 
 
 ADAPTER_SCHEMA_VERSION = 1
@@ -71,6 +75,10 @@ def _next_supervisor_event(event: str) -> str | None:
 
 
 class WslClientError(RuntimeError):
+    pass
+
+
+class WslCancellationUnsupported(WslClientError):
     pass
 
 
@@ -328,6 +336,281 @@ class WslProcessFactory(Protocol):
         stderr: object,
     ) -> object:
         ...
+
+
+class WslPreparedDiagnosticProcess:
+    """Worker-compatible wrapper around one observed WSL process."""
+
+    def __init__(
+        self,
+        request: WslSupervisorRequest,
+        configuration: WslSupervisorConfiguration,
+        raw_process: object,
+        *,
+        status_reader: Callable[[str], object] | None,
+        wait_timeout_s: float,
+    ) -> None:
+        request.validate()
+        configuration.validate()
+        if (
+            isinstance(wait_timeout_s, bool)
+            or not isinstance(wait_timeout_s, (int, float))
+            or float(wait_timeout_s) <= 0
+        ):
+            raise WslClientError(
+                "WSL process wait timeout is invalid")
+        self.request = request
+        self.configuration = configuration
+        self.raw_process = raw_process
+        self.status_reader = status_reader
+        self.wait_timeout_s = float(wait_timeout_s)
+        self.observer = WslSupervisorObservation(
+            request,
+            request.execution_spec_sha256,
+            configuration,
+        )
+        self.observer.mark_launch_requested()
+        self.stdout = ""
+        self.stderr = ""
+        self.cancel_unsupported = False
+        self.outcome: PreparedDiagnosticProcessOutcome | None = None
+        self.windows_identity, self.identity_error = (
+            self._read_windows_identity(raw_process)
+        )
+        self.observer.windows_process_identity = copy.deepcopy(
+            self.windows_identity
+        )
+
+    @staticmethod
+    def _read_windows_identity(
+        raw_process: object,
+    ) -> tuple[dict, str | None]:
+        identity = getattr(raw_process, "windows_identity", None)
+        if callable(identity):
+            try:
+                identity = identity()
+            except Exception as error:
+                return {}, (
+                    f"Windows process identity observation failed: "
+                    f"{error}"
+                )
+        if identity is None:
+            pid = getattr(raw_process, "pid", None)
+            if _positive_int(pid):
+                return {"pid": pid}, None
+            return {}, "Windows process identity is unavailable"
+        if not isinstance(identity, dict):
+            return {}, "Windows process identity is not an object"
+        return copy.deepcopy(identity), None
+
+    def _worker_identity(
+        self,
+    ) -> PreparedDiagnosticProcessIdentity:
+        supervisor = self.observer.supervisor_identity
+        child = self.observer.child_identity
+        wsl_identity: dict = {
+            "distribution": self.configuration.distribution,
+        }
+        if supervisor is not None:
+            wsl_identity["supervisor_identity"] = copy.deepcopy(
+                supervisor)
+        if child is not None:
+            wsl_identity["child_identity"] = copy.deepcopy(child)
+        complete_linux = (
+            supervisor is not None
+            and child is not None
+            and supervisor.get("verification") == (
+                "observed_complete")
+            and child.get("verification") == "observed_complete"
+        )
+        complete_windows = (
+            _positive_int(self.windows_identity.get("pid"))
+            and isinstance(
+                self.windows_identity.get("start_identity"), str)
+            and bool(self.windows_identity.get("start_identity"))
+            and isinstance(
+                self.windows_identity.get("boot_identity"), str)
+            and bool(self.windows_identity.get("boot_identity"))
+        )
+        if complete_linux and complete_windows:
+            verification = "complete"
+        elif self.windows_identity or wsl_identity:
+            verification = "incomplete"
+        else:
+            verification = "unknown"
+        identity_source = (
+            "combined"
+            if self.windows_identity and wsl_identity
+            else "windows"
+            if self.windows_identity
+            else "wsl"
+            if wsl_identity != {
+                "distribution": self.configuration.distribution
+            }
+            else "synthetic"
+        )
+        return PreparedDiagnosticProcessIdentity(
+            synthetic_id=(
+                "wsl-heartbeat:"
+                f"{self.request.launch_intent_id}"
+            ),
+            launcher="PreparedDiagnosticWslClient",
+            synthetic=True,
+            identity_source=identity_source,
+            verification_status=verification,
+            observed_at=(
+                self.observer.evidence().observed_at
+            ),
+            windows=copy.deepcopy(self.windows_identity),
+            wsl=wsl_identity,
+        )
+
+    @property
+    def identity(self) -> PreparedDiagnosticProcessIdentity:
+        return self._worker_identity()
+
+    def _ambiguous_outcome(
+        self,
+        *,
+        timed_out: bool = False,
+        exit_code: int | None,
+    ) -> PreparedDiagnosticProcessOutcome:
+        self.observer.accept_stream_end(
+            windows_exit_code=exit_code)
+        return PreparedDiagnosticProcessOutcome(
+            process_identity=self._worker_identity(),
+            exit_code=exit_code,
+            timed_out=timed_out,
+            cancelled=False,
+            ambiguous=True,
+            synthetic=True,
+            artifacts=(),
+            loader_evidence={
+                "kind": "synthetic_unverified",
+                "approved_library_loaded": None,
+                "production_library_loaded": None,
+            },
+        )
+
+    @staticmethod
+    def _text(value: object) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        if value is None:
+            return ""
+        raise WslClientError(
+            "Process output stream is not text or bytes")
+
+    def _read_status(self) -> object:
+        if self.status_reader is None:
+            raise WslClientError(
+                "Durable supervisor status reader is unavailable")
+        payload = self.status_reader(
+            self.request.status_file)
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError as error:
+                raise WslClientError(
+                    f"Durable supervisor status is malformed: {error}"
+                ) from error
+        return payload
+
+    def wait(self) -> PreparedDiagnosticProcessOutcome:
+        if self.outcome is not None:
+            return self.outcome
+        raw_exit_code: int | None = None
+        try:
+            stdout, stderr = self.raw_process.communicate(
+                timeout=self.wait_timeout_s)
+            self.stdout = self._text(stdout)
+            self.stderr = self._text(stderr)
+            raw_exit_code = getattr(
+                self.raw_process, "returncode", None)
+            if (
+                isinstance(raw_exit_code, bool)
+                or not isinstance(raw_exit_code, int)
+            ):
+                raise WslClientError(
+                    "Windows process exit code is unavailable")
+            event_names: list[str] = []
+            for line in self.stdout.splitlines():
+                if line.strip():
+                    event_names.append(
+                        self.observer.accept_event(line).event)
+            status = self.observer.accept_status(
+                self._read_status())
+            if (
+                event_names != list(SUPERVISOR_EVENTS)
+                or self.observer.last_generation
+                != len(SUPERVISOR_EVENTS)
+            ):
+                raise WslClientError(
+                    "Supervisor event sequence is incomplete")
+            if (
+                self.observer.supervisor_identity is None
+                or self.observer.child_identity is None
+            ):
+                raise WslClientError(
+                    "Supervisor process identity evidence is incomplete")
+            if (
+                status.lifecycle_state != "exited"
+                or status.last_event != "exited"
+                or status.generation != len(SUPERVISOR_EVENTS)
+                or status.exit_status != raw_exit_code
+            ):
+                raise WslClientError(
+                    "Supervisor final status contradicts the process")
+            if self.identity_error is not None:
+                raise WslClientError(self.identity_error)
+            if self.cancel_unsupported:
+                raise WslClientError(
+                    "Cancellation was requested but is unsupported")
+            final_state = self.observer.accept_stream_end(
+                windows_exit_code=raw_exit_code)
+            if final_state != "exited":
+                raise WslClientError(
+                    "Supervisor stream did not confirm exit")
+            self.outcome = PreparedDiagnosticProcessOutcome(
+                process_identity=self._worker_identity(),
+                exit_code=raw_exit_code,
+                timed_out=False,
+                cancelled=False,
+                ambiguous=False,
+                synthetic=True,
+                artifacts=(),
+                loader_evidence={
+                    "kind": "synthetic_unverified",
+                    "approved_library_loaded": None,
+                    "production_library_loaded": None,
+                },
+            )
+            return self.outcome
+        except Exception as error:
+            timed_out = (
+                isinstance(error, TimeoutError)
+                or error.__class__.__name__ == "TimeoutExpired"
+            )
+            self.outcome = self._ambiguous_outcome(
+                timed_out=timed_out,
+                exit_code=(
+                    raw_exit_code
+                    if raw_exit_code is not None
+                    else getattr(
+                        self.raw_process, "returncode", None)
+                ),
+            )
+            return self.outcome
+
+    def cancel(self) -> None:
+        self.cancel_unsupported = True
+        raise WslCancellationUnsupported(
+            "Remote WSL supervisor cancellation is unsupported; "
+            "process state remains unresolved")
 
 
 def build_wsl_launch_specification(
@@ -895,9 +1178,20 @@ class PreparedDiagnosticWslClient:
         configuration: WslSupervisorConfiguration,
         *,
         process_factory: Callable[..., object] | None = None,
+        status_reader: Callable[[str], object] | None = None,
+        wait_timeout_s: float = 45.0,
     ) -> None:
         self.configuration = configuration.validate()
         self.process_factory = process_factory
+        self.status_reader = status_reader
+        if (
+            isinstance(wait_timeout_s, bool)
+            or not isinstance(wait_timeout_s, (int, float))
+            or float(wait_timeout_s) <= 0
+        ):
+            raise WslClientError(
+                "WSL process wait timeout is invalid")
+        self.wait_timeout_s = float(wait_timeout_s)
 
     def build_launch(
         self,
@@ -940,14 +1234,21 @@ class PreparedDiagnosticWslClient:
     def launch(
         self,
         request: WslSupervisorRequest,
-    ) -> object:
+    ) -> WslPreparedDiagnosticProcess:
         if self.process_factory is None:
             raise WslClientError(
                 "An injected process factory is required to launch")
         launch = self.build_launch(request)
-        return self.process_factory(
+        raw_process = self.process_factory(
             launch.arguments,
             shell=launch.shell,
             stdout="PIPE",
             stderr="PIPE",
+        )
+        return WslPreparedDiagnosticProcess(
+            request,
+            self.configuration,
+            raw_process,
+            status_reader=self.status_reader,
+            wait_timeout_s=self.wait_timeout_s,
         )

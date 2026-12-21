@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
@@ -10,13 +11,49 @@ from Aster.prepared_diagnostic_wsl_client import (
     DEFAULT_SUPERVISOR_SCRIPT,
     DEFAULT_WSL_DISTRIBUTION,
     PreparedDiagnosticWslClient,
+    WslCancellationUnsupported,
     WslClientError,
+    WslPreparedDiagnosticProcess,
     WslSupervisorConfiguration,
     WslSupervisorRequest,
     build_wsl_launch_specification,
     parse_supervisor_event,
     parse_supervisor_status,
 )
+from Aster.prepared_diagnostic_worker import (
+    validate_process_outcome,
+)
+
+
+class FakeRawProcess:
+    def __init__(
+        self,
+        stdout,
+        stderr="",
+        *,
+        exit_code=0,
+        windows_identity=None,
+        communication_error=None,
+    ):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exit_code = exit_code
+        self.returncode = None
+        self.windows_identity = windows_identity
+        self.communication_error = communication_error
+        self.communicate_calls = 0
+
+    @property
+    def pid(self):
+        identity = self.windows_identity or {}
+        return identity.get("pid", 9000)
+
+    def communicate(self, *, timeout):
+        self.communicate_calls += 1
+        if self.communication_error is not None:
+            raise self.communication_error
+        self.returncode = self.exit_code
+        return self.stdout, self.stderr
 
 
 class PreparedDiagnosticWslClientTests(unittest.TestCase):
@@ -63,6 +100,12 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             },
             "verification": "observed_complete",
         }
+        self.windows_identity = {
+            "pid": 9000,
+            "start_identity": "windows-start-1",
+            "boot_identity": "windows-boot-1",
+            "executable": r"C:\Windows\System32\wsl.exe",
+        }
 
     def event(
         self,
@@ -101,6 +144,68 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
             "exit_signal": None,
             "detail": {},
         }
+
+    def complete_events(self):
+        specifications = (
+            ("supervisor_record_created", self.supervisor, None),
+            ("launch_acknowledged", self.supervisor, None),
+            ("child_starting", self.supervisor, None),
+            ("child_created", self.supervisor, self.child),
+            ("heartbeat", self.supervisor, self.child),
+            ("child_exited", self.supervisor, self.child),
+            ("supervisor_exiting", self.supervisor, self.child),
+            ("exited", self.supervisor, self.child),
+        )
+        return [
+            self.event(
+                name,
+                generation,
+                supervisor=supervisor,
+                child=child,
+            )
+            for generation, (name, supervisor, child)
+            in enumerate(specifications, start=1)
+        ]
+
+    def wrapped_process(
+        self,
+        *,
+        events=None,
+        status=None,
+        exit_code=0,
+        communication_error=None,
+        status_reader=None,
+    ):
+        lines = (
+            self.complete_events()
+            if events is None
+            else events
+        )
+        raw = FakeRawProcess(
+            "\n".join(lines) + "\n",
+            exit_code=exit_code,
+            windows_identity=self.windows_identity,
+            communication_error=communication_error,
+        )
+        final_status = (
+            self.status(
+                8, "exited", "exited", child=self.child)
+            if status is None
+            else status
+        )
+        reader = (
+            status_reader
+            if status_reader is not None
+            else lambda path: final_status
+        )
+        factory = Mock(return_value=raw)
+        client = PreparedDiagnosticWslClient(
+            self.configuration,
+            process_factory=factory,
+            status_reader=reader,
+        )
+        process = client.launch(self.request)
+        return process, raw, factory
 
     def test_valid_fixed_heartbeat_request_builds_argument_list(self):
         launch = build_wsl_launch_specification(
@@ -492,6 +597,225 @@ class PreparedDiagnosticWslClientTests(unittest.TestCase):
         with self.assertRaises(WslClientError):
             client.create_observer(
                 self.request, "d" * 64)
+
+    def test_wrapper_preserves_valid_windows_and_linux_identity(self):
+        process, raw, factory = self.wrapped_process()
+        self.assertIsInstance(
+            process, WslPreparedDiagnosticProcess)
+        outcome = process.wait()
+        self.assertFalse(outcome.ambiguous)
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertEqual(
+            outcome.process_identity.windows,
+            self.windows_identity,
+        )
+        self.assertEqual(
+            outcome.process_identity.wsl[
+                "supervisor_identity"]["pid"],
+            self.supervisor["pid"],
+        )
+        self.assertEqual(
+            outcome.process_identity.wsl[
+                "child_identity"]["pid"],
+            self.child["pid"],
+        )
+        self.assertNotEqual(
+            outcome.process_identity.windows["pid"],
+            outcome.process_identity.wsl[
+                "supervisor_identity"]["pid"],
+        )
+        self.assertTrue(outcome.synthetic)
+        self.assertEqual(raw.communicate_calls, 1)
+        factory.assert_called_once()
+
+    def test_wrapper_accepts_acknowledgement_through_child_completion(self):
+        process, _, _ = self.wrapped_process()
+        outcome = process.wait()
+        self.assertFalse(outcome.ambiguous)
+        self.assertEqual(
+            process.observer.last_event, "exited")
+        self.assertEqual(
+            process.observer.last_generation, 8)
+
+    def test_windows_zero_without_supervisor_status_is_ambiguous(self):
+        process, _, _ = self.wrapped_process(
+            status_reader=lambda path: None)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        self.assertFalse(outcome.cancelled)
+        self.assertEqual(outcome.exit_code, 0)
+
+    def test_supervisor_exit_without_child_exit_is_ambiguous(self):
+        events = self.complete_events()
+        del events[5]
+        process, _, _ = self.wrapped_process(events=events)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+
+    def test_missing_supervisor_identity_is_ambiguous(self):
+        events = self.complete_events()
+        missing = json.loads(events[0])
+        missing["supervisor_identity"] = None
+        events[0] = json.dumps(missing)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_missing_child_identity_is_ambiguous(self):
+        events = self.complete_events()
+        missing = json.loads(events[3])
+        missing["child_identity"] = None
+        events[3] = json.dumps(missing)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_job_id_mismatch_as_ambiguous(self):
+        events = self.complete_events()
+        mismatch = json.loads(events[0])
+        mismatch["job_id"] = "foreign-job"
+        events[0] = json.dumps(mismatch)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_launch_intent_mismatch_as_ambiguous(self):
+        events = self.complete_events()
+        mismatch = json.loads(events[0])
+        mismatch["launch_intent_id"] = str(uuid.uuid4())
+        events[0] = json.dumps(mismatch)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_token_mismatch_as_ambiguous(self):
+        events = self.complete_events()
+        mismatch = json.loads(events[0])
+        mismatch["ownership_token"] = "d" * 32
+        events[0] = json.dumps(mismatch)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_duplicate_generation_as_ambiguous(self):
+        events = self.complete_events()
+        duplicate = json.loads(events[4])
+        duplicate["generation"] = 4
+        events[4] = json.dumps(duplicate)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_out_of_order_events_as_ambiguous(self):
+        events = self.complete_events()
+        heartbeat = json.loads(events[4])
+        child_created = json.loads(events[3])
+        events[3] = json.dumps(heartbeat)
+        events[4] = json.dumps(child_created)
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_malformed_ndjson_as_ambiguous(self):
+        events = self.complete_events()
+        events[3] = "{not-json"
+        process, _, _ = self.wrapped_process(events=events)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_rejects_status_event_contradiction_as_ambiguous(self):
+        status = self.status(
+            8, "exited", "exited", child={
+                **self.child,
+                "pid": 9999,
+                "process_starttime": "99999",
+            })
+        process, _, _ = self.wrapped_process(status=status)
+        self.assertTrue(process.wait().ambiguous)
+
+    def test_wrapper_reports_nonzero_windows_exit_without_success(self):
+        process, _, _ = self.wrapped_process(exit_code=7)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        self.assertEqual(outcome.exit_code, 7)
+
+    def test_wrapper_reports_timeout_without_fabricating_exit(self):
+        process, _, factory = self.wrapped_process(
+            communication_error=TimeoutError("expired"))
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        self.assertTrue(outcome.timed_out)
+        self.assertIsNone(outcome.exit_code)
+        factory.assert_called_once()
+
+    def test_wrapper_reports_observation_failure_as_ambiguous(self):
+        def fail_status(path):
+            raise OSError("status unavailable")
+
+        process, _, _ = self.wrapped_process(
+            status_reader=fail_status)
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        self.assertFalse(outcome.cancelled)
+
+    def test_wrapper_cancel_is_unsupported_and_preserves_ambiguity(self):
+        process, raw, _ = self.wrapped_process()
+        with self.assertRaises(WslCancellationUnsupported):
+            process.cancel()
+        outcome = process.wait()
+        self.assertTrue(outcome.ambiguous)
+        self.assertFalse(outcome.cancelled)
+        self.assertEqual(raw.communicate_calls, 1)
+
+    def test_factory_exception_propagates_after_one_attempt(self):
+        factory = Mock(side_effect=RuntimeError("factory failed"))
+        client = PreparedDiagnosticWslClient(
+            self.configuration,
+            process_factory=factory,
+            status_reader=lambda path: None,
+        )
+        with self.assertRaises(RuntimeError):
+            client.launch(self.request)
+        factory.assert_called_once()
+
+    def test_wrapper_factory_invocation_is_exactly_one(self):
+        process, raw, factory = self.wrapped_process()
+        factory.assert_called_once()
+        process.wait()
+        process.wait()
+        factory.assert_called_once()
+        self.assertEqual(raw.communicate_calls, 1)
+
+    def test_wrapper_validation_failure_invokes_factory_zero_times(self):
+        factory = Mock()
+        client = PreparedDiagnosticWslClient(
+            self.configuration,
+            process_factory=factory,
+            status_reader=lambda path: None,
+        )
+        invalid = replace(
+            self.request, operation="arbitrary")
+        with self.assertRaises(WslClientError):
+            client.launch(invalid)
+        factory.assert_not_called()
+
+    def test_wrapper_outcome_remains_synthetic_worker_compatible(self):
+        process, _, _ = self.wrapped_process()
+        outcome = process.wait()
+        status, error = validate_process_outcome(
+            SimpleNamespace(output_directory="/tmp"),
+            outcome,
+        )
+        self.assertEqual(status, "succeeded")
+        self.assertIsNone(error)
+        self.assertTrue(outcome.synthetic)
+        self.assertEqual(
+            outcome.loader_evidence["kind"],
+            "synthetic_unverified",
+        )
+
+    def test_wrapper_ambiguous_outcome_cannot_succeed_in_worker(self):
+        process, _, _ = self.wrapped_process(
+            status_reader=lambda path: None)
+        outcome = process.wait()
+        status, error = validate_process_outcome(
+            SimpleNamespace(output_directory="/tmp"),
+            outcome,
+        )
+        self.assertEqual(status, "interrupted")
+        self.assertIn("ambiguous", error.lower())
 
 
 if __name__ == "__main__":
