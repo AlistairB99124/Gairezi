@@ -253,6 +253,24 @@
   "free_compressed": {
     "enabled": true,
     "mode": "macroblocks",
+    "profile": "mesh_aligned_regions",
+    "execution_mode": "gravity_only",
+    "pre_mumps_capture": {
+      "enabled": true,
+      "mode": "contact_tangent",
+      "implementation": "native",
+      "runtime_root": "/home/aster/lags_build/diagnostic-runtime-16.9-capture",
+      "target_iteration": 24,
+      "target_instant": 0.2,
+      "target_node": "N57776",
+      "target_component": "LAGS_F1",
+      "output_directory": "run"
+    },
+    "partition": {
+      "chainage_regions": 6,
+      "lift_regions": 1,
+      "physical_interfaces": "all_region_boundaries"
+    },
     "chainage_spacing_m": 5.0,
     "lift_height_m": 1000.0,
     "contact": {

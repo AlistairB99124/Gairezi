@@ -151,6 +151,7 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
         str(result_med_path), mesh_name, 0, displacement_name, *displacement_iteration)
     sigm = ml.ReadFieldNode(
         str(result_med_path), mesh_name, 0, stress_name, *stress_iteration)
+    result_time_s = float(depl.getTime()[0])
     contact_name = RESULT_NAME_PREFIX + "CONT_NOEU"
     contact = None
     contact_profile = None
@@ -244,6 +245,8 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
         displacement_m=displacement,
         stress_pa=stress,
         reporting_scope=scope,
+        result_time_s=result_time_s,
+        result_iteration=np.asarray(displacement_iteration, dtype=np.int64),
         **extra,
     )
     if contact is not None:
@@ -268,6 +271,8 @@ def extract(result_med_path: Path, out_path: Path) -> dict:
         "mesh_name": mesh_name,
         "node_count": int(len(points)),
         "reporting_scope": scope,
+        "result_time_s": result_time_s,
+        "result_iteration": list(displacement_iteration),
         "out_path": str(out_path.resolve()),
         "result_vtu_path": str(result_vtu_path.resolve()),
     }

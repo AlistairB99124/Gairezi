@@ -859,7 +859,8 @@ class _ConfigValidator:
             value, path,
             {"enabled", "contact", "seat", "water", "gravity_steps", "water_steps",
              "relative_tolerance"},
-            optional={"mode", "chainage_spacing_m", "lift_height_m"},
+            optional={"mode", "profile", "partition", "execution_mode",
+                      "pre_mumps_capture", "chainage_spacing_m", "lift_height_m"},
         )
         if settings is None:
             return
@@ -868,6 +869,165 @@ class _ConfigValidator:
         mode = settings.get("mode", "tetrahedra")
         if mode not in ("macroblocks", "tetrahedra"):
             self.issue(f"{path}.mode", "must be 'macroblocks' or 'tetrahedra'")
+        execution_mode = settings.get("execution_mode", "full")
+        if execution_mode not in ("full", "gravity_only"):
+            self.issue(
+                f"{path}.execution_mode",
+                "must be 'full' or 'gravity_only'",
+            )
+        profile = settings.get("profile", "legacy_macroblocks")
+        if profile not in ("legacy_macroblocks", "mesh_aligned_regions"):
+            self.issue(
+                f"{path}.profile",
+                "must be 'legacy_macroblocks' or 'mesh_aligned_regions'",
+            )
+        partition = settings.get("partition")
+        if profile == "mesh_aligned_regions":
+            if mode != "macroblocks":
+                self.issue(
+                    f"{path}.profile",
+                    "mesh_aligned_regions requires mode 'macroblocks'",
+                )
+            partition = self.object(
+                partition,
+                f"{path}.partition",
+                {"chainage_regions", "lift_regions", "physical_interfaces"},
+            )
+            if partition is not None:
+                for name in ("chainage_regions", "lift_regions"):
+                    region_count = partition[name]
+                    if (isinstance(region_count, bool)
+                            or not isinstance(region_count, int)
+                            or not 1 <= region_count <= 100):
+                        self.issue(
+                            f"{path}.partition.{name}",
+                            "must be an integer from 1 to 100",
+                        )
+                if partition["physical_interfaces"] != "all_region_boundaries":
+                    self.issue(
+                        f"{path}.partition.physical_interfaces",
+                        "must be 'all_region_boundaries'",
+                    )
+        elif partition is not None:
+            self.issue(
+                f"{path}.partition",
+                "is only valid for profile 'mesh_aligned_regions'",
+            )
+        capture = self.object(
+            settings.get("pre_mumps_capture"),
+            f"{path}.pre_mumps_capture",
+            {"enabled"},
+            optional={
+                "implementation", "runtime_root", "mode",
+                "target_iteration", "target_instant",
+                "target_node", "target_component", "output_directory",
+            },
+        ) if "pre_mumps_capture" in settings else None
+        if capture is not None:
+            capture_path = f"{path}.pre_mumps_capture"
+            implementation = capture.get("implementation", "python")
+            if implementation not in ("python", "native"):
+                self.issue(
+                    f"{capture_path}.implementation",
+                    "must be 'python' or 'native'",
+                )
+            if not isinstance(capture["enabled"], bool):
+                self.issue(
+                    f"{capture_path}.enabled",
+                    "must be a boolean",
+                )
+            capture_mode = capture.get("mode", "initial")
+            if capture_mode not in ("initial", "contact_tangent"):
+                self.issue(
+                    f"{capture_path}.mode",
+                    "must be 'initial' or 'contact_tangent'",
+                )
+            target_node = capture.get("target_node")
+            target_component = capture.get("target_component")
+            if capture["enabled"] and target_node is None:
+                self.issue(f"{capture_path}.target_node", "is required when capture is enabled")
+            elif target_node is not None and (
+                    not isinstance(target_node, str)
+                    or not target_node.startswith("N")
+                    or not target_node[1:].isdigit()):
+                self.issue(
+                    f"{capture_path}.target_node",
+                    "must be a Code_Aster node name such as 'N31270'",
+                )
+            allowed_components = (
+                ("DX", "DY", "DZ", "LAGS_F1")
+                if capture_mode == "contact_tangent"
+                else ("DX", "DY", "DZ")
+            )
+            if capture["enabled"] and target_component is None:
+                self.issue(
+                    f"{capture_path}.target_component",
+                    "is required when capture is enabled",
+                )
+            elif target_component is not None and target_component not in allowed_components:
+                self.issue(
+                    f"{capture_path}.target_component",
+                    f"must be one of {allowed_components!r} for mode {capture_mode!r}",
+                )
+            output_directory = capture.get("output_directory", "run")
+            if output_directory != "run":
+                self.issue(
+                    f"{capture_path}.output_directory",
+                    "must be 'run' so output stays job-local",
+                )
+            if capture_mode == "contact_tangent":
+                if implementation != "native":
+                    self.issue(
+                        f"{capture_path}.implementation",
+                        "must be 'native' for contact_tangent capture",
+                    )
+                if target_node != "N57776":
+                    self.issue(
+                        f"{capture_path}.target_node",
+                        "must be 'N57776' for the implemented contact tangent capture",
+                    )
+                if target_component != "LAGS_F1":
+                    self.issue(
+                        f"{capture_path}.target_component",
+                        "must be 'LAGS_F1' for the implemented contact tangent capture",
+                    )
+                iteration = capture.get("target_iteration")
+                if (isinstance(iteration, bool)
+                        or not isinstance(iteration, int)
+                        or not 0 <= iteration <= 100000):
+                    self.issue(
+                        f"{capture_path}.target_iteration",
+                        "must be an integer from 0 to 100000 for contact_tangent capture",
+                    )
+                instant = capture.get("target_instant")
+                if (isinstance(instant, bool)
+                        or not isinstance(instant, (int, float))
+                        or not math.isfinite(instant)
+                        or instant < 0.0):
+                    self.issue(
+                        f"{capture_path}.target_instant",
+                        "must be finite and nonnegative for contact_tangent capture",
+                    )
+            else:
+                for name in ("target_iteration", "target_instant"):
+                    if name in capture:
+                        self.issue(
+                            f"{capture_path}.{name}",
+                            "is only valid for contact_tangent capture",
+                        )
+            if capture["enabled"] and execution_mode != "gravity_only":
+                self.issue(
+                    f"{capture_path}.enabled",
+                    "requires execution_mode 'gravity_only'",
+                )
+            runtime_root = capture.get("runtime_root")
+            if (implementation == "native"
+                    and (not isinstance(runtime_root, str)
+                         or not runtime_root.startswith("/"))):
+                self.issue(
+                    f"{path}.pre_mumps_capture.runtime_root",
+                    "must be an absolute WSL path for native capture",
+                )
         for name in ("chainage_spacing_m", "lift_height_m"):
             value = settings.get(name)
             if mode == "macroblocks" and (isinstance(value, bool)

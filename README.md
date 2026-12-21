@@ -976,11 +976,48 @@ The supported nonlinear workflow is native Code_Aster. Candidate selection and
 contact preparation are runtime-neutral Python modules under `Aster/`; all
 solver execution uses the installed `Debian12` Code_Aster runtime.
 
-`free_compressed` converts each accepted wall tetrahedron into a separate
-four-node elastic block after the intact baseline. The wall's former internal
-faces and the wall/foundation contour are solved with unilateral Coulomb
-contact and zero tensile adhesion. Gravity is solved first; the configured upstream exterior hydrostatic
-pressure is applied second. Internal opened gaps remain dry.
+`free_compressed` separates the accepted wall at complete existing element-face
+boundaries after the intact baseline. The active interfaces use unilateral
+Coulomb contact with zero tensile adhesion. Gravity is solved first; the
+configured upstream exterior hydrostatic pressure is applied second. Internal
+opened gaps remain dry.
+
+The legacy `macroblocks` mode remains the default and preserves the historical
+fine contact partition. The optional `free_compressed.profile:
+"mesh_aligned_regions"` groups adjacent existing fine macroblock divisions into
+larger contiguous regions. It requires a `partition` object, for example:
+
+```json
+{
+  "profile": "mesh_aligned_regions",
+  "execution_mode": "gravity_only",
+  "partition": {
+    "chainage_regions": 6,
+    "lift_regions": 1,
+    "physical_interfaces": "all_region_boundaries"
+  }
+}
+```
+
+On the accepted 31-division mesh, this selects six contiguous chainage regions
+from the existing divisions; no chainage coordinates are introduced. With one
+available lift division, no horizontal joint is selected. Within a region,
+shared element nodes remain continuous. Only complete faces between regions
+receive contact. A `tied` wall/foundation seat retains the elastic seat springs;
+`unilateral` selects seat contact instead. The generated manifest records the
+actual profile, source elements per region, selected interface faces and the
+seat treatment.
+
+`execution_mode` is optional and defaults to `full`, preserving the existing
+gravity-plus-reservoir workflow. `gravity_only` emits only the unchanged
+gravity `STAT_NON_LINE`, writes its converged MED result, and requests a native
+Code_Aster restart base before finishing. Reservoir commands are absent from
+that diagnostic command, and the JobManager marks reservoir loading skipped.
+For a one-job pre-MUMPS tangent diagnostic, add an explicit
+`pre_mumps_capture` object with `enabled: true`, `target_node` and
+`target_component`. The hook is process-local, captures once and is disabled
+when omitted. Its output is `run/pre_mumps_tangent_capture.npz`; capture
+failure is recorded separately and the original factorisation continues.
 
 ## Root dam configuration
 

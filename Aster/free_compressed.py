@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -27,6 +28,14 @@ CASE_INPUTS_NAME = "case_inputs.json"
 MED_NAME = "mesh.med"
 RESULT_MED_NAME = "result.med"
 REPORT_NAME = "free_compressed_report.json"
+SOLVE_STATUS_NAME = "solve_status.json"
+GRAVITY_RESTART_DIR = "gravity_restart_base"
+NATIVE_RESTART_FILES = (
+    "glob.1",
+    "pick.code_aster.infos",
+    "pick.code_aster.objects",
+    "pick.code_aster.sha",
+)
 
 
 class FreeCompressedError(RuntimeError):
@@ -37,11 +46,47 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(baseline_dir: Path, output_dir: Path) -> dict:
+def _write_solve_status(run_dir: Path, status: dict) -> Path:
+    path = run_dir / SOLVE_STATUS_NAME
+    path.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _restart_evidence(path: Path) -> dict | None:
+    if not path.is_dir():
+        return None
+    files = {}
+    for name in NATIVE_RESTART_FILES:
+        item = path / name
+        if not item.is_file() or item.stat().st_size == 0:
+            return None
+        files[name] = int(item.stat().st_size)
+    return {
+        "path": str(path),
+        "files": files,
+    }
+
+
+def reconcile_wall_element_target(topology: dict, source_config: dict) -> None:
+    wall_count = int(topology["wall_element_count"])
+    foundation_count = int(topology["foundation_tetrahedra"])
+    concrete_count = int(topology["concrete_element_count"])
+    if concrete_count != wall_count + foundation_count:
+        raise FreeCompressedError(
+            "Concrete element count does not reconcile wall and foundation bodies")
+    wall_target = int(
+        source_config.get("geometry", {}).get(
+            "target_wall_tetrahedral_elements", 150_000))
+    topology["wall_element_target"] = wall_target
+    topology["wall_element_target_delta"] = wall_count - wall_target
+    topology["wall_element_target_relative_delta"] = (
+        (wall_count - wall_target) / wall_target)
+
+
+def prepare_free_compressed_inputs(baseline_dir: Path, output_dir: Path) -> dict:
     source_arrays = baseline_dir / ARRAYS_NAME
     source_manifest = baseline_dir / MANIFEST_NAME
-    for required in (source_arrays, source_manifest, baseline_dir / "case_inputs.json",
-                     baseline_dir / "aster_baseline_report.json"):
+    for required in (source_arrays, source_manifest, baseline_dir / "case_inputs.json"):
         if not required.is_file():
             raise FreeCompressedError(f"Accepted Aster baseline is incomplete: {required.name}")
 
@@ -52,12 +97,21 @@ def prepare(baseline_dir: Path, output_dir: Path) -> dict:
         "contact": {"friction": "coulomb", "coefficient": 0.7},
     }
     arrays, topology = prepare_free_compressed(source_arrays, free_settings)
+    execution_mode = free_settings.get("execution_mode", "full")
+    topology["execution_mode"] = execution_mode
+    reconcile_wall_element_target(topology, source_config)
     topology["friction"] = free_settings["contact"]["friction"]
     topology["friction_coefficient"] = (
         float(free_settings["contact"]["coefficient"])
         if free_settings["contact"]["friction"] == "coulomb" else None
     )
     np.savez_compressed(output_dir / ARRAYS_NAME, **arrays)
+    topology["source_config_sha256"] = file_hash(
+        Path(source_manifest_values["source_config"]))
+    topology["source_mesh_sha256"] = file_hash(
+        Path(source_manifest_values["source_mesh"]))
+    topology["source_arrays_sha256"] = file_hash(source_arrays)
+    topology["partitioned_arrays_sha256"] = file_hash(output_dir / ARRAYS_NAME)
 
     manifest = dict(source_manifest_values)
     if topology["seat"] == "tied":
@@ -101,10 +155,58 @@ def prepare(baseline_dir: Path, output_dir: Path) -> dict:
     }
 
 
-def _wsl_paths(output_dir: Path, distribution: str) -> tuple[str, Path, Path]:
+def prepare(baseline_dir: Path, output_dir: Path) -> dict:
+    for required in (
+        baseline_dir / ARRAYS_NAME,
+        baseline_dir / MANIFEST_NAME,
+        baseline_dir / "case_inputs.json",
+        baseline_dir / "aster_baseline_report.json",
+    ):
+        if not required.is_file():
+            raise FreeCompressedError(
+                f"Accepted Aster baseline is incomplete: {required.name}")
+    return prepare_free_compressed_inputs(baseline_dir, output_dir)
+
+
+def write_free_compressed_export(
+    output_dir: Path,
+    case_path: Path,
+    med_path: Path,
+    execution_mode: str,
+    time_limit_s: int | None = None,
+) -> Path:
+    from Aster.whole_model_crack import wsl_path
+
+    run_dir = output_dir / "run"
+    run_dir.mkdir(exist_ok=True)
+    result_path = run_dir / RESULT_MED_NAME
+    restart_path = run_dir / GRAVITY_RESTART_DIR
+    limit = int(time_limit_s) if time_limit_s is not None else 86400
+    export_lines = [
+        f"P time_limit {limit}",
+        "P memory_limit 24000",
+        "P mpi_nbcpu 1",
+        "P ncpus 4",
+        f"F comm {wsl_path(case_path)} D 1",
+        f"F libr {wsl_path(med_path)} D {MESH_UNIT}",
+        f"F rmed {wsl_path(result_path)} R {RESULT_UNIT}",
+    ]
+    if execution_mode == "gravity_only":
+        export_lines.append(f"R base {wsl_path(restart_path)} R 0")
+    export_lines.append("")
+    export_path = run_dir / "free_compressed.export"
+    export_path.write_text("\n".join(export_lines), encoding="utf-8")
+    return export_path
+
+
+def _wsl_paths(
+        output_dir: Path,
+        distribution: str,
+        installation_override: str | None = None,
+) -> tuple[str, Path, Path]:
     from Aster.whole_model_crack import find_linux_installation, wsl_path
 
-    installation = find_linux_installation(distribution)
+    installation = installation_override or find_linux_installation(distribution)
     converter = ROOT / "Aster" / "convert_three_body_to_med.py"
     run_dir = output_dir / "run"
     run_dir.mkdir(exist_ok=True)
@@ -131,25 +233,56 @@ def solve(output_dir: Path, time_limit_s: int | None = None) -> dict:
     if os.name != "nt":
         raise FreeCompressedError("This application path requires the configured WSL Code_Aster runtime")
     distribution = os.environ.get(DISTRIBUTION_ENVIRONMENT, DEFAULT_WSL_DISTRIBUTION)
-    installation, med_path, run_dir = _wsl_paths(output_dir, distribution)
     case_path = output_dir / CASE_NAME
+    case_inputs = json.loads(
+        (output_dir / CASE_INPUTS_NAME).read_text(encoding="utf-8"))
+    free_settings = case_inputs.get("free_compressed") or {}
+    capture_settings = free_settings.get("pre_mumps_capture") or {}
+    capture_enabled = capture_settings.get("enabled") is True
+    capture_implementation = capture_settings.get("implementation", "python")
+    capture_mode = capture_settings.get("mode", "initial")
+    capture_output_directory = capture_settings.get("output_directory", "run")
+    if capture_mode not in ("initial", "contact_tangent"):
+        raise FreeCompressedError(f"Unsupported pre-MUMPS capture mode: {capture_mode!r}")
+    if capture_output_directory != "run":
+        raise FreeCompressedError(
+            "pre-MUMPS capture output_directory must be 'run' for a job-local output")
+    if capture_enabled and capture_mode == "contact_tangent":
+        if capture_implementation != "native":
+            raise FreeCompressedError(
+                "Contact tangent capture requires native pre-MUMPS capture")
+        target_iteration = capture_settings.get("target_iteration")
+        target_instant = capture_settings.get("target_instant")
+        if (isinstance(target_iteration, bool)
+                or not isinstance(target_iteration, int)
+                or not 0 <= target_iteration <= 100000):
+            raise FreeCompressedError(
+                "Contact tangent target_iteration must be an integer from 0 to 100000")
+        if (isinstance(target_instant, bool)
+                or not isinstance(target_instant, (int, float))
+                or not math.isfinite(target_instant)
+                or target_instant < 0.0):
+            raise FreeCompressedError(
+                "Contact tangent target_instant must be finite and nonnegative")
+        if capture_settings.get("target_node") != "N57776":
+            raise FreeCompressedError(
+                "Contact tangent target_node must be N57776")
+        if capture_settings.get("target_component") != "LAGS_F1":
+            raise FreeCompressedError(
+                "Contact tangent target_component must be LAGS_F1")
+    runtime_override = (
+        capture_settings.get("runtime_root")
+        if capture_enabled and capture_implementation == "native"
+        else None
+    )
+    installation, med_path, run_dir = _wsl_paths(
+        output_dir, distribution, runtime_override)
+    execution_mode = free_settings.get("execution_mode", "full")
     result_path = run_dir / RESULT_MED_NAME
     result_path.unlink(missing_ok=True)
-    export_path = run_dir / "free_compressed.export"
-    limit = int(time_limit_s) if time_limit_s is not None else 86400
-    export_path.write_text(
-        "\n".join([
-            f"P time_limit {limit}",
-            "P memory_limit 24000",
-            "P mpi_nbcpu 1",
-            "P ncpus 4",
-            f"F comm {wsl_path(case_path)} D 1",
-            f"F libr {wsl_path(med_path)} D {MESH_UNIT}",
-            f"F rmed {wsl_path(result_path)} R {RESULT_UNIT}",
-            "",
-        ]),
-        encoding="utf-8",
-    )
+    restart_path = run_dir / GRAVITY_RESTART_DIR
+    export_path = write_free_compressed_export(
+        output_dir, case_path, med_path, execution_mode, time_limit_s)
     heartbeat_stop = threading.Event()
     started = time.monotonic()
 
@@ -158,16 +291,52 @@ def solve(output_dir: Path, time_limit_s: int | None = None) -> dict:
             with (run_dir / "solver.log").open("a", encoding="utf-8") as stream:
                 stream.write(
                     f"FREE_COMPRESSED_PROGRESS elapsed_s={time.monotonic() - started:.0f} "
-                    "phase=gravity_or_reservoir Code_Aster process is alive; "
+                    f"phase={'gravity_only' if execution_mode == 'gravity_only' else 'gravity_or_reservoir'} "
+                    "Code_Aster process is alive; "
                     "MUMPS/contact may not emit a line during factorization.\n"
                 )
 
     heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
     heartbeat_thread.start()
     try:
+        program = [f"{installation}/bin/run_aster", wsl_path(export_path)]
+        capture_path = run_dir / "pre_mumps_tangent_capture.bin"
+        if capture_enabled and capture_implementation == "native":
+            for path in (
+                    capture_path,
+                    Path(f"{capture_path}.status"),
+                    Path(f"{capture_path}.tmp"),
+                    Path(f"{capture_path}.status.tmp"),
+                    Path(f"{capture_path}.contact.context"),
+                    Path(f"{capture_path}.contact.context.tmp"),
+                    Path(f"{capture_path}.contact.context.error"),
+                    Path(f"{capture_path}.failing_tangent.bin"),
+                    Path(f"{capture_path}.failing_tangent.bin.status"),
+                    Path(f"{capture_path}.failing_tangent.bin.tmp"),
+                    Path(f"{capture_path}.failing_tangent.bin.contact_state.txt"),
+                    Path(f"{capture_path}.failing_tangent.bin.contact_state.txt.tmp")):
+                path.unlink(missing_ok=True)
+            for path in run_dir.glob(
+                    "pre_mumps_tangent_capture.bin.contact_state.rank*.thread*.txt*"):
+                path.unlink(missing_ok=True)
+            program = [
+                "env",
+                f"LAMB_PRE_MUMPS_PATH={wsl_path(capture_path)}",
+            ]
+            if capture_mode == "contact_tangent":
+                program.extend([
+                    "LAMB_CONTACT_STATE_CAPTURE=1",
+                    f"LAMB_CONTACT_STATE_TARGET_ITERATION={target_iteration}",
+                    f"LAMB_CONTACT_STATE_TARGET_INSTANT={float(target_instant)!r}",
+                    "LAMB_CONTACT_STATE_TARGET_NODE=N57776",
+                    "LAMB_CONTACT_STATE_TARGET_COMPONENT=LAGS_F1",
+                ])
+            program.extend([
+                f"{installation}/bin/run_aster",
+                wsl_path(export_path),
+            ])
         solved = run_wsl_solver(
-            distribution, installation, output_dir,
-            [f"{installation}/bin/run_aster", wsl_path(export_path)],
+            distribution, installation, output_dir, program,
             None, run_dir / "solver.log",
         )
     finally:
@@ -177,10 +346,43 @@ def solve(output_dir: Path, time_limit_s: int | None = None) -> dict:
         "status": "completed" if solved.returncode == 0 and result_path.is_file() else "failed",
         "returncode": solved.returncode,
         "result_med": str(result_path),
+        "execution_mode": execution_mode,
+        "final_gravity_instant_s": None,
+        "reservoir_started": False,
+        "restart_evidence": None,
+        "runtime_root": installation,
+        "capture_path": str(capture_path) if (
+            capture_enabled and capture_implementation == "native"
+        ) else None,
+        "capture_implementation": capture_implementation if capture_enabled else None,
+        "capture_mode": capture_mode if capture_enabled else None,
+        "capture_output_directory": (
+            capture_output_directory if capture_enabled else None
+        ),
+        "capture_target_node": (
+            capture_settings.get("target_node") if capture_enabled else None
+        ),
+        "capture_target_component": (
+            capture_settings.get("target_component") if capture_enabled else None
+        ),
     }
     if status["status"] == "failed":
-        status["message"] = "Free-compressed solve did not produce the expected Code_Aster result"
+        status["message"] = (
+            "Free-compressed gravity-only solve did not produce the expected Code_Aster result"
+            if execution_mode == "gravity_only"
+            else "Free-compressed solve did not produce the expected Code_Aster result"
+        )
+        if execution_mode == "gravity_only":
+            _write_solve_status(run_dir, status)
         return status
+    if execution_mode == "gravity_only":
+        status["restart_evidence"] = _restart_evidence(restart_path)
+        if status["restart_evidence"] is None:
+            status["status"] = "failed"
+            status["message"] = (
+                "Gravity converged but the native Code_Aster restart base is incomplete")
+            _write_solve_status(run_dir, status)
+            return status
 
     extractor = ROOT / "Aster" / "extract_result_fields.py"
     fields_path = run_dir / "result_fields.npz"
@@ -195,8 +397,27 @@ def solve(output_dir: Path, time_limit_s: int | None = None) -> dict:
         status["message"] = (
             f"Free-compressed field extraction failed: {extracted.stdout}\n{extracted.stderr}"
         )
+        if execution_mode == "gravity_only":
+            _write_solve_status(run_dir, status)
         return status
     status["fields"] = str(fields_path)
+    if execution_mode == "gravity_only":
+        with np.load(fields_path, allow_pickle=False) as fields:
+            final_gravity = (
+                float(fields["result_time_s"])
+                if "result_time_s" in fields else None
+            )
+        expected_gravity = float(
+            free_settings.get("expected_gravity_final_instant", 1.0))
+        if (final_gravity is None
+                or not np.isclose(final_gravity, expected_gravity, rtol=0.0, atol=1.0e-12)):
+            status["status"] = "failed"
+            status["message"] = (
+                f"Gravity result ended at {final_gravity}, expected {expected_gravity}")
+            _write_solve_status(run_dir, status)
+            return status
+        status["final_gravity_instant_s"] = final_gravity
+        _write_solve_status(run_dir, status)
     return status
 
 
@@ -229,6 +450,10 @@ def summarize(output_dir: Path) -> dict:
         points = np.asarray(fields["points_m"], dtype=float)
         displacement = np.asarray(fields["displacement_m"], dtype=float)
         stress = np.asarray(fields["stress_pa"], dtype=float)
+        result_time_s = (
+            float(fields["result_time_s"])
+            if "result_time_s" in fields else None
+        )
         if not (len(points) == len(displacement) and len(points) == len(stress)):
             raise FreeCompressedError("Free-compressed result supports have different lengths")
         tensile, compressive = _principal_stress_metrics(stress)
@@ -304,6 +529,41 @@ def summarize(output_dir: Path) -> dict:
             if topology["friction"] == "coulomb" else "frictionless_unilateral"
         ),
         "water_loading": "external_upstream_only",
+        "execution_mode": topology.get("execution_mode", "full"),
+        "final_gravity_instant_s": (
+            result_time_s
+            if topology.get("execution_mode", "full") == "gravity_only"
+            else None
+        ),
+        "reservoir_started": topology.get("execution_mode", "full") != "gravity_only",
+        "restart_evidence": (
+            json.loads((output_dir / "run" / SOLVE_STATUS_NAME).read_text(
+                encoding="utf-8")).get("restart_evidence")
+            if topology.get("execution_mode", "full") == "gravity_only"
+            and (output_dir / "run" / SOLVE_STATUS_NAME).is_file()
+            else None
+        ),
+        "model_profile": topology.get("profile", "legacy_macroblocks"),
+        "seat_treatment": topology.get("seat"),
+        "region_count": topology.get(
+            "region_count", topology.get("wall_blocks")),
+        "concrete_element_count": topology.get("concrete_element_count"),
+        "wall_element_count": topology.get("wall_element_count"),
+        "foundation_element_count": topology.get("foundation_tetrahedra"),
+        "wall_element_target": topology.get("wall_element_target"),
+        "wall_element_target_delta": topology.get("wall_element_target_delta"),
+        "wall_element_target_relative_delta": topology.get(
+            "wall_element_target_relative_delta"),
+        "contact_point_count": topology.get("contact_point_count"),
+        "duplicated_interface_nodes": topology.get(
+            "duplicated_interface_nodes"),
+        "continuous_internal_boundary_faces": topology.get(
+            "continuous_internal_boundary_faces", 0),
+        "physical_interfaces": topology.get("physical_interfaces", []),
+        "partition": topology.get("partition"),
+        "configuration_sha256": topology.get("source_config_sha256"),
+        "source_mesh_sha256": topology.get("source_mesh_sha256"),
+        "partitioned_arrays_sha256": topology.get("partitioned_arrays_sha256"),
         **contact_metrics,
         "crest_displacement": {
             "node_index": int(crest_nodes[crest_peak]) if len(crest_nodes) else None,

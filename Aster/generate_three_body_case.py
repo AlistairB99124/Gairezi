@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import numpy as np
@@ -27,6 +28,13 @@ CONFIG_PATH = ROOT / "config.json"
 def file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _runtime_path(path: Path) -> str:
+    if os.name != "nt":
+        return str(path.resolve())
+    from Aster.whole_model_crack import wsl_path
+    return wsl_path(path.resolve())
 
 
 def grouped_spring_entries(entries: list[dict], prefix: str | None = None) -> list[dict]:
@@ -146,14 +154,11 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     arrays_path = mesh_manifest_path.parent / "three_body_mesh_arrays.npz"
     compact_groups = False
     contact_zone_count = 0
-    predictor_tie_pairs = []
     if arrays_path.is_file():
         with np.load(arrays_path, allow_pickle=False) as stored:
             compact_groups = bool(stored.get("compact_spring_groups", False))
             if free_compressed and "block_contact_zone_count" in stored:
                 contact_zone_count = int(stored["block_contact_zone_count"])
-            if free_compressed and "predictor_tie_pairs" in stored:
-                predictor_tie_pairs = stored["predictor_tie_pairs"].astype(int).tolist()
     contact_zone_names = [
         name
         for zone in range(contact_zone_count)
@@ -177,7 +182,7 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
                     "Free-compressed nonlinear support requires diagonal outer springs")
             diagonal_outer_entries.append(
                 "_F(GROUP_MA=%r, REPERE='GLOBAL', CARA='K_T_N', "
-                "VALE=(%.12g, 0.0, 0.0, %.12g, 0.0, %.12g))" % (
+                "VALE=(%.12g, 0.0, %.12g, 0.0, 0.0, %.12g))" % (
                     entry["group"], matrix[0, 0], matrix[1, 1], matrix[2, 2])
             )
         outer_discret_entries = ",\n        ".join(diagonal_outer_entries)
@@ -258,6 +263,10 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
     water_values = tuple(float(value) for value in 1.0 + np.arange(
         int(free_settings.get("water_steps", 8)) + 1) / int(free_settings.get("water_steps", 8)))
     relative_tolerance = float(free_settings.get("relative_tolerance", 1.0e-5))
+    execution_mode = free_settings.get("execution_mode", "full")
+    if execution_mode not in ("full", "gravity_only"):
+        raise ValueError(
+            "free_compressed.execution_mode must be 'full' or 'gravity_only'")
     contact_settings = free_settings.get("contact") or {}
     contact_friction = contact_settings.get("friction", "coulomb")
     contact_coefficient = float(contact_settings.get("coefficient", 0.7))
@@ -276,15 +285,29 @@ def render_comm(root: Path = ROOT, mesh_manifest_path: Path = DEFAULT_MESH_MANIF
             COEF_PENA_CONT=1.0e12,"""
     )
     if free_compressed:
+        topology = mesh_manifest.get("free_compressed") or {}
         inputs["free_compressed"] = {
+            "profile": topology.get("profile", "legacy_macroblocks"),
             "contact": ("coulomb_unilateral" if contact_friction == "coulomb"
                         else "frictionless_unilateral"),
             "friction_coefficient": contact_coefficient if contact_friction == "coulomb" else None,
-            "seat": "unilateral",
+            "seat": topology.get("seat", "tied" if free_tied_seat else "unilateral"),
             "water": "external_upstream_only",
             "gravity_steps": len(gravity_values) - 1,
             "water_steps": len(water_values) - 1,
             "relative_tolerance": relative_tolerance,
+            "execution_mode": execution_mode,
+            "expected_gravity_final_instant": float(gravity_values[-1]),
+            "pre_mumps_capture": free_settings.get("pre_mumps_capture"),
+            "region_count": int(topology.get("region_count", topology.get("wall_blocks", 0))),
+            "contact_faces": int(topology.get("internal_contact_faces", 0)),
+            "contact_points": int(topology.get("contact_point_count", 0)),
+            "duplicated_interface_nodes": int(
+                topology.get("duplicated_interface_nodes", 0)),
+            "continuous_internal_boundary_faces": int(
+                topology.get("continuous_internal_boundary_faces", 0)),
+            "physical_interfaces": topology.get("physical_interfaces", []),
+            "partition": topology.get("partition"),
         }
 
     comm = f'''# 01_three_body_baseline.comm - Code_Aster linear-elastic cross-check of the
@@ -464,6 +487,15 @@ IMPR_RESU(
 FIN()
 '''
     if free_compressed:
+        topology = mesh_manifest.get("free_compressed") or {}
+        profile = topology.get("profile", "legacy_macroblocks")
+        mechanical_model_note = (
+            f"# Profile {profile}: {int(topology.get('region_count', topology.get('wall_blocks', 0)))} "
+            f"wall regions; {int(topology.get('internal_contact_faces', 0))} selected "
+            f"contact faces and {int(topology.get('continuous_internal_boundary_faces', 0))} "
+            "former fine-division faces kept continuous.\n"
+            f"# Predictor ties are not active; seat is {topology.get('seat', 'unknown')}."
+        )
         contact_zone_definitions = ",\n        ".join(
             f"""_F(
             GROUP_MA_MAIT='BLOCK_CONTACT_MAIT_{zone:02d}',
@@ -471,7 +503,8 @@ FIN()
         )""" for zone in range(contact_zone_count)
         )
         solve_start = comm.index("RESU = MECA_STATIQUE(")
-        comm = comm[:solve_start] + f'''CONTACT = DEFI_CONTACT(
+        contact_definition = f'''{mechanical_model_note}
+CONTACT = DEFI_CONTACT(
     MODELE=MODELE,
     FORMULATION='CONTINUE',
     FROTTEMENT={("COULOMB" if contact_friction == "coulomb" else "SANS")!r},{friction_solver}
@@ -485,6 +518,76 @@ FIN()
     ),
 )
 
+'''
+        capture_settings = free_settings.get("pre_mumps_capture") or {}
+        capture_prelude = ""
+        capture_cleanup = ""
+        if (capture_settings.get("enabled") is True
+                and capture_settings.get("implementation", "python") == "python"):
+            if execution_mode != "gravity_only":
+                raise ValueError(
+                    "pre_mumps_capture requires execution_mode='gravity_only'")
+            capture_output = (
+                mesh_manifest_path.parent / "run"
+                / "pre_mumps_tangent_capture.npz")
+            capture_prelude = f'''
+import atexit as _capture_atexit
+import sys as _capture_sys
+_CAPTURE_SOURCE_ROOT = {_runtime_path(root)!r}
+if _CAPTURE_SOURCE_ROOT not in _capture_sys.path:
+    _capture_sys.path.insert(0, _CAPTURE_SOURCE_ROOT)
+from Aster.pre_mumps_capture import (
+    install_pre_mumps_capture,
+    uninstall_pre_mumps_capture,
+)
+install_pre_mumps_capture(
+    output_path={_runtime_path(capture_output)!r},
+    target_node={capture_settings["target_node"]!r},
+    target_component={capture_settings["target_component"]!r},
+)
+_capture_atexit.register(uninstall_pre_mumps_capture)
+'''
+            capture_cleanup = "\nuninstall_pre_mumps_capture()\n"
+        if execution_mode == "gravity_only":
+            comm = comm[:solve_start] + contact_definition + f'''# Gravity-only diagnostic: no reservoir operator is generated below.
+GRAVITY_LIST = DEFI_LIST_REEL(VALE={gravity_values!r})
+GRAVITY_RAMP = DEFI_FONCTION(
+    NOM_PARA='INST', VALE=(0.0, 0.0, 1.0, 1.0), PROL_DROITE='CONSTANT'){capture_prelude}
+RESU = STAT_NON_LINE(
+    MODELE=MODELE,
+    CHAM_MATER=CHMAT,
+    CARA_ELEM=CARA_ROCK,
+    EXCIT=(
+        _F(CHARGE=GRAVITE, FONC_MULT=GRAVITY_RAMP),
+        {fixed_excitation}
+        {support_excitation}
+    ),
+    CONTACT=CONTACT,
+    INCREMENT=_F(LIST_INST=GRAVITY_LIST, INST_FIN=1.0),
+    NEWTON=_F(REAC_ITER=1, MATRICE='TANGENTE'),
+    CONVERGENCE=_F(ITER_GLOB_MAXI=40, RESI_GLOB_RELA={relative_tolerance!r}),
+    SOLVEUR=_F(METHODE='MUMPS'),
+){capture_cleanup}
+RESU = CALC_CHAMP(
+    reuse=RESU,
+    RESULTAT=RESU,
+    GROUP_MA={volume_groups},
+    CONTRAINTE=('SIGM_ELGA', 'SIGM_NOEU'),
+    CRITERES=('SIEQ_NOEU',),
+)
+IMPR_RESU(
+    FORMAT='MED',
+    UNITE=80,
+    RESU=_F(
+        RESULTAT=RESU,
+        INST=1.0,
+        NOM_CHAM=('DEPL', 'SIGM_NOEU', 'SIEQ_NOEU', 'CONT_NOEU'),
+    ),
+)
+FIN()
+'''
+            return comm, inputs
+        comm = comm[:solve_start] + contact_definition + f'''
 GRAVITY_LIST = DEFI_LIST_REEL(VALE={gravity_values!r})
 GRAVITY_RAMP = DEFI_FONCTION(
     NOM_PARA='INST', VALE=(0.0, 0.0, 1.0, 1.0), PROL_DROITE='CONSTANT')
