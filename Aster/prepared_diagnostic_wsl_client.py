@@ -1,0 +1,953 @@
+"""Disconnected Windows-to-WSL adapter contract for the heartbeat supervisor."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+from pathlib import PurePosixPath
+import re
+import time
+import copy
+from typing import Callable, Protocol
+from uuid import UUID
+
+from Aster.prepared_diagnostic_supervisor import (
+    OPERATION_HEARTBEAT,
+    SUPERVISOR_SCHEMA_VERSION,
+)
+
+
+ADAPTER_SCHEMA_VERSION = 1
+DEFAULT_WSL_DISTRIBUTION = "Debian12"
+DEFAULT_PYTHON_EXECUTABLE = "/usr/bin/python3"
+DEFAULT_SUPERVISOR_SCRIPT = (
+    "/mnt/c/Users/alist/source/repos/Lamb/"
+    "Gairezi/Aster/prepared_diagnostic_supervisor.py"
+)
+DEFAULT_SYNTHETIC_ROOT = "/tmp"
+OBSERVATION_STATES = (
+    "not_started",
+    "launch_requested",
+    "launch_acknowledged",
+    "supervisor_identity_observed",
+    "child_identity_observed",
+    "exited",
+    "ambiguous",
+    "failed",
+)
+SUPERVISOR_EVENTS = (
+    "supervisor_record_created",
+    "launch_acknowledged",
+    "child_starting",
+    "child_created",
+    "heartbeat",
+    "child_exited",
+    "supervisor_exiting",
+    "exited",
+)
+EVENT_LIFECYCLE_STATE = {
+    "supervisor_record_created": "supervisor_record_created",
+    "launch_acknowledged": "launch_acknowledged",
+    "child_starting": "child_starting",
+    "child_created": "child_created",
+    "heartbeat": "running",
+    "child_exited": "child_exited",
+    "supervisor_exiting": "supervisor_exiting",
+    "exited": "exited",
+}
+
+
+def _next_supervisor_event(event: str) -> str | None:
+    if not event:
+        return SUPERVISOR_EVENTS[0]
+    if event == "launch_rejected" or event == "exited":
+        return None
+    try:
+        return SUPERVISOR_EVENTS[SUPERVISOR_EVENTS.index(event) + 1]
+    except ValueError:
+        return None
+    except IndexError:
+        return None
+
+
+class WslClientError(RuntimeError):
+    pass
+
+
+def _hex64(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+    )
+
+
+def _ownership_token(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+    )
+
+
+def _uuid(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        UUID(value)
+    except ValueError:
+        try:
+            UUID(hex=value)
+        except ValueError:
+            return False
+    return True
+
+
+def _positive_int(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int)
+        and value > 0
+    )
+
+
+def _posix_absolute(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise WslClientError(f"{label} must be a non-empty string")
+    path = PurePosixPath(value)
+    if not path.is_absolute():
+        raise WslClientError(f"{label} must be an absolute POSIX path")
+    if any(part in ("", ".", "..") for part in path.parts[1:]):
+        raise WslClientError(f"{label} is not canonical")
+    if path.as_posix() != value:
+        raise WslClientError(f"{label} is not canonical")
+    return value
+
+
+def _contained_posix(root: str, value: str, label: str) -> str:
+    canonical_root = _posix_absolute(root, "synthetic root")
+    canonical = _posix_absolute(value, label)
+    root_path = PurePosixPath(canonical_root)
+    path = PurePosixPath(canonical)
+    if path != root_path and root_path not in path.parents:
+        raise WslClientError(f"{label} escapes synthetic root")
+    return canonical
+
+
+def _canonical_json_hash(payload: dict) -> str:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _request_json(request: WslSupervisorRequest) -> str:
+    return json.dumps(
+        request.to_dict(),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ) + "\n"
+
+
+@dataclass(frozen=True)
+class WslSupervisorConfiguration:
+    distribution: str = DEFAULT_WSL_DISTRIBUTION
+    python_executable: str = DEFAULT_PYTHON_EXECUTABLE
+    supervisor_script: str = DEFAULT_SUPERVISOR_SCRIPT
+
+    def validate(self) -> "WslSupervisorConfiguration":
+        if (
+            not isinstance(self.distribution, str)
+            or re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.distribution)
+            is None
+        ):
+            raise WslClientError("WSL distribution is invalid")
+        _posix_absolute(
+            self.python_executable, "Python executable")
+        if self.python_executable != DEFAULT_PYTHON_EXECUTABLE:
+            raise WslClientError(
+                "Python executable is not approved")
+        script = _posix_absolute(
+            self.supervisor_script, "supervisor script")
+        if PurePosixPath(script).name != (
+                "prepared_diagnostic_supervisor.py"):
+            raise WslClientError(
+                "Supervisor script identity is not approved")
+        if script != DEFAULT_SUPERVISOR_SCRIPT:
+            raise WslClientError(
+                "Supervisor script location is not approved")
+        return self
+
+
+@dataclass(frozen=True)
+class WslSupervisorRequest:
+    schema_version: int
+    job_id: str
+    launch_intent_id: str
+    execution_spec_sha256: str
+    ownership_token: str
+    operation: str
+    status_file: str
+    log_file: str
+    requested_at: float
+    synthetic_root: str
+    child_heartbeat_count: int = 3
+    child_heartbeat_interval_s: float = 0.01
+
+    def validate(self) -> "WslSupervisorRequest":
+        if self.schema_version != SUPERVISOR_SCHEMA_VERSION:
+            raise WslClientError(
+                "Unsupported supervisor request schema")
+        if not isinstance(self.job_id, str) or not self.job_id:
+            raise WslClientError("Job ID is invalid")
+        if not _uuid(self.launch_intent_id):
+            raise WslClientError("Launch-intent UUID is invalid")
+        if not _hex64(self.execution_spec_sha256):
+            raise WslClientError(
+                "Execution-specification hash is invalid")
+        if not _ownership_token(self.ownership_token):
+            raise WslClientError("Ownership token is invalid")
+        if self.operation != OPERATION_HEARTBEAT:
+            raise WslClientError("Supervisor operation is not permitted")
+        if not isinstance(self.requested_at, (int, float)):
+            raise WslClientError("Request timestamp is invalid")
+        if (
+            isinstance(self.child_heartbeat_count, bool)
+            or not isinstance(self.child_heartbeat_count, int)
+            or not 1 <= self.child_heartbeat_count <= 100
+        ):
+            raise WslClientError("Heartbeat count is invalid")
+        if (
+            isinstance(self.child_heartbeat_interval_s, bool)
+            or not isinstance(
+                self.child_heartbeat_interval_s, (int, float))
+            or not 0.0 <= float(
+                self.child_heartbeat_interval_s) <= 10.0
+        ):
+            raise WslClientError("Heartbeat interval is invalid")
+        _posix_absolute(self.synthetic_root, "synthetic root")
+        _contained_posix(
+            self.synthetic_root, self.status_file, "status file")
+        _contained_posix(
+            self.synthetic_root, self.log_file, "log file")
+        return self
+
+    def to_dict(self) -> dict:
+        self.validate()
+        return {
+            "schema_version": self.schema_version,
+            "job_id": self.job_id,
+            "launch_intent_id": self.launch_intent_id,
+            "execution_spec_sha256": self.execution_spec_sha256,
+            "ownership_token": self.ownership_token,
+            "operation": self.operation,
+            "status_file": self.status_file,
+            "log_file": self.log_file,
+            "requested_at": self.requested_at,
+            "synthetic_root": self.synthetic_root,
+            "child_heartbeat_count": self.child_heartbeat_count,
+            "child_heartbeat_interval_s": (
+                self.child_heartbeat_interval_s
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class WslLaunchSpecification:
+    distribution: str
+    arguments: tuple[str, ...]
+    shell: bool
+    request_file: str
+    request_file_json: str
+    request_sha256: str
+    status_file: str
+    log_file: str
+    executable: bool = False
+
+
+@dataclass(frozen=True)
+class WslSupervisorEvent:
+    schema_version: int
+    job_id: str
+    launch_intent_id: str
+    ownership_token: str
+    event: str
+    generation: int
+    timestamp: float
+    supervisor_identity: dict | None
+    child_identity: dict | None
+    detail: dict
+
+
+@dataclass(frozen=True)
+class WslSupervisorStatus:
+    schema_version: int
+    job_id: str
+    launch_intent_id: str
+    ownership_token: str
+    generation: int
+    observed_at: float
+    lifecycle_state: str
+    last_event: str
+    supervisor_identity: dict | None
+    child_identity: dict | None
+    exit_status: int | None
+    exit_signal: int | None
+    detail: dict
+
+
+@dataclass(frozen=True)
+class WslAdapterEvidence:
+    schema_version: int
+    job_id: str
+    launch_intent_id: str
+    execution_spec_sha256: str
+    request_sha256: str
+    distribution: str
+    supervisor_script: str
+    windows_process_identity: dict | None
+    supervisor_identity: dict | None
+    child_identity: dict | None
+    last_generation: int
+    last_event: str
+    final_status: dict | None
+    observation_state: str
+    observed_at: float
+    integrity_sha256: str
+
+
+class WslProcessFactory(Protocol):
+    def __call__(
+        self,
+        arguments: tuple[str, ...],
+        *,
+        shell: bool,
+        stdout: object,
+        stderr: object,
+    ) -> object:
+        ...
+
+
+def build_wsl_launch_specification(
+    request: WslSupervisorRequest,
+    configuration: WslSupervisorConfiguration,
+) -> WslLaunchSpecification:
+    validated_request = request.validate()
+    validated_config = configuration.validate()
+    request_json = _request_json(validated_request)
+    request_path = PurePosixPath(
+        validated_request.synthetic_root) / "request.json"
+    arguments = (
+        "wsl.exe",
+        "-d",
+        validated_config.distribution,
+        "--exec",
+        validated_config.python_executable,
+        validated_config.supervisor_script,
+        "--request-file",
+        request_path.as_posix(),
+        "--synthetic-root",
+        validated_request.synthetic_root,
+    )
+    return WslLaunchSpecification(
+        distribution=validated_config.distribution,
+        arguments=arguments,
+        shell=False,
+        request_file=request_path.as_posix(),
+        request_file_json=request_json,
+        request_sha256=hashlib.sha256(
+            request_json.encode("utf-8")).hexdigest(),
+        status_file=validated_request.status_file,
+        log_file=validated_request.log_file,
+        executable=False,
+    )
+
+
+def _validate_identity(
+    identity: object,
+    label: str,
+    *,
+    allow_record_token: bool = False,
+) -> dict | None:
+    if identity is None:
+        return None
+    if not isinstance(identity, dict):
+        raise WslClientError(f"{label} must be an object")
+    required = (
+        "pid",
+        "linux_boot_id",
+        "process_starttime",
+        "process_group_id",
+        "session_id",
+        "executable",
+        "verification",
+    )
+    allowed = set(required)
+    if allow_record_token:
+        allowed.add("supervisor_record_token")
+    if set(identity) != set(required) and (
+        not allow_record_token
+        or set(identity) != allowed
+    ):
+        raise WslClientError(f"{label} fields changed")
+    if not _positive_int(identity["pid"]):
+        raise WslClientError(f"{label} PID is invalid")
+    if not _uuid(identity["linux_boot_id"]):
+        raise WslClientError(f"{label} boot ID is invalid")
+    if not (
+        isinstance(identity["process_starttime"], str)
+        and identity["process_starttime"].isdigit()
+    ):
+        raise WslClientError(f"{label} start identity is invalid")
+    if not _positive_int(identity["process_group_id"]):
+        raise WslClientError(f"{label} PGID is invalid")
+    if not _positive_int(identity["session_id"]):
+        raise WslClientError(f"{label} session ID is invalid")
+    if identity["verification"] not in (
+        "observed_incomplete",
+        "observed_complete",
+    ):
+        raise WslClientError(
+            f"{label} verification is invalid")
+    executable = identity["executable"]
+    if (
+        not isinstance(executable, dict)
+        or set(executable) != {"path", "sha256", "verification"}
+    ):
+        raise WslClientError(f"{label} executable is invalid")
+    if (
+        not isinstance(executable.get("path"), (str, type(None)))
+        or not isinstance(executable.get("sha256"), (str, type(None)))
+        or executable.get("verification") not in (
+            "observed_incomplete",
+            "observed_complete",
+        )
+    ):
+        raise WslClientError(f"{label} executable is malformed")
+    if (
+        executable["verification"] == "observed_complete"
+        and not _hex64(executable.get("sha256"))
+    ):
+        raise WslClientError(
+            f"{label} executable hash is invalid")
+    if (
+        executable["verification"] == "observed_complete"
+        and (
+            not isinstance(executable.get("path"), str)
+            or not PurePosixPath(executable["path"]).is_absolute()
+        )
+    ):
+        raise WslClientError(
+            f"{label} executable path is invalid")
+    if (
+        label == "child identity"
+        and (
+            identity["process_group_id"] != identity["pid"]
+            or identity["session_id"] != identity["pid"]
+        )
+    ):
+        raise WslClientError(
+            "child identity does not match its required new session")
+    if (
+        "supervisor_record_token" in identity
+        and not _ownership_token(identity["supervisor_record_token"])
+    ):
+        raise WslClientError(
+            f"{label} record token is invalid")
+    return dict(identity)
+
+
+def parse_supervisor_event(
+    line: str,
+    *,
+    request: WslSupervisorRequest,
+) -> WslSupervisorEvent:
+    try:
+        payload = json.loads(line)
+    except ValueError as error:
+        raise WslClientError(
+            f"Malformed supervisor NDJSON event: {error}") from error
+    if not isinstance(payload, dict):
+        raise WslClientError("Supervisor event must be an object")
+    required = {
+        "schema_version",
+        "job_id",
+        "launch_intent_id",
+        "ownership_token",
+        "event",
+        "generation",
+        "timestamp",
+        "supervisor_identity",
+        "child_identity",
+        "detail",
+    }
+    if set(payload) != required:
+        raise WslClientError("Supervisor event fields changed")
+    if payload["schema_version"] != SUPERVISOR_SCHEMA_VERSION:
+        raise WslClientError(
+            "Supervisor event schema is unsupported")
+    if (
+        payload["job_id"] != request.job_id
+        or payload["launch_intent_id"] != request.launch_intent_id
+        or payload["ownership_token"] != request.ownership_token
+    ):
+        raise WslClientError(
+            "Supervisor event does not belong to this request")
+    generation = payload["generation"]
+    if not _positive_int(generation):
+        raise WslClientError("Supervisor event generation is invalid")
+    timestamp = payload["timestamp"]
+    if not isinstance(timestamp, (int, float)):
+        raise WslClientError("Supervisor event timestamp is invalid")
+    allowed_events = set(SUPERVISOR_EVENTS) | {"launch_rejected"}
+    if payload["event"] not in allowed_events:
+        raise WslClientError("Supervisor event type is invalid")
+    if not isinstance(payload["detail"], dict):
+        raise WslClientError("Supervisor event detail is invalid")
+    supervisor_identity = _validate_identity(
+        payload["supervisor_identity"],
+        "supervisor identity",
+        allow_record_token=True,
+    )
+    if (
+        supervisor_identity is not None
+        and supervisor_identity.get("supervisor_record_token")
+        != request.ownership_token
+    ):
+        raise WslClientError(
+            "Supervisor record token does not belong to this request")
+    return WslSupervisorEvent(
+        schema_version=payload["schema_version"],
+        job_id=payload["job_id"],
+        launch_intent_id=payload["launch_intent_id"],
+        ownership_token=payload["ownership_token"],
+        event=payload["event"],
+        generation=generation,
+        timestamp=float(timestamp),
+        supervisor_identity=supervisor_identity,
+        child_identity=_validate_identity(
+            payload["child_identity"],
+            "child identity",
+        ),
+        detail=dict(payload["detail"]),
+    )
+
+
+def parse_supervisor_status(
+    payload: object,
+    *,
+    request: WslSupervisorRequest,
+) -> WslSupervisorStatus:
+    if not isinstance(payload, dict):
+        raise WslClientError("Supervisor status must be an object")
+    required = {
+        "schema_version",
+        "job_id",
+        "launch_intent_id",
+        "ownership_token",
+        "generation",
+        "observed_at",
+        "lifecycle_state",
+        "last_event",
+        "supervisor_identity",
+        "child_identity",
+        "exit_status",
+        "exit_signal",
+        "detail",
+    }
+    if set(payload) != required:
+        raise WslClientError("Supervisor status fields changed")
+    if payload["schema_version"] != SUPERVISOR_SCHEMA_VERSION:
+        raise WslClientError("Supervisor status schema is unsupported")
+    if (
+        payload["job_id"] != request.job_id
+        or payload["launch_intent_id"] != request.launch_intent_id
+        or payload["ownership_token"] != request.ownership_token
+    ):
+        raise WslClientError(
+            "Supervisor status does not belong to this request")
+    generation = payload["generation"]
+    if not _positive_int(generation):
+        raise WslClientError("Supervisor status generation is invalid")
+    observed_at = payload["observed_at"]
+    if not isinstance(observed_at, (int, float)):
+        raise WslClientError(
+            "Supervisor status observation time is invalid")
+    if not isinstance(payload["lifecycle_state"], str):
+        raise WslClientError(
+            "Supervisor lifecycle state is invalid")
+    if not isinstance(payload["last_event"], str):
+        raise WslClientError("Supervisor last event is invalid")
+    expected_state = EVENT_LIFECYCLE_STATE.get(
+        payload["last_event"])
+    if payload["last_event"] == "launch_rejected":
+        expected_state = "launch_rejected"
+    if (
+        expected_state is None
+        or payload["lifecycle_state"] != expected_state
+    ):
+        raise WslClientError(
+            "Supervisor status event/state pair is invalid")
+    if not isinstance(payload["detail"], dict):
+        raise WslClientError("Supervisor status detail is invalid")
+    for key in ("exit_status", "exit_signal"):
+        value = payload[key]
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            raise WslClientError(
+                f"Supervisor {key} is invalid")
+    supervisor_identity = _validate_identity(
+        payload["supervisor_identity"],
+        "supervisor identity",
+        allow_record_token=True,
+    )
+    if (
+        supervisor_identity is not None
+        and supervisor_identity.get("supervisor_record_token")
+        != request.ownership_token
+    ):
+        raise WslClientError(
+            "Supervisor record token does not belong to this request")
+    return WslSupervisorStatus(
+        schema_version=payload["schema_version"],
+        job_id=payload["job_id"],
+        launch_intent_id=payload["launch_intent_id"],
+        ownership_token=payload["ownership_token"],
+        generation=generation,
+        observed_at=float(observed_at),
+        lifecycle_state=payload["lifecycle_state"],
+        last_event=payload["last_event"],
+        supervisor_identity=supervisor_identity,
+        child_identity=_validate_identity(
+            payload["child_identity"],
+            "child identity",
+        ),
+        exit_status=payload["exit_status"],
+        exit_signal=payload["exit_signal"],
+        detail=dict(payload["detail"]),
+    )
+
+
+class WslSupervisorObservation:
+    def __init__(
+        self,
+        request: WslSupervisorRequest,
+        specification_sha256: str,
+        configuration: WslSupervisorConfiguration,
+        *,
+        windows_process_identity: dict | None = None,
+        observed_at: float | None = None,
+    ) -> None:
+        request.validate()
+        configuration.validate()
+        if not _hex64(specification_sha256):
+            raise WslClientError(
+                "Execution-specification hash is invalid")
+        if (
+            specification_sha256 != request.execution_spec_sha256
+        ):
+            raise WslClientError(
+                "Request execution-specification hash changed")
+        self.request = request
+        self.specification_sha256 = specification_sha256
+        self.configuration = configuration.validate()
+        self.windows_process_identity = (
+            dict(windows_process_identity)
+            if windows_process_identity is not None
+            else None
+        )
+        self.observed_at = (
+            float(observed_at)
+            if observed_at is not None
+            else time.time()
+        )
+        self.last_generation = 0
+        self.last_event = ""
+        self.supervisor_identity: dict | None = None
+        self.child_identity: dict | None = None
+        self.final_status: WslSupervisorStatus | None = None
+        self.state = "not_started"
+
+    @staticmethod
+    def _set_once(
+        current: dict | None,
+        incoming: dict | None,
+        label: str,
+    ) -> dict | None:
+        if incoming is None:
+            return current
+        if current is None:
+            return dict(incoming)
+        if current == incoming:
+            return current
+        raise WslClientError(
+            f"{label} identity changed")
+
+    def mark_launch_requested(self) -> None:
+        if self.state != "not_started":
+            raise WslClientError(
+                "Launch request state transition is invalid")
+        self.state = "launch_requested"
+
+    def accept_event(self, line: str) -> WslSupervisorEvent:
+        event = parse_supervisor_event(
+            line, request=self.request)
+        if self.state == "not_started":
+            raise WslClientError(
+                "Supervisor event arrived before launch request")
+        if event.generation <= self.last_generation:
+            raise WslClientError(
+                "Supervisor event generation regressed or duplicated")
+        if (
+            event.event != "launch_rejected"
+            and event.event != _next_supervisor_event(self.last_event)
+        ):
+            raise WslClientError(
+                "Supervisor event lifecycle order is invalid")
+        if (
+            event.event != "launch_rejected"
+            and event.supervisor_identity is None
+        ):
+            raise WslClientError(
+                "Supervisor event is missing supervisor identity")
+        if (
+            event.event in (
+                "child_created",
+                "heartbeat",
+                "child_exited",
+                "supervisor_exiting",
+                "exited",
+            )
+            and event.child_identity is None
+        ):
+            raise WslClientError(
+                "Supervisor event is missing child identity")
+        for identity, label in (
+            (event.supervisor_identity, "supervisor"),
+            (event.child_identity, "child"),
+        ):
+            if (
+                identity is not None
+                and identity["verification"] != "observed_complete"
+            ):
+                raise WslClientError(
+                    f"{label} identity is not fully observed")
+        self.supervisor_identity = self._set_once(
+            self.supervisor_identity,
+            event.supervisor_identity,
+            "supervisor",
+        )
+        self.child_identity = self._set_once(
+            self.child_identity,
+            event.child_identity,
+            "child",
+        )
+        self.last_generation = event.generation
+        self.last_event = event.event
+        if event.event == "launch_acknowledged":
+            self.state = "launch_acknowledged"
+        elif event.event in (
+            "supervisor_record_created",
+            "supervisor_identity",
+        ):
+            if self.supervisor_identity is not None:
+                self.state = "supervisor_identity_observed"
+        elif event.event in ("child_created", "child_identity"):
+            if self.child_identity is not None:
+                self.state = "child_identity_observed"
+        elif event.event == "exited":
+            self.state = "exited"
+        elif event.event in ("ambiguous", "launch_rejected"):
+            self.state = (
+                "failed"
+                if event.event == "launch_rejected"
+                else "ambiguous"
+            )
+        return event
+
+    def accept_status(
+        self,
+        payload: object,
+    ) -> WslSupervisorStatus:
+        status = parse_supervisor_status(
+            payload, request=self.request)
+        if self.state == "not_started":
+            raise WslClientError(
+                "Supervisor status arrived before launch request")
+        if status.generation < self.last_generation:
+            raise WslClientError(
+                "Supervisor status generation regressed")
+        if status.generation == self.last_generation:
+            if (
+                not self.last_event
+                or status.last_event != self.last_event
+            ):
+                raise WslClientError(
+                    "Supervisor status conflicts at the same generation")
+        elif self.last_event and (
+            status.generation != self.last_generation + 1
+            or status.last_event != _next_supervisor_event(
+                self.last_event)
+        ):
+            raise WslClientError(
+                "Supervisor status skipped the accepted event sequence")
+        for identity, label in (
+            (status.supervisor_identity, "supervisor"),
+            (status.child_identity, "child"),
+        ):
+            if (
+                identity is not None
+                and identity["verification"] != "observed_complete"
+            ):
+                raise WslClientError(
+                    f"{label} status identity is not fully observed")
+        self.supervisor_identity = self._set_once(
+            self.supervisor_identity,
+            status.supervisor_identity,
+            "supervisor",
+        )
+        self.child_identity = self._set_once(
+            self.child_identity,
+            status.child_identity,
+            "child",
+        )
+        self.last_generation = status.generation
+        self.last_event = status.last_event
+        self.final_status = status
+        if status.lifecycle_state == "exited":
+            self.state = "exited"
+        elif status.lifecycle_state in (
+            "ambiguous", "launch_rejected"
+        ):
+            self.state = (
+                "failed"
+                if status.lifecycle_state == "launch_rejected"
+                else "ambiguous"
+            )
+        elif (
+            status.child_identity is not None
+            and self.child_identity is not None
+        ):
+            self.state = "child_identity_observed"
+        elif status.supervisor_identity is not None:
+            self.state = "supervisor_identity_observed"
+        return status
+
+    def accept_stream_end(
+        self,
+        *,
+        windows_exit_code: int | None,
+    ) -> str:
+        if (
+            self.state == "exited"
+            and self.final_status is not None
+        ):
+            return self.state
+        if self.state == "failed":
+            return self.state
+        self.state = "ambiguous"
+        if self.windows_process_identity is not None:
+            self.windows_process_identity["exit_code"] = (
+                windows_exit_code
+            )
+        return self.state
+
+    def evidence(self) -> WslAdapterEvidence:
+        payload = {
+            "schema_version": ADAPTER_SCHEMA_VERSION,
+            "job_id": self.request.job_id,
+            "launch_intent_id": self.request.launch_intent_id,
+            "execution_spec_sha256": self.specification_sha256,
+            "request_sha256": hashlib.sha256(
+                _request_json(self.request).encode("utf-8")
+            ).hexdigest(),
+            "distribution": self.configuration.distribution,
+            "supervisor_script": self.configuration.supervisor_script,
+            "windows_process_identity": copy.deepcopy(
+                self.windows_process_identity),
+            "supervisor_identity": copy.deepcopy(
+                self.supervisor_identity),
+            "child_identity": copy.deepcopy(self.child_identity),
+            "last_generation": self.last_generation,
+            "last_event": self.last_event,
+            "final_status": (
+                asdict(self.final_status)
+                if self.final_status is not None
+                else None
+            ),
+            "observation_state": self.state,
+            "observed_at": self.observed_at,
+        }
+        return WslAdapterEvidence(
+            **payload,
+            integrity_sha256=_canonical_json_hash(payload),
+        )
+
+
+class PreparedDiagnosticWslClient:
+    """Contract-only WSL adapter; no process is created."""
+
+    def __init__(
+        self,
+        configuration: WslSupervisorConfiguration,
+        *,
+        process_factory: Callable[..., object] | None = None,
+    ) -> None:
+        self.configuration = configuration.validate()
+        self.process_factory = process_factory
+
+    def build_launch(
+        self,
+        request: WslSupervisorRequest,
+    ) -> WslLaunchSpecification:
+        return build_wsl_launch_specification(
+            request, self.configuration)
+
+    def create_observer(
+        self,
+        request: WslSupervisorRequest,
+        execution_spec_sha256: str,
+        *,
+        windows_process_identity: dict | None = None,
+        observed_at: float | None = None,
+    ) -> WslSupervisorObservation:
+        return WslSupervisorObservation(
+            request,
+            execution_spec_sha256,
+            self.configuration,
+            windows_process_identity=windows_process_identity,
+            observed_at=observed_at,
+        )
+
+    def process_contract(
+        self,
+        request: WslSupervisorRequest,
+    ) -> dict:
+        launch = self.build_launch(request)
+        return {
+            "arguments": list(launch.arguments),
+            "shell": launch.shell,
+            "request_file": launch.request_file,
+            "request_file_json": launch.request_file_json,
+            "stdout": "PIPE",
+            "stderr": "PIPE",
+            "factory_invoked": False,
+        }
+
+    def launch(
+        self,
+        request: WslSupervisorRequest,
+    ) -> object:
+        if self.process_factory is None:
+            raise WslClientError(
+                "An injected process factory is required to launch")
+        launch = self.build_launch(request)
+        return self.process_factory(
+            launch.arguments,
+            shell=launch.shell,
+            stdout="PIPE",
+            stderr="PIPE",
+        )

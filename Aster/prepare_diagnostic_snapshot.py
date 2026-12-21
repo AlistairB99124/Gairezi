@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import subprocess
 import sys
 import uuid
@@ -171,7 +172,6 @@ def _wsl_host_path(distribution: str, posix_path: str) -> Path | None:
 
 def runtime_identity(runtime_root: str, distribution: str) -> dict:
     paths = {
-        "python": "/bin/python3",
         "library": "/lib64/aster/libbibfor.so",
         "manifest": "/MANIFEST.txt",
     }
@@ -180,6 +180,7 @@ def runtime_identity(runtime_root: str, distribution: str) -> dict:
         "distribution": distribution,
         "python_executable": f"{runtime_root}/bin/python3",
     }
+    resolved_files: dict[str, Path] = {}
     for name, relative in paths.items():
         source_path = _wsl_host_path(distribution, runtime_root + relative)
         if source_path is None or not source_path.is_file():
@@ -187,8 +188,26 @@ def runtime_identity(runtime_root: str, distribution: str) -> dict:
                 "runtime identity",
                 f"Required runtime file is unavailable: {runtime_root + relative}",
             )
+        resolved_files[name] = source_path
         identity[f"{name}_path"] = runtime_root + relative
         identity[f"{name}_sha256"] = file_hash(source_path)
+    library_hash = str(identity["library_sha256"])
+    manifest_path = resolved_files["manifest"]
+    expected_hash_match = re.search(
+        r"Expected SHA256:\s*\n\s*([0-9a-fA-F]{64})",
+        manifest_path.read_text(encoding="utf-8"),
+    )
+    if (
+        expected_hash_match is None
+        or expected_hash_match.group(1).lower() != library_hash.lower()
+    ):
+        raise SnapshotPreparationError(
+            "runtime identity",
+            "Runtime manifest does not identify the diagnostic overlay library",
+        )
+    identity["manifest_expected_library_sha256"] = (
+        expected_hash_match.group(1).lower()
+    )
     return identity
 
 

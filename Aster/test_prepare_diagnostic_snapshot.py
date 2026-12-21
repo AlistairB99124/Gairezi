@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -59,6 +60,82 @@ class DiagnosticSnapshotPreparationTests(unittest.TestCase):
         invalid["free_compressed"]["pre_mumps_capture"]["target_instant"] = 0.0
         with self.assertRaises(snapshot.SnapshotPreparationError):
             snapshot.validate_diagnostic_config(invalid)
+
+    def test_runtime_identity_does_not_inspect_wsl_python_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library = root / "libbibfor.so"
+            manifest = root / "MANIFEST.txt"
+            library.write_bytes(b"diagnostic library")
+            library_hash = hashlib.sha256(library.read_bytes()).hexdigest()
+            manifest.write_text(
+                f"Expected SHA256:\n  {library_hash}\n",
+                encoding="utf-8",
+            )
+            inspected = []
+
+            def wsl_file(_distribution, path):
+                inspected.append(path)
+                if path.endswith("/lib64/aster/libbibfor.so"):
+                    return library
+                if path.endswith("/MANIFEST.txt"):
+                    return manifest
+                raise AssertionError(f"Unexpected WSL filesystem probe: {path}")
+
+            with patch.object(
+                    snapshot, "_wsl_host_path", side_effect=wsl_file):
+                identity = snapshot.runtime_identity(
+                    snapshot.EXPECTED_CAPTURE["runtime_root"],
+                    "Debian12",
+                )
+            self.assertEqual(
+                identity["python_executable"],
+                "/home/aster/lags_build/"
+                "diagnostic-runtime-16.9-capture/bin/python3",
+            )
+            self.assertEqual(identity["library_sha256"], library_hash)
+            self.assertEqual(
+                identity["manifest_expected_library_sha256"],
+                library_hash,
+            )
+            self.assertEqual(len(inspected), 2)
+            self.assertFalse(any(path.endswith("/bin/python3") for path in inspected))
+
+    def test_runtime_identity_rejects_missing_or_mismatched_regular_files(self):
+        for failure in ("missing_library", "missing_manifest", "mismatch"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                library = root / "libbibfor.so"
+                manifest = root / "MANIFEST.txt"
+                if failure != "missing_library":
+                    library.write_bytes(b"diagnostic library")
+                library_hash = (
+                    hashlib.sha256(library.read_bytes()).hexdigest()
+                    if library.is_file() else "0" * 64
+                )
+                if failure != "missing_manifest":
+                    expected = (
+                        "0" * 64 if failure == "mismatch" else library_hash
+                    )
+                    manifest.write_text(
+                        f"Expected SHA256:\n  {expected}\n",
+                        encoding="utf-8",
+                    )
+
+                def wsl_file(_distribution, path):
+                    if path.endswith("/lib64/aster/libbibfor.so"):
+                        return library
+                    if path.endswith("/MANIFEST.txt"):
+                        return manifest
+                    raise AssertionError(f"Unexpected WSL filesystem probe: {path}")
+
+                with patch.object(
+                        snapshot, "_wsl_host_path", side_effect=wsl_file):
+                    with self.assertRaises(snapshot.SnapshotPreparationError):
+                        snapshot.runtime_identity(
+                            snapshot.EXPECTED_CAPTURE["runtime_root"],
+                            "Debian12",
+                        )
 
     def test_realistic_baseline_inputs_have_no_free_compressed_block(self):
         baseline = {"linear_solver": "MUMPS"}
