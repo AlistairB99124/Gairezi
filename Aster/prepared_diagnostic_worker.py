@@ -55,6 +55,7 @@ class PreparedDiagnosticExecutionSpecification:
 class PreparedDiagnosticProcessIdentity:
     synthetic_id: str
     launcher: str
+    attempt_id: str | None = None
     synthetic: bool = True
     identity_source: str = "synthetic"
     verification_status: str = "synthetic_unverified"
@@ -485,17 +486,35 @@ def write_evidence_manifest(
     specification: PreparedDiagnosticExecutionSpecification,
     outcome: PreparedDiagnosticProcessOutcome | None,
     *,
+    attempt_id: str | None = None,
     status: str,
     error: str | None,
     started_at: float | None,
     finished_at: float | None,
 ) -> PreparedDiagnosticEvidenceManifest:
+    if (
+        not isinstance(attempt_id, str)
+        or len(attempt_id) != 32
+        or any(
+            character not in "0123456789abcdef"
+            for character in attempt_id
+        )
+    ):
+        raise PreparedDiagnosticWorkerError(
+            "Attempt identity is invalid")
+    if (
+        outcome is not None
+        and outcome.process_identity.attempt_id != attempt_id
+    ):
+        raise PreparedDiagnosticWorkerError(
+            "Process outcome belongs to another attempt")
     path = Path(specification.expected_output_paths["evidence_manifest"])
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
         "synthetic": True,
         "job_id": specification.job_id,
+        "attempt_id": attempt_id,
         "status": status,
         "error": error,
         "started_at": started_at,

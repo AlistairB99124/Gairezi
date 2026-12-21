@@ -15,8 +15,12 @@ import time
 from uuid import UUID
 from typing import Callable
 
+from Aster.prepared_diagnostic_evidence import (
+    AttemptOwnershipSession,
+    attempt_evidence_paths,
+)
 
-SUPERVISOR_SCHEMA_VERSION = 1
+SUPERVISOR_SCHEMA_VERSION = 2
 OPERATION_HEARTBEAT = "builtin_heartbeat"
 LIFECYCLE_STATES = (
     "request_validated",
@@ -40,6 +44,7 @@ class SupervisorError(RuntimeError):
 @dataclass(frozen=True)
 class SupervisorRequest:
     schema_version: int
+    attempt_id: str
     job_id: str
     launch_intent_id: str
     execution_spec_sha256: str
@@ -107,11 +112,15 @@ def _absolute_contained(
     return resolved
 
 
-def parse_request(payload: object, synthetic_root: Path) -> SupervisorRequest:
+def parse_request(
+    payload: object,
+    synthetic_root: Path,
+) -> SupervisorRequest:
     if not isinstance(payload, dict):
         raise SupervisorError("Supervisor request must be an object")
     allowed = {
         "schema_version",
+        "attempt_id",
         "job_id",
         "launch_intent_id",
         "execution_spec_sha256",
@@ -132,6 +141,30 @@ def parse_request(payload: object, synthetic_root: Path) -> SupervisorRequest:
         raise SupervisorError("Synthetic root is invalid")
     if payload.get("schema_version") != SUPERVISOR_SCHEMA_VERSION:
         raise SupervisorError("Unsupported supervisor schema")
+    launch_intent_id = payload.get("launch_intent_id")
+    normalized_launch_id = (
+        launch_intent_id.replace("-", "")
+        if isinstance(launch_intent_id, str)
+        else None
+    )
+    if (
+        not _token(payload.get("attempt_id"))
+        or payload["attempt_id"] == payload.get("ownership_token")
+        or payload["attempt_id"] == normalized_launch_id
+        or (
+            isinstance(payload.get("job_id"), str)
+            and payload["attempt_id"]
+            == payload["job_id"].replace("-", "")
+        )
+    ):
+        raise SupervisorError("Attempt identity is invalid or reused")
+    paths = attempt_evidence_paths(
+        payload["attempt_id"])
+    expected_root = Path(paths.root).resolve(
+        strict=False)
+    if root != expected_root:
+        raise SupervisorError(
+            "Synthetic root does not match the attempt identity")
     if (
         not isinstance(payload.get("job_id"), str)
         or not payload["job_id"]
@@ -148,12 +181,20 @@ def parse_request(payload: object, synthetic_root: Path) -> SupervisorRequest:
         raise SupervisorError("Operation identifier is not permitted")
     supplied_root = _absolute_contained(
         payload["synthetic_root"], root, "synthetic_root")
-    if supplied_root != root:
+    if supplied_root != root or Path(
+            payload["synthetic_root"]
+    ) != expected_root:
         raise SupervisorError("Synthetic root identity changed")
     status_file = _absolute_contained(
         payload["status_file"], root, "status_file")
     log_file = _absolute_contained(
         payload["log_file"], root, "log_file")
+    if (
+        status_file != Path(paths.status_file)
+        or log_file != Path(paths.log_file)
+    ):
+        raise SupervisorError(
+            "Evidence paths do not match the attempt identity")
     requested_at = payload.get("requested_at")
     if not isinstance(requested_at, (int, float)):
         raise SupervisorError("Request timestamp is invalid")
@@ -173,6 +214,7 @@ def parse_request(payload: object, synthetic_root: Path) -> SupervisorRequest:
         raise SupervisorError("Heartbeat interval is invalid")
     return SupervisorRequest(
         schema_version=SUPERVISOR_SCHEMA_VERSION,
+        attempt_id=payload["attempt_id"],
         job_id=payload["job_id"],
         launch_intent_id=payload["launch_intent_id"],
         execution_spec_sha256=payload["execution_spec_sha256"],
@@ -242,23 +284,6 @@ def observe_process_identity(pid: int) -> dict:
     }
 
 
-def _atomic_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    data = json.dumps(
-        payload, indent=2, allow_nan=False
-    ) + "\n"
-    try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 def _event(
     request: SupervisorRequest,
     *,
@@ -267,12 +292,24 @@ def _event(
     supervisor_identity: dict,
     child_identity: dict | None = None,
     detail: dict | None = None,
+    ownership_session: AttemptOwnershipSession,
 ) -> dict:
     return {
         "schema_version": SUPERVISOR_SCHEMA_VERSION,
+        "attempt_id": request.attempt_id,
         "job_id": request.job_id,
         "launch_intent_id": request.launch_intent_id,
         "ownership_token": request.ownership_token,
+        "execution_spec_sha256": request.execution_spec_sha256,
+        "ownership_session_id": (
+            ownership_session.ownership_session_id
+        ),
+        "request_device": (
+            ownership_session.request_claim.device
+        ),
+        "request_inode": (
+            ownership_session.request_claim.inode
+        ),
         "event": event,
         "generation": generation,
         "timestamp": time.time(),
@@ -295,11 +332,25 @@ def _diagnostic(message: str) -> None:
     sys.stderr.flush()
 
 
-def _append_log(path: Path, line: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(line.rstrip() + "\n")
-        stream.flush()
+def _append_log(
+    ownership_session: AttemptOwnershipSession,
+    lines: str,
+) -> None:
+    records = []
+    for line in lines.splitlines():
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError as error:
+            raise SupervisorError(
+                f"Harmless child output is not JSON: {error}"
+            ) from error
+        if not isinstance(payload, dict):
+            raise SupervisorError(
+                "Harmless child output is not an object")
+        records.append(payload)
+    ownership_session.write_child_log(records)
 
 
 def _child_program(
@@ -318,20 +369,21 @@ def _child_program(
 class PreparedDiagnosticSupervisor:
     def __init__(
         self,
-        request: SupervisorRequest,
+        ownership_session: AttemptOwnershipSession,
         identity_observer: Callable[[int], dict] | None = None,
     ) -> None:
-        self.request = request
+        self.ownership_session = ownership_session
+        request_payload = ownership_session.consume_request()
+        self.request = parse_request(
+            request_payload,
+            Path(ownership_session.paths.root),
+        )
         self.identity_observer = identity_observer or observe_process_identity
         self.generation = 0
         self.supervisor_identity: dict = {}
         self.child_identity: dict | None = None
         self.child: subprocess.Popen | None = None
         self.stop_requested = False
-
-    def record_created(self) -> bool:
-        path = self.request.status_file
-        return path.exists()
 
     def _publish(
         self,
@@ -345,9 +397,22 @@ class PreparedDiagnosticSupervisor:
         self.generation += 1
         status = {
             "schema_version": SUPERVISOR_SCHEMA_VERSION,
+            "attempt_id": self.request.attempt_id,
             "job_id": self.request.job_id,
             "launch_intent_id": self.request.launch_intent_id,
             "ownership_token": self.request.ownership_token,
+            "execution_spec_sha256": (
+                self.request.execution_spec_sha256
+            ),
+            "ownership_session_id": (
+                self.ownership_session.ownership_session_id
+            ),
+            "request_device": (
+                self.ownership_session.request_claim.device
+            ),
+            "request_inode": (
+                self.ownership_session.request_claim.inode
+            ),
             "generation": self.generation,
             "observed_at": time.time(),
             "lifecycle_state": lifecycle_state,
@@ -363,10 +428,10 @@ class PreparedDiagnosticSupervisor:
             "detail": detail or {},
         }
         try:
-            _atomic_json(self.request.status_file, status)
-        except OSError as error:
+            self.ownership_session.publish_status(status)
+        except Exception as error:
             raise SupervisorError(
-                f"Could not durably publish supervisor status: {error}"
+                f"Could not publish owned supervisor status: {error}"
             ) from error
         return status
 
@@ -388,14 +453,12 @@ class PreparedDiagnosticSupervisor:
             supervisor_identity=self.supervisor_identity,
             child_identity=self.child_identity,
             detail=kwargs.get("detail"),
+            ownership_session=self.ownership_session,
         )
         _emit(payload)
         return status
 
     def _create_supervisor_record(self) -> None:
-        if self.record_created():
-            raise SupervisorError(
-                "Existing supervisor record cannot be overwritten")
         if os.name != "posix" and identity_observer_is_default(
                 self.identity_observer):
             raise SupervisorError(
@@ -488,38 +551,48 @@ class PreparedDiagnosticSupervisor:
         )
 
     def run(self) -> dict:
-        self._create_supervisor_record()
-        self._start_child()
-        assert self.child is not None
-        self._publish_event("heartbeat", "running")
-        stdout, stderr = self.child.communicate(timeout=30.0)
-        if stderr:
-            _diagnostic(f"child stderr: {stderr}")
-        if stdout:
-            for line in stdout.splitlines():
-                _append_log(self.request.log_file, line)
-        return_code = self.child.returncode
-        if return_code is None:
-            raise SupervisorError(
-                "Harmless child exited without a return code")
-        if self._child_still_matches():
-            raise SupervisorError(
-                "Exited child PID/starttime still identifies a live process")
-        self._publish_event(
-            "child_exited",
-            "child_exited",
-            exit_status=return_code,
-        )
-        self._publish_event(
-            "supervisor_exiting",
-            "supervisor_exiting",
-            exit_status=return_code,
-        )
-        return self._publish_event(
-            "exited",
-            "exited",
-            exit_status=return_code,
-        )
+        try:
+            self._create_supervisor_record()
+            self._start_child()
+            assert self.child is not None
+            self._publish_event("heartbeat", "running")
+            stdout, stderr = self.child.communicate(
+                timeout=30.0)
+            if stderr:
+                _diagnostic(f"child stderr: {stderr}")
+            if stdout:
+                _append_log(
+                    self.ownership_session,
+                    stdout,
+                )
+            return_code = self.child.returncode
+            if return_code is None:
+                raise SupervisorError(
+                    "Harmless child exited without a return code")
+            if self._child_still_matches():
+                raise SupervisorError(
+                    "Exited child PID/starttime still identifies "
+                    "a live process")
+            self._publish_event(
+                "child_exited",
+                "child_exited",
+                exit_status=return_code,
+            )
+            self._publish_event(
+                "supervisor_exiting",
+                "supervisor_exiting",
+                exit_status=return_code,
+            )
+            result = self._publish_event(
+                "exited",
+                "exited",
+                exit_status=return_code,
+            )
+            self.ownership_session.complete()
+            return result
+        except Exception:
+            self.ownership_session.mark_ambiguous()
+            raise
 
     def close(self) -> int | None:
         return self._terminate_child()
@@ -540,6 +613,11 @@ def reject_request(
     timestamp = time.time()
     event = {
         "schema_version": SUPERVISOR_SCHEMA_VERSION,
+        "attempt_id": (
+            request.get("attempt_id")
+            if isinstance(request, dict)
+            else None
+        ),
         "job_id": (
             request.get("job_id")
             if isinstance(request, dict)
@@ -555,6 +633,14 @@ def reject_request(
             if isinstance(request, dict)
             else None
         ),
+        "execution_spec_sha256": (
+            request.get("execution_spec_sha256")
+            if isinstance(request, dict)
+            else None
+        ),
+        "ownership_session_id": None,
+        "request_device": None,
+        "request_inode": None,
         "event": "launch_rejected",
         "generation": 1,
         "timestamp": timestamp,
@@ -570,32 +656,16 @@ def reject_request(
     return event
 
 
-def load_request_file(path: Path, synthetic_root: Path) -> dict:
-    request_path = _absolute_contained(
-        path, synthetic_root.resolve(), "request_file")
-    try:
-        return json.loads(request_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SupervisorError(
-            f"Supervisor request is unreadable: {error}") from error
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request-file", type=Path, required=True)
     parser.add_argument("--synthetic-root", type=Path, required=True)
     arguments = parser.parse_args(argv)
     root = arguments.synthetic_root.resolve()
-    try:
-        payload = load_request_file(
-            arguments.request_file, root)
-        request = parse_request(payload, root)
-        supervisor = PreparedDiagnosticSupervisor(request)
-        result = supervisor.run()
-        return 0 if result["exit_status"] == 0 else 1
-    except Exception as error:
-        reject_request(None, root, error)
-        return 2
+    error = SupervisorError(
+        "Supervisor launch requires a verified ownership session")
+    reject_request(None, root, error)
+    return 2
 
 
 if __name__ == "__main__":
